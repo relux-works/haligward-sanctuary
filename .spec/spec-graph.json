@@ -1,5 +1,5 @@
 {
-  "board_seq": 579,
+  "board_seq": 583,
   "edges": [
     {
       "kind": "supports",
@@ -239,8 +239,8 @@
       "entity_id": "ent_jiosg4upvyleb5wmsqb7tebcf4",
       "file": "specs/SPEC-009.md",
       "key": "SPEC-009",
-      "rev_id": "rev_gcn2sxzhjjozlurzifwgo76tqa",
-      "rev_no": 3,
+      "rev_id": "rev_pdv32ouqfmxuoiawaqhv6yy7sa",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary",
@@ -290,7 +290,7 @@
       "rev_id": "rev_qufchqc356kolkfudyy4kz65zq",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
       "type": "registry"
     },
@@ -350,7 +350,7 @@
       "rev_id": "rev_olo3njeu3gfh4fsek2a4goz62y",
       "rev_no": 2,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)",
       "type": "conformance"
     },
