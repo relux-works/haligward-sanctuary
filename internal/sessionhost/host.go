@@ -235,6 +235,11 @@ type Host struct {
 	headlessLogPath         string
 	headlessLogWatermark    int64
 	backend                 InteractiveBackend
+	// tlsListeners holds the pinnable `ssh-ed25519 <b64>` line of every
+	// remote TLS listener currently serving, in start order; status reports
+	// the newest, and the line disappears when its listener stops.
+	tlsMu        sync.Mutex
+	tlsListeners []*string
 }
 
 func validNotice(n Notice) bool {

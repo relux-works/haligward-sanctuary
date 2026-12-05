@@ -326,7 +326,11 @@ finally:
 }
 
 func TestSpec006_V5_StreamingAttachResizeDetachReplayAndTLS13(t *testing.T) {
+	// Remote mode requires an owner-only home; t.TempDir is 0777 &^ umask.
 	homeDir := t.TempDir()
+	if err := os.Chmod(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 
 	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
@@ -344,6 +348,11 @@ func TestSpec006_V5_StreamingAttachResizeDetachReplayAndTLS13(t *testing.T) {
 	}
 	authPath := filepath.Join(homeDir, "authorized_keys")
 	if err := os.WriteFile(authPath, []byte(sessionhost.FormatOpenSSHEd25519AuthorizedKey(pub, "lead@test")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The TLS listener presents the persistent host key; the client pins it.
+	hostIdentity, err := sessionhost.LoadOrCreateHostIdentity(homeDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -432,9 +441,12 @@ func TestSpec006_V5_StreamingAttachResizeDetachReplayAndTLS13(t *testing.T) {
 	}
 
 	// 2. Re-Attach #2 over Remote TLS 1.3: verify scrollback replay + bidirectional echo!
-	conn2, err := sessionhost.DialAttachTLS(ctx, tcpLn.Addr().String(), priv)
+	if _, err := sessionhost.DialAttachTLSPinned(ctx, tcpLn.Addr().String(), priv, nil); err == nil || err.Error() != "server_key_required" {
+		t.Fatalf("unpinned attach dial must fail closed with server_key_required, got %v", err)
+	}
+	conn2, err := sessionhost.DialAttachTLSPinned(ctx, tcpLn.Addr().String(), priv, []ed25519.PublicKey{hostIdentity.Public})
 	if err != nil {
-		t.Fatalf("DialAttachTLS: %v", err)
+		t.Fatalf("DialAttachTLSPinned: %v", err)
 	}
 	inR2, inW2 := io.Pipe()
 	out2 := &syncBuffer{}

@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -189,28 +188,14 @@ func DialAttachUnix(ctx context.Context, socket string) (net.Conn, error) {
 	return unixConn, nil
 }
 
-// DialAttachTLS dials a remote TLS 1.3 host authenticated with an Ed25519 key.
-func DialAttachTLS(ctx context.Context, addr string, clientPriv ed25519.PrivateKey) (net.Conn, error) {
-	clientCert, err := ephemeralEd25519TLSCert(clientPriv)
-	if err != nil {
-		return nil, err
-	}
+// DialAttachTLSPinned dials a remote TLS 1.3 host authenticated with an
+// Ed25519 client key, admitting the server only if it presents one of
+// serverKeys; an empty pin set fails closed (server_key_required) before any
+// dial.
+func DialAttachTLSPinned(ctx context.Context, addr string, clientPriv ed25519.PrivateKey, serverKeys []ed25519.PublicKey) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{},
-		Config: &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			MaxVersion:         tls.VersionTLS13,
-			Certificates:       []tls.Certificate{clientCert},
-			InsecureSkipVerify: true,
-		},
-	}
-	conn, err := dialer.DialContext(dialCtx, "tcp", addr)
-	if err != nil {
-		return nil, errors.New("remote_host_unavailable")
-	}
-	return conn, nil
+	return dialPinnedTLS(dialCtx, addr, clientPriv, serverKeys)
 }
 
 // AttachNativeStream runs the client side of the bidirectional native PTY attach

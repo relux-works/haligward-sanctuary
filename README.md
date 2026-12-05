@@ -177,7 +177,16 @@ use only `propext`, `Classical.choice` and `Quot.sound`.
 - the native PTY and `tmux` backends;
 - WakeHooks, reminders, goal chains, freeze/unfreeze and Auto-Unstuck. Every
   state transition branches on a `sanctuary-core` verdict and is persisted
-  through `sanctuary-store`;
+  through `sanctuary-store`. The built-in workspace-trust rules
+  (`claude-workspace-trust-confirm`, `workspace-trust-confirm`) are
+  notify-only: they send no keys, fire `intervention_needed` and mark the
+  session `blocked`. While such a notify-only trust rule matches the visible
+  screen, no other rule fires on that screen (for example an update banner
+  still drawn above the trust prompt), also during the rule's cooldown and
+  after it is exhausted, and `blocked` stays set until the prompt clears. An
+  operator who wants trust prompts answered automatically must define a rule
+  with the same id in `unstuck.json` or `unstuck.toml`, which replaces the
+  built-in;
 - `--detach` daemonization with no file-descriptor leaks, `list`, `doctor`,
   `up` and `runtime-provider/v1` delegation.
 
@@ -185,6 +194,69 @@ Its integration tests (`crates/sanctuary-transport/tests/`) run only inside
 fresh `/tmp/sanctuary-test-*` homes. They drive real hosts in-process or
 through the test-only `sanctuary-transport-fixture` binary, which is never
 shipped.
+
+### Remote TLS host pinning
+
+`remote` access mode serves TLS 1.3 only (TLS 1.2 is refused), with mutual
+Ed25519 authentication. The Rust and Go CLIs behave identically:
+
+- The first remote start creates a persistent host identity in `<home>`:
+  `host_ed25519.key` (`0600`, hex Ed25519 seed and public key) and
+  `host_ed25519.pub` (`ssh-ed25519 <base64> haligward-sanctuary-host`). Each
+  connection presents a short-lived (24 h) self-signed certificate for that
+  key, re-issued once less than 12 h of validity remain. If re-issuing fails,
+  the previous certificate is served only while it is still inside its
+  validity window; otherwise the handshake fails. The server issues no TLS
+  session tickets, so every connection runs a full handshake and the client
+  certificate is verified each time.
+- `<home>` must be owner-only (`0700`). A symlinked home is followed only when
+  every hop is owned by the user and the canonical target is `0700`. The home
+  is resolved to its canonical physical directory (`..` after a symlink is
+  resolved on disk, not lexically), and that directory is re-checked
+  immediately before every key-file read, write and publish.
+  `host_ed25519.key`, `host_ed25519.pub`, `authorized_keys` and `known_hosts`
+  are opened with `O_NOFOLLOW`; a symlink or unsafe permissions fail closed,
+  and a `.pub` that does not match the key is never overwritten.
+- `haligward-sanctuary tls-fingerprint [--home DIR] [--init]` prints
+  `{"code":"ok","public_key","fingerprint","key_path","pub_path"}` (OpenSSH
+  `SHA256:` fingerprint). Without `--init` a missing key is refused. While
+  remote TLS is active, `status` also reports `tls_host_public_key` (the key
+  of the newest listener still serving; it is withdrawn when that listener
+  stops); local `status` output is unchanged.
+- `--identity KEY` is a single strict `PRIVATE KEY` PEM holding an RFC 8410
+  Ed25519 PKCS#8 (v1 or v2, an embedded public key must match), 64 hex
+  characters (seed) or 128 hex characters (seed and matching public key), at
+  most 4 KiB. Other PEM labels, headers, trailing data, non-canonical base64
+  and non-minimal DER are refused. The Rust and Go parsers share the vectors
+  in `testdata/tls/ed25519_identity_vectors.json`.
+- Remote clients (`--remote ADDR --identity KEY`) admit a server only by a
+  pinned key, with no CA and no trust-on-first-use. `--server-key` takes an
+  `ssh-ed25519` line, 64 hex characters, base64, or the path of a `.pub` or
+  authorized_keys-style file. Otherwise the client looks up the dialed address
+  in `--known-hosts FILE` (default `<home>/known_hosts`, read only when
+  `<home>` is owner-only), which accepts `host:port`, `[host]:port`, a bare
+  `host` (any port), comma-separated host lists and `#` comments. A bracketed
+  host that contains `:` must be a valid IPv6 address without a zone, and an
+  `ssh-ed25519` key blob must have exactly its two fields. Hashed, wildcard,
+  `@cert-authority`, `@revoked` and non-Ed25519 lines are malformed, and one
+  malformed line refuses the whole file. With no pin the client refuses
+  before dialing. An explicitly empty `--server-key=` or `--known-hosts=` is
+  refused; it never falls back to `<home>/known_hosts`.
+
+Pin and argument errors exit `2`; handshake refusals exit `1`.
+
+| Refusal code | Cause |
+| --- | --- |
+| `server_key_required` | No `--server-key` and no known_hosts file |
+| `unpinned_server_key` | known_hosts has no entry for the dialed address |
+| `server_key_mismatch` | The server presented a key other than the pinned key(s) |
+| `server_cert_expired`, `server_cert_bad_signature`, `server_key_not_ed25519`, `invalid_server_cert` | Server leaf outside its validity window, with an invalid self-signature, not Ed25519, or malformed |
+| `invalid_server_key`, `server_key_unavailable`, `invalid_server_key_permissions` | `--server-key` empty or malformed, missing, or an unsafe file |
+| `invalid_known_hosts`, `known_hosts_unavailable`, `invalid_known_hosts_permissions` | known_hosts empty path or malformed, missing when given explicitly, or an unsafe file or (default file) a home that is not owner-only |
+| `identity_required`, `identity_unavailable`, `unsupported_ed25519_identity`, `invalid_ed25519_private_key` | `--identity` missing, unreadable, not a supported Ed25519 key, or with a public key that does not match its seed |
+| `host_key_unavailable` | Home not owner-only, or host key absent without `--init` |
+| `invalid_host_key`, `invalid_host_key_permissions`, `host_public_key_mismatch` | Host key corrupt, a symlink or loosely permissioned, or `.pub` disagrees with it |
+| `invalid_authorized_keys_permissions` | authorized_keys is a symlink or group/other-writable |
 
 Heavy Rust and Lean builds run on a remote build host through `rust-test`
 (`rust-testing.toml`); replace `HOST` with the configured remote:
@@ -226,6 +298,9 @@ a clean tree must show no diff afterwards. It needs the pinned
 | Runner identify qualification | `CGO_ENABLED=1 GOTOOLCHAIN=local go test -p 1 -run 'TestIdentify|TestPeerIdentity' ./internal/runner ./internal/localipc` | Strict wire, owned sockets, lifecycle/non-effect and post-reply ordering fixtures on stdout; external readers remain unqualified |
 | macOS ps | `/bin/ps -p PID -o stat=` in `TestOwnedKernelChildLifecycle` | Non-reaping state observation of the explicitly owned child; no process discovery |
 | Rust (Edition 2024) / cargo | `rust-test --remote HOST lint\|test\|prop` (see `rust-testing.toml`) | Clippy, nextest, doctest and proptest verdicts as JSON/compact reports; build output in the host's cargo target directory |
+| Remote TLS pinning tests | `cargo test -p sanctuary-transport --test tls_pinning`; `cargo test -p sanctuary-transport tls::`; `cargo test -p sanctuary-cli --test cli_tls_pinning`; `go test -count=1 -run 'RemoteTLS\|HostIdentity\|HostPub\|HostHome\|HostKeyHome\|KnownHosts\|ServerKey\|ResolveServerPins\|RotatingHostCert\|VerifyEd25519Leaf\|Identity\|EmptyPin\|TLSHostPublicKey\|LeafIO' ./internal/sessionhost`; `go test -count=1 -run RemotePins ./internal/sanctuarycli` | Rogue-server/MITM, expiry, forged-signature, resumption, identity-vector, leaf-hygiene and known_hosts verdicts on stdout; private temporary homes only |
+| Workspace-trust precedence tests | `cargo test -p sanctuary-transport --test unstuck_trust`; `cargo test -p sanctuary-transport unstuck::`; `go test -count=1 ./internal/unstuck`; `go test -count=1 -run 'WorkspaceTrust\|MixedPane' ./internal/sessionhost` | Notify-only and zero-keystroke verdicts on stdout, including the live supervision tick |
+| Shell conformance | `cargo build -p sanctuary-cli -p sanctuary-conformance`; `target/debug/sanctuary-conformance --suite shell --rust-bin target/debug/haligward-sanctuary --go-bin GO_BIN` | Per-vector PASS/FAIL lines on stdout (`SHELL-V05` covers TLS pinning) |
 | Charon + Aeneas | `scripts/verify-lean.sh` (`charon cargo --preset=aeneas -- --no-default-features`; `aeneas -backend lean`) | `lean/sanctuary_core.llbc` (ignored) and the generated `lean/SanctuaryCore/SanctuaryCore.lean` |
 | Lean 4.36.0 / lake | `rust-test --remote HOST proof`; `cd lean && lake build` | Kernel-checked theorems and the `CheckAxioms` gate verdict; build output in `lean/.lake/` (ignored) |
 | Git | `git rev-parse HEAD`; `git log --show-signature -1` | Revision and signature evidence on stdout |

@@ -87,8 +87,9 @@ pub(crate) async fn connect(
         ControlEndpoint::Tls {
             addr,
             identity_path,
+            server_keys,
         } => Ok(Box::new(
-            crate::tls::connect(addr, identity_path, timeout).await?,
+            crate::tls::connect(addr, identity_path, server_keys, timeout).await?,
         )),
     }
 }

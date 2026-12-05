@@ -1,0 +1,224 @@
+{
+  "description": "Shared Ed25519 identity parsing vectors (RFC 8410 PKCS#8 v1/v2 PEM and hex). Rust tls::parse_identity and Go sessionhost.ParseEd25519Identity must return the same result for every vector: ok (with the derived public key), unsupported_ed25519_identity, or invalid_ed25519_private_key.",
+  "vectors": [
+    {
+      "name": "v1_rfc8410",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "v2_public_key_implicit_rfc8410",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "v2_public_key_explicit_ring",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFMCAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\noSMDIQB5tVYuj+ZU+UB4sRLoqYunkB+FOuaVvtfg45ELrQSWZA==\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "v2_without_public_key",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "v1_with_attributes",
+      "text": "-----BEGIN PRIVATE KEY-----\nME8CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\noB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJz\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "v2_attributes_and_public_key",
+      "text": "-----BEGIN PRIVATE KEY-----\nMHICAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\noB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAebVWLo/mVPlAeLES\n6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PRIVATE KEY-----\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "hex_seed_32",
+      "text": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "hex_seed_and_public_64",
+      "text": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2079b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664\n",
+      "result": "ok",
+      "public_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    },
+    {
+      "name": "hex_seed_and_wrong_public_64",
+      "text": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\n",
+      "result": "invalid_ed25519_private_key"
+    },
+    {
+      "name": "v2_public_key_mismatch",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAIVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=\n-----END PRIVATE KEY-----\n",
+      "result": "invalid_ed25519_private_key"
+    },
+    {
+      "name": "outer_sequence_length_too_long",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC8CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "outer_sequence_length_too_short",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC0CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "trailing_byte_after_outer_sequence",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\nAA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "trailing_byte_inside_outer_sequence",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC8CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\nAA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "outer_length_non_minimal_long_form",
+      "text": "-----BEGIN PRIVATE KEY-----\nMIEuAgEAMAUGAytlcAQiBCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\nIA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "not_a_sequence",
+      "text": "-----BEGIN PRIVATE KEY-----\nMS4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "version_2",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQIwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "version_two_bytes",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC8CAgAAMAUGAytlcAQiBCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\nIA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "algorithm_null_parameters",
+      "text": "-----BEGIN PRIVATE KEY-----\nMDACAQAwBwYDK2VwBQAEIgQgAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0e\nHyA=\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "algorithm_x25519_oid",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "seed_31_bytes",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC0CAQAwBQYDK2VwBCEEHwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "seed_33_bytes",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC8CAQAwBQYDK2VwBCMEIQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\nAA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "trailing_byte_inside_private_key_octets",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC8CAQAwBQYDK2VwBCMEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\nAA==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "private_key_not_octet_string",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIDIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "v1_with_public_key",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "v2_public_key_wrong_length",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFACAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSAAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60Elg==\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "v2_public_key_unused_bits",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEBebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "v2_trailing_after_public_key",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFICAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQA\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "empty_der",
+      "text": "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_label_ec_private_key",
+      "text": "-----BEGIN EC PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END EC PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_label_encrypted",
+      "text": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END ENCRYPTED PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_header_line",
+      "text": "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_trailing_garbage_after_end",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\ngarbage\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_two_blocks",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_missing_end",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_end_label_mismatch",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END EC PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_invalid_base64",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g!\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_interior_cr_in_body",
+      "text": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIE\rIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity",
+      "public_hex": ""
+    },
+    {
+      "name": "pem_missing_padding",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "pem_noncanonical_trailing_bits",
+      "text": "-----BEGIN PRIVATE KEY-----\nMFECAQEwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\ngSEAebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmR=\n-----END PRIVATE KEY-----\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "hex_seed_odd_length",
+      "text": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2\n",
+      "result": "unsupported_ed25519_identity"
+    },
+    {
+      "name": "hex_seed_31_bytes",
+      "text": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n",
+      "result": "unsupported_ed25519_identity"
+    }
+  ]
+}

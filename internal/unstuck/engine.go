@@ -31,13 +31,53 @@ func (e *Engine) ResetRetries() {
 	clear(e.retries)
 }
 
+// workspaceTrustRuleIDs names the workspace-trust rules. While one of them is
+// visible with the notify-only action (after merging same-ID overrides), it
+// takes strict precedence over every other rule on the same screen: no
+// keys/text/continue rule may fire, even while the trust rule is cooling down
+// or exhausted. An explicit same-ID override with a non-notify action is the
+// operator's opt-in and lifts the gate.
+var workspaceTrustRuleIDs = [...]string{"claude-workspace-trust-confirm", "workspace-trust-confirm"}
+
+func isNotifyOnlyTrust(r Rule) bool {
+	if r.Action != ActionNotifySupervisor {
+		return false
+	}
+	for _, id := range workspaceTrustRuleIDs {
+		if r.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func eligible(r Rule, harness string, onlyModal bool) bool {
+	if !harnessMatches(r.Harness, harness) {
+		return false
+	}
+	return !(onlyModal && !r.MatchWhenModal && r.Action != ActionKeys && r.Action != ActionNotifySupervisor)
+}
+
+// trustGateLocked reports whether a notify-only workspace-trust rule eligible
+// for this scan matches text. It reads no retry state, so cooldown and
+// exhaustion of the trust rule never lift the gate.
+func (e *Engine) trustGateLocked(harness, text string, onlyModal bool) bool {
+	for _, c := range e.compiled {
+		if isNotifyOnlyTrust(c.rule) && eligible(c.rule, harness, onlyModal) && c.re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
 // Test evaluates rules statelessly (ignoring cooldown/retry counters) for CLI testing.
 func (e *Engine) Test(harness, text string) (MatchResult, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	_ = e.reloadLocked(false)
+	gate := e.trustGateLocked(harness, text, false)
 	for _, c := range e.compiled {
-		if !harnessMatches(c.rule.Harness, harness) {
+		if !harnessMatches(c.rule.Harness, harness) || (gate && !isNotifyOnlyTrust(c.rule)) {
 			continue
 		}
 		if loc := c.re.FindString(text); loc != "" {
@@ -80,11 +120,9 @@ func (e *Engine) evaluateInternal(harness, text string, onlyModal, escalateOnExh
 	if now.IsZero() {
 		now = time.Now()
 	}
+	gate := e.trustGateLocked(harness, text, onlyModal)
 	for _, c := range e.compiled {
-		if !harnessMatches(c.rule.Harness, harness) {
-			continue
-		}
-		if onlyModal && !c.rule.MatchWhenModal && c.rule.Action != ActionKeys && c.rule.Action != ActionNotifySupervisor {
+		if !eligible(c.rule, harness, onlyModal) || (gate && !isNotifyOnlyTrust(c.rule)) {
 			continue
 		}
 		loc := c.re.FindString(text)

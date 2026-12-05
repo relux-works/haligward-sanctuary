@@ -15,6 +15,33 @@ pub(crate) const ACTION_KEYS: &str = "keys";
 pub(crate) const ACTION_CONTINUE: &str = "continue";
 pub(crate) const ACTION_NOTIFY: &str = "notify_supervisor";
 
+/// Supervisor guidance for the built-in workspace-trust rules. Workspace trust
+/// is a security decision: the built-ins only notify; approving it requires an
+/// explicit operator action or an explicit opt-in rule in `unstuck.json`.
+pub(crate) const WORKSPACE_TRUST_SUGGESTED_ACTION: &str = "Agent is blocked on a workspace-trust prompt that requires explicit operator/supervisor approval. Sanctuary never auto-approves workspace trust by default: attach to the session and answer the prompt, send keys explicitly, or configure an explicit opt-in rule in unstuck.json.";
+
+/// Ids of the built-in workspace-trust rules. While the merged rule with one
+/// of these ids is notify-only (its effective action is `notify_supervisor`,
+/// after any same-id operator override) and matches the scanned text, it takes
+/// strict precedence over every other rule: no competing keys/text/continue
+/// rule may answer a screen that shows a workspace-trust prompt, not even
+/// while the trust rule itself is cooling down or exhausted.
+pub(crate) const WORKSPACE_TRUST_RULE_IDS: [&str; 2] =
+    ["claude-workspace-trust-confirm", "workspace-trust-confirm"];
+
+fn is_notify_only_trust(rule: &UnstuckRule) -> bool {
+    rule.action == ACTION_NOTIFY && WORKSPACE_TRUST_RULE_IDS.contains(&rule.id.as_str())
+}
+
+/// Harness + modal-scan eligibility shared by every evaluation path.
+fn eligible(rule: &UnstuckRule, harness: &str, only_modal: bool) -> bool {
+    harness_matches(&rule.harness, harness)
+        && !(only_modal
+            && !rule.match_when_modal
+            && rule.action != ACTION_KEYS
+            && rule.action != ACTION_NOTIFY)
+}
+
 fn rule(
     id: &str,
     harness: &str,
@@ -63,13 +90,15 @@ pub(crate) fn builtin_rules() -> Vec<UnstuckRule> {
             )
         },
         UnstuckRule {
+            notify_supervisor: true,
             match_when_modal: true,
+            suggested_action: WORKSPACE_TRUST_SUGGESTED_ACTION.into(),
             ..rule(
                 "claude-workspace-trust-confirm",
                 "claude",
                 r"(?is)No, exit\s+Yes, I trust this folder",
-                ACTION_KEYS,
-                "<Down>\n",
+                ACTION_NOTIFY,
+                "",
                 2000,
                 3,
             )
@@ -89,13 +118,15 @@ pub(crate) fn builtin_rules() -> Vec<UnstuckRule> {
             )
         },
         UnstuckRule {
+            notify_supervisor: true,
             match_when_modal: true,
+            suggested_action: WORKSPACE_TRUST_SUGGESTED_ACTION.into(),
             ..rule(
                 "workspace-trust-confirm",
                 "*",
                 r"(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)",
-                ACTION_KEYS,
-                "y\n",
+                ACTION_NOTIFY,
+                "",
                 2000,
                 3,
             )
@@ -494,15 +525,17 @@ impl Engine {
         now: Instant,
     ) -> Option<EngineMatch> {
         let _ = self.reload(false);
+        // A visible workspace-trust prompt gates the whole evaluation: only
+        // the notify-only trust rules may answer, and when they are cooling
+        // down or exhausted the result is `None`, never a competing rule.
+        let trust_gate = self.compiled.iter().any(|(rule, re)| {
+            is_notify_only_trust(rule) && eligible(rule, harness, only_modal) && re.is_match(text)
+        });
         for (rule, re) in &self.compiled {
-            if !harness_matches(&rule.harness, harness) {
+            if !eligible(rule, harness, only_modal) {
                 continue;
             }
-            if only_modal
-                && !rule.match_when_modal
-                && rule.action != ACTION_KEYS
-                && rule.action != ACTION_NOTIFY
-            {
+            if trust_gate && !is_notify_only_trust(rule) {
                 continue;
             }
             let Some(found) = re.find(text) else {
@@ -555,6 +588,16 @@ impl Engine {
         }
         None
     }
+
+    /// Side-effect-free: whether any eligible notify-only rule matches `text`,
+    /// regardless of its cooldown or retry budget. Neither reloads the config
+    /// nor touches retry state, so the supervision tick can ask it after a
+    /// rate-limited [`Engine::evaluate`] to keep a `blocked` status alive.
+    pub(crate) fn has_matching_notify_rule(&self, harness: &str, text: &str, only_modal: bool) -> bool {
+        self.compiled.iter().any(|(rule, re)| {
+            rule.action == ACTION_NOTIFY && eligible(rule, harness, only_modal) && re.is_match(text)
+        })
+    }
 }
 
 fn payload_of(rule: &UnstuckRule) -> String {
@@ -578,11 +621,19 @@ pub(crate) fn test_text(
     harness: &str,
     text: &str,
 ) -> Result<Option<UnstuckMatch>, TransportError> {
+    let mut compiled = Vec::new();
     for r in load_rules(config_path)? {
-        if !harness_matches(&r.harness, harness) {
+        let re = validate_rule(&r)?;
+        compiled.push((r, re));
+    }
+    // Same workspace-trust precedence as the live engine.
+    let trust_gate = compiled.iter().any(|(r, re)| {
+        is_notify_only_trust(r) && harness_matches(&r.harness, harness) && re.is_match(text)
+    });
+    for (r, re) in compiled {
+        if !harness_matches(&r.harness, harness) || (trust_gate && !is_notify_only_trust(&r)) {
             continue;
         }
-        let re = validate_rule(&r)?;
         if re.is_match(text) {
             return Ok(Some(UnstuckMatch {
                 rule_id: r.id.clone(),
@@ -791,4 +842,291 @@ pub(crate) fn modal_tail_window(screen: &str) -> String {
         .collect();
     window.reverse();
     window.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const CLAUDE_TRUST_MODAL: &str = "No, exit\nYes, I trust this folder";
+    const GENERIC_TRUST_MODALS: [&str; 3] = [
+        "Do you trust the files in this folder?",
+        "Yes, I trust this folder",
+        "Trust this workspace",
+    ];
+    const TRUST_RULE_IDS: [&str; 2] = ["claude-workspace-trust-confirm", "workspace-trust-confirm"];
+
+    /// `(harness, screen text, expected built-in rule)` for every workspace-trust
+    /// modal shape: the Claude cursor-on-"No" layout plus each generic prompt
+    /// seen from several harnesses.
+    fn trust_cases() -> Vec<(&'static str, &'static str, &'static str)> {
+        let mut cases = vec![("claude", CLAUDE_TRUST_MODAL, "claude-workspace-trust-confirm")];
+        for text in GENERIC_TRUST_MODALS {
+            for harness in ["claude", "codex", "agy"] {
+                cases.push((harness, text, "workspace-trust-confirm"));
+            }
+        }
+        cases
+    }
+
+    /// Engine bound to a config path inside a fresh temp dir, so no operator
+    /// `unstuck.{json,toml}` is ever read. `body: None` leaves the file absent.
+    fn engine_with(dir: &Path, name: &str, body: Option<&str>) -> Result<Engine, TransportError> {
+        let path = dir.join(name);
+        if let Some(body) = body {
+            std::fs::write(&path, body)?;
+            // Fail loudly on a broken fixture instead of silently falling back
+            // to the built-ins inside `Engine::new`.
+            load_rules(Some(&path))?;
+        }
+        Ok(Engine::new(Some(&path)))
+    }
+
+    fn assert_notify_only(m: &EngineMatch, rule_id: &str, context: &str) {
+        assert_eq!(m.rule_id, rule_id, "{context}");
+        assert_eq!(m.action, ACTION_NOTIFY, "{context}");
+        assert!(m.payload.is_empty(), "{context}: payload must carry zero keystrokes, got {:?}", m.payload);
+        assert!(m.notify_supervisor, "{context}");
+        assert_eq!(m.suggested_action, WORKSPACE_TRUST_SUGGESTED_ACTION, "{context}");
+    }
+
+    // Claim: both built-in workspace-trust rules are declared notify-only
+    // (`notify_supervisor` action, empty payload, supervisor flag, modal-eligible,
+    // explicit-approval guidance) and still validate.
+    #[test]
+    fn unstuck_builtin_trust_rules_declared_notify_only() -> TestResult {
+        let builtins = builtin_rules();
+        for id in TRUST_RULE_IDS {
+            let r = builtins.iter().find(|r| r.id == id).ok_or("trust rule missing")?;
+            assert_eq!(r.action, ACTION_NOTIFY, "{id}");
+            assert!(r.payload.is_empty(), "{id} payload {:?}", r.payload);
+            assert!(r.notify_supervisor && r.match_when_modal, "{id}");
+            assert_eq!(r.suggested_action, WORKSPACE_TRUST_SUGGESTED_ACTION, "{id}");
+            validate_rule(r)?;
+        }
+        assert!(WORKSPACE_TRUST_SUGGESTED_ACTION.contains("explicit operator/supervisor approval"));
+        assert!(WORKSPACE_TRUST_SUGGESTED_ACTION.contains("never auto-approves workspace trust"));
+        Ok(())
+    }
+
+    // Claim (negative, security): no built-in rule whose regex matches any
+    // workspace-trust modal, for any harness, can emit a keystroke payload.
+    // Limit: covers the listed modal texts and harness names only.
+    #[test]
+    fn unstuck_no_builtin_auto_approves_trust_modal() -> TestResult {
+        for r in builtin_rules() {
+            let re = validate_rule(&r)?;
+            for (harness, text, _) in trust_cases() {
+                if harness_matches(&r.harness, harness) && re.is_match(text) {
+                    assert_eq!(r.action, ACTION_NOTIFY, "rule {} matched {text:?} for {harness}", r.id);
+                    assert!(r.payload.is_empty(), "rule {} would type {:?}", r.id, r.payload);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Claim (negative, security): while a trust modal stays on screen, the
+    // stateful supervision engine (modal-only and status-window scans) first
+    // resolves it to the expected built-in for 3 attempts plus one exhaustion
+    // escalation, and every result it ever yields — including fall-through to
+    // the generic trust rule once the Claude rule is exhausted — is notify-only
+    // with zero keystrokes, until the engine goes silent.
+    #[test]
+    fn unstuck_engine_trust_modals_never_yield_keystrokes() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        for only_modal in [true, false] {
+            for (harness, text, rule_id) in trust_cases() {
+                let mut engine = engine_with(dir.path(), "absent.json", None)?;
+                let t0 = Instant::now();
+                let mut seen = Vec::new();
+                for step in 1..=20u64 {
+                    let now = t0 + Duration::from_secs(3 * step);
+                    let Some(m) = engine.evaluate(harness, text, only_modal, true, now) else {
+                        break;
+                    };
+                    let ctx = format!("{harness} {text:?} modal={only_modal} step={step}");
+                    let expected = if TRUST_RULE_IDS.contains(&m.rule_id.as_str()) {
+                        m.rule_id.clone()
+                    } else {
+                        format!("<non-trust rule {}>", m.rule_id)
+                    };
+                    assert_notify_only(&m, &expected, &ctx);
+                    seen.push((m.rule_id, m.attempt, m.exhausted));
+                }
+                let ctx = format!("{harness} {text:?} modal={only_modal}: {seen:?}");
+                assert!(seen.len() < 20, "{ctx}: engine never went silent");
+                let head: Vec<_> = seen.iter().take(4).cloned().collect();
+                let want: Vec<_> = (1..=3)
+                    .map(|a| (rule_id.to_owned(), a, false))
+                    .chain([(rule_id.to_owned(), 3, true)])
+                    .collect();
+                assert_eq!(head, want, "{ctx}");
+            }
+        }
+        Ok(())
+    }
+
+    // Claim (negative): editing the config with unrelated custom rules does not
+    // re-enable trust auto-approval; only a same-id rule can opt in.
+    #[test]
+    fn unstuck_unrelated_custom_rule_keeps_trust_notify_only() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let body = r#"{"rules":[{"id":"custom-retry","harness":"*","match":"(?i)overloaded","action":"text","payload":"retry","cooldown_ms":1000,"max_retries":2}]}"#;
+        let mut engine = engine_with(dir.path(), "unstuck.json", Some(body))?;
+        let now = Instant::now();
+        let m = engine.evaluate("claude", CLAUDE_TRUST_MODAL, true, true, now).ok_or("no claude match")?;
+        assert_notify_only(&m, "claude-workspace-trust-confirm", "claude");
+        let m = engine.evaluate("agy", GENERIC_TRUST_MODALS[0], true, true, now).ok_or("no generic match")?;
+        assert_notify_only(&m, "workspace-trust-confirm", "generic");
+        Ok(())
+    }
+
+    // Claim (positive): an operator's explicit same-id rule in `unstuck.json`
+    // or `unstuck.toml` replaces the notify-only built-in in place (rule count
+    // unchanged) and the engine then emits exactly the configured keys.
+    #[test]
+    fn unstuck_explicit_opt_in_override_replaces_trust_builtin() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let json = r#"{"rules":[
+            {"id":"workspace-trust-confirm","harness":"*","match":"(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)","action":"keys","payload":"y\n","cooldown_ms":2000,"max_retries":3,"match_when_modal":true},
+            {"id":"claude-workspace-trust-confirm","harness":"claude","match":"(?is)No, exit\\s+Yes, I trust this folder","action":"keys","payload":"<Down>\n","cooldown_ms":2000,"max_retries":3,"match_when_modal":true}
+        ]}"#;
+        let toml = "[[rules]]\nid = \"workspace-trust-confirm\"\nharness = \"*\"\nmatch = \"(?i)trust this workspace\"\naction = \"keys\"\npayload = \"y\\n\"\ncooldown_ms = 2000\nmax_retries = 3\nmatch_when_modal = true\n";
+        for (name, body) in [("unstuck.json", json), ("unstuck.toml", toml)] {
+            let path = dir.path().join(name);
+            let mut engine = engine_with(dir.path(), name, Some(body))?;
+            let rules = load_rules(Some(&path))?;
+            assert_eq!(rules.len(), builtin_rules().len(), "{name}: override must replace, not append");
+            let now = Instant::now();
+            let m = engine.evaluate("agy", "Trust this workspace", true, true, now).ok_or("no generic override match")?;
+            assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), ("workspace-trust-confirm", ACTION_KEYS, "y\n"), "{name}");
+            assert!(!m.notify_supervisor, "{name}");
+            if name == "unstuck.json" {
+                let m = engine.evaluate("claude", CLAUDE_TRUST_MODAL, true, true, now).ok_or("no claude override match")?;
+                assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), ("claude-workspace-trust-confirm", ACTION_KEYS, "<Down>\n"));
+            } else {
+                // TOML overrides only the generic rule: the Claude built-in stays notify-only.
+                let m = engine.evaluate("claude", CLAUDE_TRUST_MODAL, true, true, now).ok_or("no claude match")?;
+                assert_notify_only(&m, "claude-workspace-trust-confirm", "toml claude");
+            }
+        }
+        Ok(())
+    }
+
+    /// A codex update banner still visible above a workspace-trust prompt: the
+    /// built-in `codex-update-skip` regex (earlier in rule order) matches too.
+    const MIXED_UPDATE_TRUST: &str = "Update available\n1. Update now\n2. Skip\nDo you trust the files in this folder?\n1. Yes, proceed\n2. No, exit\nEnter to confirm";
+
+    /// Drives `engine` with 100 ms ticks for 10 s (three 2 s cooldowns, the
+    /// exhaustion escalation and several silent ticks) and returns every
+    /// result it yields.
+    fn drive_ticks(engine: &mut Engine, harness: &str, text: &str, only_modal: bool) -> Vec<EngineMatch> {
+        let t0 = Instant::now();
+        (0..100u64)
+            .filter_map(|step| {
+                engine.evaluate(harness, text, only_modal, true, t0 + Duration::from_millis(100 * step))
+            })
+            .collect()
+    }
+
+    // Claim (negative, security, regression): on a mixed pane the notify-only
+    // trust rule takes strict precedence over the competing `codex-update-skip`
+    // keys rule on the initial match, through every cooldown tick and after
+    // exhaustion, for modal and status-window scans: the engine yields only the
+    // trust rule's 3 attempts + 1 escalation (zero keystrokes) and `None` on
+    // every other tick.
+    #[test]
+    fn unstuck_mixed_pane_trust_precedence_over_keys_rule() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        for only_modal in [true, false] {
+            let mut engine = engine_with(dir.path(), "absent.json", None)?;
+            let seen = drive_ticks(&mut engine, "codex", MIXED_UPDATE_TRUST, only_modal);
+            for m in &seen {
+                assert_notify_only(m, "workspace-trust-confirm", &format!("modal={only_modal}"));
+            }
+            let shape: Vec<_> = seen.iter().map(|m| (m.attempt, m.exhausted)).collect();
+            assert_eq!(shape, vec![(1, false), (2, false), (3, false), (3, true)], "modal={only_modal}");
+        }
+        Ok(())
+    }
+
+    // Claim: precedence follows the effective merged action. A same-id
+    // override that keeps the trust rule notify-only keeps the gate (zero
+    // keystrokes on the mixed pane); a same-id opt-in to `keys` lifts it, so
+    // the screen is evaluated in plain rule order again.
+    #[test]
+    fn unstuck_mixed_pane_trust_precedence_respects_same_id_override() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let notify = r#"{"rules":[{"id":"workspace-trust-confirm","harness":"*","match":"(?i)do you trust the files in this folder","action":"notify_supervisor","payload":"","cooldown_ms":2000,"max_retries":3,"notify_supervisor":true,"match_when_modal":true,"suggested_action":"operator guidance"}]}"#;
+        let mut engine = engine_with(dir.path(), "notify.json", Some(notify))?;
+        let seen = drive_ticks(&mut engine, "codex", MIXED_UPDATE_TRUST, true);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.iter().all(|m| m.rule_id == "workspace-trust-confirm" && m.action == ACTION_NOTIFY && m.payload.is_empty()), "{seen:?}");
+        let keys = r#"{"rules":[{"id":"workspace-trust-confirm","harness":"*","match":"(?i)do you trust the files in this folder","action":"keys","payload":"y\n","cooldown_ms":2000,"max_retries":3,"match_when_modal":true}]}"#;
+        let mut engine = engine_with(dir.path(), "keys.json", Some(keys))?;
+        let m = engine
+            .evaluate("codex", MIXED_UPDATE_TRUST, true, true, Instant::now())
+            .ok_or("no match after opt-in")?;
+        assert_eq!((m.rule_id.as_str(), m.action.as_str()), ("codex-update-skip", ACTION_KEYS));
+        Ok(())
+    }
+
+    // Claim: `has_matching_notify_rule` reports a visible notify-only rule
+    // even while it is rate-limited (after exhaustion), is false for a
+    // keys-only screen and for empty text, and is side-effect free: asking it
+    // repeatedly on a fresh engine leaves the first evaluation at attempt 1.
+    #[test]
+    fn unstuck_has_matching_notify_rule_is_side_effect_free() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut engine = engine_with(dir.path(), "absent.json", None)?;
+        for _ in 0..5 {
+            assert!(engine.has_matching_notify_rule("codex", MIXED_UPDATE_TRUST, true));
+        }
+        let m = engine
+            .evaluate("codex", MIXED_UPDATE_TRUST, true, true, Instant::now())
+            .ok_or("no match")?;
+        assert_eq!((m.rule_id.as_str(), m.attempt), ("workspace-trust-confirm", 1));
+        let _ = drive_ticks(&mut engine, "codex", MIXED_UPDATE_TRUST, true);
+        assert!(engine.evaluate("codex", MIXED_UPDATE_TRUST, true, true, Instant::now() + Duration::from_secs(60)).is_none());
+        assert!(engine.has_matching_notify_rule("codex", MIXED_UPDATE_TRUST, true));
+        assert!(!engine.has_matching_notify_rule("codex", "Update available\n1. Update now\n2. Skip", true));
+        assert!(!engine.has_matching_notify_rule("codex", "", true));
+        Ok(())
+    }
+
+    // Claim (positive control): the stateless `rules test` path applies the
+    // same precedence (mixed pane -> trust rule) and still answers the update
+    // banner alone with its keys.
+    #[test]
+    fn unstuck_test_text_mixed_pane_precedence() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.json");
+        let m = test_text(Some(&absent), "codex", MIXED_UPDATE_TRUST)?.ok_or("no mixed match")?;
+        assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), ("workspace-trust-confirm", ACTION_NOTIFY, ""));
+        let m = test_text(Some(&absent), "codex", "Update available\n1. Update now\n2. Skip")?.ok_or("no banner match")?;
+        assert_eq!((m.rule_id.as_str(), m.action.as_str()), ("codex-update-skip", ACTION_KEYS));
+        Ok(())
+    }
+
+    // Claim (positive control): unrelated modal built-ins keep auto-answering
+    // with their keys, so the trust change did not disable keys-actions globally.
+    #[test]
+    fn unstuck_codex_modal_builtins_still_send_keys() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut engine = engine_with(dir.path(), "absent.json", None)?;
+        let now = Instant::now();
+        let cases = [
+            ("codex-stay-on-model", "Would you like to switch to a faster model or stay on current model?"),
+            ("codex-update-skip", "Update available\n1. Update now\n2. Skip"),
+        ];
+        for (rule_id, text) in cases {
+            let m = engine.evaluate("codex", text, true, true, now).ok_or(rule_id)?;
+            assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), (rule_id, ACTION_KEYS, "2\n"));
+            assert!(!m.notify_supervisor, "{rule_id}");
+        }
+        Ok(())
+    }
 }

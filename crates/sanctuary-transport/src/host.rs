@@ -161,6 +161,9 @@ pub(crate) struct Host {
     unstuck: Mutex<Engine>,
     self_token: Option<Zeroizing<String>>,
     self_ref: std::sync::Weak<Host>,
+    /// `ssh-ed25519 <b64>` of the persistent host key once the remote TLS
+    /// listener is active; reported by `status` so clients can pin it.
+    tls_host_public_key: std::sync::OnceLock<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -644,8 +647,19 @@ impl Host {
             shutdown_tx,
             unstuck: Mutex::new(unstuck),
             self_token: self_token_from_env(),
+            tls_host_public_key: std::sync::OnceLock::new(),
             cfg,
         }))
+    }
+
+    /// Records the served host key (first call wins; one listener per host).
+    pub(crate) fn set_tls_host_public_key(&self, line: String) {
+        let _ = self.tls_host_public_key.set(line);
+    }
+
+    /// Pinnable host key line while remote TLS is active.
+    pub(crate) fn tls_host_public_key(&self) -> Option<String> {
+        self.tls_host_public_key.get().cloned()
     }
 
     /// Starts the runner (headless) or interactive backend, claims the
@@ -2683,6 +2697,9 @@ impl Host {
             } else {
                 let screen = self.capture(&interactive).await;
                 let (ready, reason) = unstuck::is_input_ready(&screen);
+                // A notify-only prompt still on screen keeps Sanctuary's
+                // `blocked` status even when the pane otherwise looks ready.
+                let notify_visible = ready && self.notify_rule_visible(&screen, reason);
                 let run_heuristics = self
                     .commit(|inner, s| {
                         // A newer child OSC 7501 report arrived while we were
@@ -2703,8 +2720,10 @@ impl Host {
                             apply_guard(s, next);
                         }
                         // Clear synthetic unstuck blocked status once the
-                        // screen recovers to ready.
+                        // screen recovers to ready and no notify-only prompt
+                        // is visible any more.
                         if ready
+                            && !notify_visible
                             && !inner.program_status_from_child
                             && inner
                                 .program_status
@@ -2905,18 +2924,33 @@ impl Host {
         }
     }
 
-    async fn run_unstuck(&self, interactive: &Interactive, screen: &str, reason: &str) {
-        let (text, only_modal) = match reason {
-            "input_empty" => (unstuck::active_status_window(screen), false),
-            "modal_menu" | "no_prompt_found" => (unstuck::modal_tail_window(screen), true),
-            _ => return,
+    /// Side-effect free: whether a notify-only rule still matches the window
+    /// `run_unstuck` scans for this screen (cooldown and retry budget ignored).
+    fn notify_rule_visible(&self, screen: &str, reason: &str) -> bool {
+        let Some((text, only_modal)) = unstuck_window(screen, reason) else {
+            return false;
         };
-        if text.trim().is_empty() {
+        lock(&self.unstuck).has_matching_notify_rule(&self.harness(), &text, only_modal)
+    }
+
+    async fn run_unstuck(&self, interactive: &Interactive, screen: &str, reason: &str) {
+        let Some((text, only_modal)) = unstuck_window(screen, reason) else {
             return;
-        }
+        };
         let harness = self.harness();
-        let found = lock(&self.unstuck).evaluate(&harness, &text, only_modal, true, Instant::now());
+        let (found, notify_visible) = {
+            let mut engine = lock(&self.unstuck);
+            let found = engine.evaluate(&harness, &text, only_modal, true, Instant::now());
+            let visible = found.is_none() && engine.has_matching_notify_rule(&harness, &text, only_modal);
+            (found, visible)
+        };
         let Some(m) = found else {
+            // A notify-only prompt that is merely rate-limited (cooldown) or
+            // exhausted is still blocking the agent: keep `blocked` until the
+            // prompt leaves the screen.
+            if notify_visible {
+                return;
+            }
             let mut inner = self.lock();
             if !inner.program_status_from_child
                 && inner
@@ -3002,6 +3036,18 @@ impl Host {
 }
 
 const RUNNER_PARTIAL_CAP: usize = 64 * 1024;
+
+/// The text window and modal-only flag the unstuck engine scans for a screen
+/// classified as `reason`; `None` when that classification is never scanned
+/// or the window is blank.
+fn unstuck_window(screen: &str, reason: &str) -> Option<(String, bool)> {
+    let (text, only_modal) = match reason {
+        "input_empty" => (unstuck::active_status_window(screen), false),
+        "modal_menu" | "no_prompt_found" => (unstuck::modal_tail_window(screen), true),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some((text, only_modal))
+}
 
 
 fn io_code(e: &TransportError) -> String {

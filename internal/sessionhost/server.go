@@ -40,6 +40,8 @@ type Response struct {
 	Runner          *runner.Response `json:"runner,omitempty"`
 	WaitDelivery    *WaitDelivery    `json:"wait_delivery,omitempty"`
 	InterruptedPIDs []int            `json:"interrupted_pids,omitempty"`
+	// TLSHostPublicKey is set on status responses while remote TLS is active.
+	TLSHostPublicKey string `json:"tls_host_public_key,omitempty"`
 }
 
 // Serve is a fixture control endpoint. Kernel UID checks do not isolate agents
@@ -328,7 +330,11 @@ func execute(ctx context.Context, timeout time.Duration, host *Host, request Req
 			code = "stop_unknown"
 		}
 	}
-	return Response{Code: code, State: host.Snapshot(), Runner: child, InterruptedPIDs: interruptedPIDs}
+	response := Response{Code: code, State: host.Snapshot(), Runner: child, InterruptedPIDs: interruptedPIDs}
+	if request.Op == "status" {
+		response.TLSHostPublicKey = host.TLSHostPublicKey()
+	}
+	return response
 }
 
 func Call(ctx context.Context, socket string, request Request) (Response, error) {

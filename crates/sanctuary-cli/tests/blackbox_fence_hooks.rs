@@ -370,7 +370,9 @@ fn e2e_repeatable_wakehooks_goal_lifecycle_and_failure_logging() -> Res<()> {
     assert_eq!(set["code"], "ok", "{set}");
     assert_eq!(host.json(&["goal", "advance"])?["code"], "ok");
     let st = host.wait(10, |s| {
-        hook_of(s, "h-locked").is_some_and(|h| h["last_delivery_error"].as_str().is_some_and(|e| !e.is_empty()))
+        hook_of(s, "h-locked")
+            .is_some_and(|h| h["last_delivery_error"].as_str().is_some_and(|e| !e.is_empty()))
+            && hook_of(s, "h-done").is_some_and(|h| h["fired_count"] == 3)
     })?;
     let failed = hook_of(&st, "h-locked").ok_or("failing hook removed")?;
     let error = failed["last_delivery_error"].as_str().unwrap_or_default();

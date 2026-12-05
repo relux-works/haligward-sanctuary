@@ -140,6 +140,11 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         } else {
             GoSlice::from(interrupted)
         },
+        tls_host_public_key: if matches!(op, ControlOp::Status) {
+            host.tls_host_public_key()
+        } else {
+            None
+        },
     }
 }
 
@@ -717,9 +722,11 @@ async fn setup_tls(
     if !remote {
         return Ok(None);
     }
-    let config = crate::tls::server_config(&host.cfg.home_dir.join("authorized_keys"))?;
+    let tls = crate::tls::server_config(&host.cfg.home_dir)?;
     let listener = TcpListener::bind(addr).await?;
-    Ok(Some((listener, tokio_rustls::TlsAcceptor::from(config))))
+    host.set_tls_host_public_key(crate::tls::format_authorized_key(&tls.public, ""));
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls.config);
+    Ok(Some((listener, acceptor)))
 }
 
 /// Address the TLS listener actually bound (for `127.0.0.1:0` configs).

@@ -2,6 +2,7 @@ package sanctuarycli
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -152,7 +153,7 @@ func waitCmd(args []string) {
 
 func cliCall(args []string, op string) {
 	flags := flag.NewFlagSet(op, flag.ExitOnError)
-	var homeDir, execution, socket, id, ref, prompt, remoteAddr, identityPath string
+	var homeDir, execution, socket, id, ref, prompt, remoteAddr, identityPath, serverKey, knownHosts string
 	var offset int
 	var urgent, interrupt bool
 	var timeout time.Duration
@@ -160,8 +161,7 @@ func cliCall(args []string, op string) {
 	flags.StringVar(&execution, "execution", "", "execution identifier")
 	flags.StringVar(&execution, "session", "", "alias for --execution")
 	flags.StringVar(&socket, "socket", "", "absolute host socket")
-	flags.StringVar(&remoteAddr, "remote", "", "remote TLS 1.3 host:port")
-	flags.StringVar(&identityPath, "identity", "", "Ed25519 private key path for remote TLS")
+	remoteFlags(flags, &remoteAddr, &identityPath, &serverKey, &knownHosts)
 	flags.DurationVar(&timeout, "timeout", 5*time.Second, "explicit request deadline")
 	if op == "enqueue" {
 		flags.StringVar(&id, "id", "", "notice identifier")
@@ -178,6 +178,7 @@ func cliCall(args []string, op string) {
 	if flags.NArg() != 0 || (socket == "" && remoteAddr == "") || timeout <= 0 || timeout > time.Minute {
 		fail("invalid_request", 2)
 	}
+	pins := remotePins(flags, homeDir, remoteAddr, identityPath, serverKey, knownHosts)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -187,7 +188,7 @@ func cliCall(args []string, op string) {
 			if err != nil {
 				return sessionhost.Response{}, err
 			}
-			return sessionhost.CallTLS(ctx, remoteAddr, priv, req)
+			return sessionhost.CallTLSPinned(ctx, remoteAddr, priv, pins, req)
 		}
 		return sessionhost.Call(ctx, socket, req)
 	}
@@ -571,21 +572,21 @@ func featuresCmd(args []string) {
 
 func inspectCmd(args []string) {
 	flags := flag.NewFlagSet("inspect", flag.ExitOnError)
-	var homeDir, execution, socket, remoteAddr, identityPath string
+	var homeDir, execution, socket, remoteAddr, identityPath, serverKey, knownHosts string
 	var timeout time.Duration
 	defaultExec := executionFromEnv()
 	flags.StringVar(&homeDir, "home", "", "session-host home directory")
 	flags.StringVar(&execution, "execution", defaultExec, "execution identifier")
 	flags.StringVar(&execution, "session", defaultExec, "alias for --execution")
 	flags.StringVar(&socket, "socket", "", "absolute host socket")
-	flags.StringVar(&remoteAddr, "remote", "", "remote TLS 1.3 host:port")
-	flags.StringVar(&identityPath, "identity", "", "Ed25519 private key path for remote TLS")
+	remoteFlags(flags, &remoteAddr, &identityPath, &serverKey, &knownHosts)
 	flags.DurationVar(&timeout, "timeout", 5*time.Second, "explicit request deadline")
 	flags.Parse(args)
 	socket = resolveSocket(homeDir, execution, socket)
 	if flags.NArg() != 0 || (socket == "" && remoteAddr == "") || timeout <= 0 || timeout > time.Minute {
 		fail("invalid_request", 2)
 	}
+	pins := remotePins(flags, homeDir, remoteAddr, identityPath, serverKey, knownHosts)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var (
@@ -597,7 +598,7 @@ func inspectCmd(args []string) {
 		if lerr != nil {
 			fail(lerr.Error(), 1)
 		}
-		resp, err = sessionhost.CallTLS(ctx, remoteAddr, priv, sessionhost.Request{Op: "status"})
+		resp, err = sessionhost.CallTLSPinned(ctx, remoteAddr, priv, pins, sessionhost.Request{Op: "status"})
 	} else {
 		resp, err = sessionhost.Call(ctx, socket, sessionhost.Request{Op: "status"})
 	}
@@ -681,13 +682,12 @@ func switchModeCmd(args []string) {
 
 func attachCmd(args []string) {
 	flags := flag.NewFlagSet("attach", flag.ExitOnError)
-	var homeDir, execution, socket, remoteAddr, identityPath, interactiveBackend, scrollMode, detachKey string
+	var homeDir, execution, socket, remoteAddr, identityPath, serverKey, knownHosts, interactiveBackend, scrollMode, detachKey string
 	flags.StringVar(&homeDir, "home", "", "session-host home directory")
 	flags.StringVar(&execution, "execution", "", "execution identifier")
 	flags.StringVar(&execution, "session", "", "alias for --execution")
 	flags.StringVar(&socket, "socket", "", "absolute host socket")
-	flags.StringVar(&remoteAddr, "remote", "", "remote TLS 1.3 host:port")
-	flags.StringVar(&identityPath, "identity", "", "Ed25519 private key path for remote TLS")
+	remoteFlags(flags, &remoteAddr, &identityPath, &serverKey, &knownHosts)
 	flags.StringVar(&interactiveBackend, "interactive-backend", "", "interactive backend override: tmux or native")
 	flags.StringVar(&scrollMode, "scroll-mode", "", "native PTY scroll mode override: native or passthrough (defaults to global feature toggle)")
 	flags.StringVar(&detachKey, "detach-key", "", "native PTY detach chord override (e.g. 'ctrl-] d', 'ctrl-b d', 'ctrl-p ctrl-q', or 'none'; defaults to global feature toggle)")
@@ -696,6 +696,7 @@ func attachCmd(args []string) {
 	if socket == "" && remoteAddr == "" {
 		fail("invalid_request", 2)
 	}
+	pins := remotePins(flags, homeDir, remoteAddr, identityPath, serverKey, knownHosts)
 	globalCfg, gerr := sessionhost.LoadGlobalConfig(homeDir)
 	if gerr != nil {
 		fail(gerr.Error(), 2)
@@ -712,7 +713,7 @@ func attachCmd(args []string) {
 			fail(lerr.Error(), 1)
 		}
 		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
-		statusResp, err = sessionhost.CallTLS(cctx, remoteAddr, priv, sessionhost.Request{Op: "status"})
+		statusResp, err = sessionhost.CallTLSPinned(cctx, remoteAddr, priv, pins, sessionhost.Request{Op: "status"})
 		ccancel()
 	} else {
 		statusResp, err = sessionhost.Call(ctx, socket, sessionhost.Request{Op: "status"})
@@ -764,7 +765,7 @@ func attachCmd(args []string) {
 		if lerr != nil {
 			fail(lerr.Error(), 1)
 		}
-		conn, err = sessionhost.DialAttachTLS(streamCtx, remoteAddr, priv)
+		conn, err = sessionhost.DialAttachTLSPinned(streamCtx, remoteAddr, priv, pins)
 	} else {
 		conn, err = sessionhost.DialAttachUnix(streamCtx, socket)
 	}
@@ -1165,4 +1166,82 @@ func freezeCmd(args []string, doFreeze bool) {
 		"standalone_tmux": tmuxRecords,
 	}
 	json.NewEncoder(os.Stdout).Encode(out)
+}
+
+// remoteFlags registers the remote TLS client flags shared by status-style
+// commands, inspect and attach.
+func remoteFlags(flags *flag.FlagSet, remoteAddr, identityPath, serverKey, knownHosts *string) {
+	flags.StringVar(remoteAddr, "remote", "", "remote TLS 1.3 host:port")
+	flags.StringVar(identityPath, "identity", "", "Ed25519 private key path for remote TLS")
+	flags.StringVar(serverKey, "server-key", "", "pinned server Ed25519 key: ssh-ed25519 line, 64-hex, base64, or .pub file path")
+	flags.StringVar(knownHosts, "known-hosts", "", "pinned server keys file (default <home>/known_hosts)")
+}
+
+// remotePins resolves the pinned server keys for a --remote dial before any
+// network contact; with no pin it fails closed (exit 2). Local dials return nil.
+func remotePins(flags *flag.FlagSet, homeDir, remoteAddr, identityPath, serverKey, knownHosts string) []ed25519.PublicKey {
+	pins, err := resolveRemotePins(flags, homeDir, remoteAddr, identityPath, serverKey, knownHosts)
+	if err != nil {
+		fail(err.Error(), 2)
+	}
+	return pins
+}
+
+// resolveRemotePins is remotePins without exiting. Flag presence comes from
+// the parsed FlagSet, so an explicitly empty --server-key= or --known-hosts=
+// is refused (invalid_server_key / invalid_known_hosts) rather than read as
+// "flag not given".
+func resolveRemotePins(flags *flag.FlagSet, homeDir, remoteAddr, identityPath, serverKey, knownHosts string) ([]ed25519.PublicKey, error) {
+	if remoteAddr == "" {
+		return nil, nil
+	}
+	if identityPath == "" {
+		return nil, errors.New("identity_required")
+	}
+	home := homeDir
+	if home == "" {
+		home = sessionhost.DefaultHomeDir()
+	}
+	src := sessionhost.ServerPinSource{ServerKey: serverKey, KnownHosts: knownHosts, Home: home}
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server-key":
+			src.ServerKeySet = true
+		case "known-hosts":
+			src.KnownHostsSet = true
+		}
+	})
+	return sessionhost.ResolveServerPins(src, remoteAddr)
+}
+
+// tlsFingerprintCmd prints the persistent remote TLS host key; --init creates
+// it when absent, otherwise a missing key is host_key_unavailable.
+func tlsFingerprintCmd(args []string) {
+	flags := flag.NewFlagSet("tls-fingerprint", flag.ExitOnError)
+	var homeDir string
+	var initKey bool
+	flags.StringVar(&homeDir, "home", "", "session-host home directory")
+	flags.BoolVar(&initKey, "init", false, "create the host key when absent")
+	flags.Parse(args)
+	if flags.NArg() != 0 {
+		fail("unexpected_arguments", 2)
+	}
+	if homeDir == "" {
+		homeDir = sessionhost.DefaultHomeDir()
+	}
+	load := sessionhost.LoadHostIdentity
+	if initKey {
+		load = sessionhost.LoadOrCreateHostIdentity
+	}
+	identity, err := load(homeDir)
+	if err != nil {
+		fail(err.Error(), 1)
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"code":        "ok",
+		"public_key":  identity.PublicKeyLine(),
+		"fingerprint": identity.Fingerprint(),
+		"key_path":    identity.KeyPath,
+		"pub_path":    identity.PubPath,
+	})
 }

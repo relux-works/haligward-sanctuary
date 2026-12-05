@@ -19,6 +19,12 @@ const (
 	ActionNotifySupervisor = "notify_supervisor"
 )
 
+// WorkspaceTrustSuggestedAction is the supervisor guidance for the built-in
+// workspace-trust rules. Workspace trust is a security decision: the built-ins
+// only notify; approving it requires an explicit operator action or an
+// explicit opt-in rule in unstuck.json.
+const WorkspaceTrustSuggestedAction = "Agent is blocked on a workspace-trust prompt that requires explicit operator/supervisor approval. Sanctuary never auto-approves workspace trust by default: attach to the session and answer the prompt, send keys explicitly, or configure an explicit opt-in rule in unstuck.json."
+
 type Rule struct {
 	ID               string `json:"id"`
 	Harness          string `json:"harness"`
@@ -124,15 +130,17 @@ func BuiltinRules() []Rule {
 			Builtin:        true,
 		},
 		{
-			ID:             "claude-workspace-trust-confirm",
-			Harness:        "claude",
-			Match:          `(?is)No, exit\s+Yes, I trust this folder`,
-			Action:         ActionKeys,
-			Payload:        "<Down>\n",
-			CooldownMs:     2000,
-			MaxRetries:     3,
-			MatchWhenModal: true,
-			Builtin:        true,
+			ID:               "claude-workspace-trust-confirm",
+			Harness:          "claude",
+			Match:            `(?is)No, exit\s+Yes, I trust this folder`,
+			Action:           ActionNotifySupervisor,
+			Payload:          "",
+			CooldownMs:       2000,
+			MaxRetries:       3,
+			NotifySupervisor: true,
+			MatchWhenModal:   true,
+			SuggestedAction:  WorkspaceTrustSuggestedAction,
+			Builtin:          true,
 		},
 		{
 			ID:               "claude-safeguard-flag-stay",
@@ -148,15 +156,17 @@ func BuiltinRules() []Rule {
 			Builtin:          true,
 		},
 		{
-			ID:             "workspace-trust-confirm",
-			Harness:        "*",
-			Match:          `(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)`,
-			Action:         ActionKeys,
-			Payload:        "y\n",
-			CooldownMs:     2000,
-			MaxRetries:     3,
-			MatchWhenModal: true,
-			Builtin:        true,
+			ID:               "workspace-trust-confirm",
+			Harness:          "*",
+			Match:            `(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)`,
+			Action:           ActionNotifySupervisor,
+			Payload:          "",
+			CooldownMs:       2000,
+			MaxRetries:       3,
+			NotifySupervisor: true,
+			MatchWhenModal:   true,
+			SuggestedAction:  WorkspaceTrustSuggestedAction,
+			Builtin:          true,
 		},
 		{
 			ID:         "transient-stream-drop-retry",

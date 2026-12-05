@@ -18,7 +18,7 @@ use std::{
 };
 
 const COMMON: &str = "home execution session socket timeout";
-const REMOTE: &str = "home execution session socket timeout remote identity";
+const REMOTE: &str = "home execution session socket timeout remote identity server-key known-hosts";
 pub(crate) fn emit(value: &impl Serialize) -> Result<()> {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{}", to_go_json(value)?)?;
@@ -52,7 +52,17 @@ pub(crate) fn client(f: &Flags, duration: Duration) -> Result<ControlClient> {
         let identity = f
             .optional("identity")
             .ok_or_else(|| CliError::args("identity_required"))?;
-        return Ok(ControlClient::tls(remote, identity, duration));
+        // Fail closed before dialing: an unpinned remote is never contacted.
+        // Flag presence is kept: an explicit `--server-key=` / `--known-hosts=`
+        // with an empty value is refused, never treated as "not given".
+        let source = transport::ServerPinSource {
+            server_key: f.get("server-key").map(str::to_owned),
+            known_hosts: f.get("known-hosts").map(PathBuf::from),
+            home: home(f),
+        };
+        let pins = transport::resolve_server_pins(&source, &remote)
+            .map_err(|e| CliError::args(e.to_string()))?;
+        return Ok(ControlClient::tls(remote, identity, pins, duration));
     }
     let socket = if let Some(socket) = f.optional("socket") {
         PathBuf::from(socket)
@@ -161,6 +171,18 @@ pub async fn run(args: &[String]) -> Result<u8> {
             Ok(0)
         }
         "attach" => attach(args).await,
+        "tls-fingerprint" => {
+            let f = parse(args, "home", "init")?;
+            let info = transport::host_key_info(&home(&f), f.boolean("init", false))?;
+            emit(&json!({
+                "code": "ok",
+                "public_key": info.public_key,
+                "fingerprint": info.fingerprint,
+                "key_path": info.key_path,
+                "pub_path": info.pub_path,
+            }))?;
+            Ok(0)
+        }
         "freeze" | "unfreeze" => freeze(command, args).await,
         "status" | "observe" | "enqueue" | "send" | "hold" | "release" | "stop"
         | "switch-mode" | "goal" | "hooks" | "reminders" | "model" => rpc(command, args).await,
@@ -340,7 +362,7 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
     }
-    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
+    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
     if let Some(goal) = &s.goal {
         text.push_str(&format!(
             "\nGoal: {} ({}; step {})\n",

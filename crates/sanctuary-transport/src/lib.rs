@@ -18,7 +18,11 @@ mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
 pub use ops::{build_up_start_args, resolve_runtime_provider, runtime_provider_call};
-pub use tls::{format_authorized_key, generate_identity_file};
+pub use tls::{
+    AUTHORIZED_KEYS_FILE, HOST_KEY_FILE, HOST_PUB_FILE, HostKeyInfo, KNOWN_HOSTS_FILE, KnownHost,
+    ServerPinSource, ed25519_fingerprint, format_authorized_key, generate_identity_file,
+    host_key_info, known_host_keys, parse_known_hosts, parse_server_key, resolve_server_pins,
+};
 pub use unstuck::is_input_ready;
 
 use sanctuary_store::StoreError;
@@ -92,11 +96,17 @@ pub enum WaitResult {
     },
 }
 
-/// Client endpoint for `host.sock` (UDS + anti-squatting PeerCred) or remote TLS 1.3 Ed25519.
+/// Client endpoint for `host.sock` (UDS + anti-squatting PeerCred) or remote
+/// TLS 1.3 mutual Ed25519. `server_keys` are the pinned host keys; an empty
+/// set refuses to connect (`server_key_required`).
 #[derive(Clone, Debug)]
 pub enum ControlEndpoint {
     Unix(PathBuf),
-    Tls { addr: String, identity_path: PathBuf },
+    Tls {
+        addr: String,
+        identity_path: PathBuf,
+        server_keys: Vec<[u8; 32]>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -113,11 +123,20 @@ impl ControlClient {
         }
     }
 
-    pub fn tls(addr: impl Into<String>, identity_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+    /// Remote TLS 1.3 client that authenticates the server against
+    /// `server_keys` (from [`resolve_server_pins`]); with no pinned key every
+    /// call fails closed with `server_key_required` before dialing.
+    pub fn tls(
+        addr: impl Into<String>,
+        identity_path: impl Into<PathBuf>,
+        server_keys: Vec<[u8; 32]>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             endpoint: ControlEndpoint::Tls {
                 addr: addr.into(),
                 identity_path: identity_path.into(),
+                server_keys,
             },
             timeout: client::effective_io_timeout(timeout),
         }

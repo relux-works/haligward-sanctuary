@@ -181,6 +181,10 @@ pub struct Response {
     pub wait_delivery: Option<WaitDelivery>,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     pub interrupted_pids: GoSlice<i64>,
+    /// `ssh-ed25519 <b64>` host key served by an active remote TLS listener
+    /// (`status` only); absent in local mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_host_public_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

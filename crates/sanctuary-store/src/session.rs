@@ -150,7 +150,7 @@ fn trim_trailing_slashes(path: &Path) -> PathBuf {
 /// real directory owned by the current effective UID with strict `0700` mode.
 /// Non-symlink directories must be owned by the current effective UID.
 /// Leaf files inside the resolved directory keep `O_NOFOLLOW` enforcement.
-pub(crate) fn resolve_home_dir(dir: &Path, create: bool) -> Result<Option<PathBuf>, StoreError> {
+pub fn resolve_home_dir(dir: &Path, create: bool) -> Result<Option<PathBuf>, StoreError> {
     use std::os::unix::fs::MetadataExt;
     const MAX_SYMLINK_HOPS: usize = 8;
 

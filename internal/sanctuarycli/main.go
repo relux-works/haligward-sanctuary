@@ -154,7 +154,7 @@ func splitCommandArgs(s string) ([]string, error) {
 // Main runs the CLI against os.Args and exits the process on failure.
 func Main() {
 	if len(os.Args) < 2 {
-		fail("usage: haligward-sanctuary start|serve|list|doctor|guide|status|inspect|features|wait|enqueue|send|observe|stop|request|rules|goal|hooks|reminders|model|freeze|unfreeze|switch-mode|attach [flags]", 2)
+		fail("usage: haligward-sanctuary start|serve|list|doctor|guide|status|inspect|features|wait|enqueue|send|observe|stop|request|rules|goal|hooks|reminders|model|freeze|unfreeze|switch-mode|attach|tls-fingerprint [flags]", 2)
 	}
 	switch os.Args[1] {
 	case "__nop-runner":
@@ -203,6 +203,8 @@ func Main() {
 		freezeCmd(os.Args[2:], false)
 	case "switch-mode":
 		switchModeCmd(os.Args[2:])
+	case "tls-fingerprint":
+		tlsFingerprintCmd(os.Args[2:])
 	case "attach":
 		attachCmd(os.Args[2:])
 	default:
@@ -603,18 +605,24 @@ func serve(args []string, withRunner bool) int {
 		}()
 	}
 	if cfg.AccessMode == sessionhost.AccessRemote && listenAddr != "" {
-		authPath := cfg.AuthorizedKeysPath
-		if authPath == "" {
-			hDir := homeDir
-			if hDir == "" {
-				hDir = sessionhost.DefaultHomeDir()
-			}
-			authPath = filepath.Join(hDir, "authorized_keys")
+		hDir := homeDir
+		if hDir == "" {
+			hDir = sessionhost.DefaultHomeDir()
 		}
-		if tcpLn, err := net.Listen("tcp", listenAddr); err == nil {
-			defer tcpLn.Close()
-			go func() { _ = sessionhost.ServeTLS(ctx, tcpLn, host, authPath, cfg.IOTimeout) }()
+		// Fail closed: a remote host never starts without its authorized
+		// client keys and its persistent, pinnable host key.
+		tlsServer, err := sessionhost.NewTLSServer(host, hDir, cfg.AuthorizedKeysPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
 		}
+		tcpLn, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tls_listen_unavailable")
+			return 1
+		}
+		defer tcpLn.Close()
+		go func() { _ = tlsServer.Serve(ctx, tcpLn, cfg.IOTimeout) }()
 	}
 	if err := sessionhost.ServeListenerWithACL(ctx, listener, host, cfg.IOTimeout, listenACL); err != nil {
 		fmt.Fprintln(os.Stderr, "host_control_unavailable")
