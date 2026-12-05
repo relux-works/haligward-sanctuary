@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Haligward Sanctuary` (`proj_pg3qxlk52nvedglyx4mlqix3di`)
-- **Board Sequence (`board_seq`):** `550`
+- **Board Sequence (`board_seq`):** `552`
 - **Published Nodes:** `21` (`27` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -14,7 +14,7 @@
 | [AXIOM-001](./specs/AXIOM-001.md) | `axiom` | `accepted` | `supported` | r3 (`rev_vznovwnt3eaiqbqotbc7ymx7ei`) | AXIOM-001: Independent Session Host and Runner Process Boundary |
 | [SPEC-001](./specs/SPEC-001.md) | `spec` | `accepted` | `supported` | r3 (`rev_5hkfbx2m3jwgrq7dfhwoivdzhy`) | SPEC-001: Independent Host-Runner Core, Crash-Durable State Journal & Debug-Attach Contract |
 | [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r13 (`rev_eoqqrggnmy2yu2wps5bogepwem`) | SPEC-003: Quiescence-Aware GoalChains, Hot-Reloadable Auto-Unstuck, Reminders, Dual-Mode Switch, Freeze/Unfreeze & 3-Mode Access Control |
-| [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r2 (`rev_64y2rk2ebg2wb7safinv66jbp4`) | SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe |
+| [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r4 (`rev_yvjzv6cesb224yg2wl5aj3psii`) | SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r2 (`rev_wmy3ao2wbhi47gfpyjm6xo2t7e`) | SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Atomic Tmux Paste-Buffer), Urgent Preemption, and Large-Payload Framing |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r3 (`rev_bqolyaw3epjsrpubzyghsaqb5q`) | SPEC-006: Interactive Terminal Backend Abstraction (Native PTY Multiplexer vs Tmux), Streaming Attach/Resize/Detach, and Feature Toggle |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r2 (`rev_4aqw3fdh4kuglpz4cwnwi2mgmm`) | SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005) |

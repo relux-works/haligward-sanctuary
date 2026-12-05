@@ -1,5 +1,5 @@
 {
-  "board_seq": 550,
+  "board_seq": 552,
   "edges": [
     {
       "kind": "supports",
@@ -179,8 +179,8 @@
       "entity_id": "ent_opjgfag75bkpvbwf6eyhit6pry",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_64y2rk2ebg2wb7safinv66jbp4",
-      "rev_no": 2,
+      "rev_id": "rev_yvjzv6cesb224yg2wl5aj3psii",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe",

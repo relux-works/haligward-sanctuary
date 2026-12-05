@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `550`
+- **Board Sequence (`board_seq`):** `552`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -166,14 +166,14 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ### SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_64y2rk2ebg2wb7safinv66jbp4`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_yvjzv6cesb224yg2wl5aj3psii`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-003`, `REG-001`
 
 # SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe
 
 ## 1. Abstract, Scope & Non-Goals
-This specification defines Sanctuary's event-driven supervisor escalation layer (`WakeHooks`), interactive screen readiness & modal dialog scanning (`IsInputReady`, `ExtractActiveStatusWindow`, `ExtractModalTailWindow`), the 8 built-in `Auto-Unstuck` rules (including modal navigation and defensive security-review refusal auto-reframe), and bounded exhaustion escalation.
+This specification defines Sanctuary's event-driven supervisor escalation layer (`WakeHooks`), interactive screen readiness & modal dialog scanning (`IsInputReady`, `ExtractActiveStatusWindow`, `ExtractModalTailWindow`), the 8 built-in `Auto-Unstuck` rules (including notify-only workspace-trust escalation, modal navigation, and defensive security-review refusal auto-reframe), and bounded exhaustion escalation.
 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are to be interpreted as described in RFC 2119 and RFC 8174.
 
@@ -186,7 +186,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-WAKE-004` (`decided`): **Cross-UID & Multi-Target Delivery:** WakeHooks MUST support `TargetExecution` (with optional explicit cross-UID `TargetSocket`), `TmuxSession` (preferring host UDS first and respecting frozen markers), and `Command` (`sh -c`, 5s timeout, exporting `HALIGWARD_WAKE_*` and compat `ARCHON_WAKE_*`).
 - `HS-WAKE-005` (`decided`): **Empty-Input Draft Guard & Modal Detection (`IsInputReady`):** Inspecting the last 30 screen lines MUST classify: modal overlays (`enter to confirm`, `enter to select`, `↑/↓ to navigate`, `enter continue · esc skip`, `safeguards flagged this session`, `☐ model switch`) -> `modal_menu`; active generation indicators (`esc to cancel`, `esc to interrupt`, `ctrl+c to interrupt`, `running command...`, `● running (`, braille spinners) -> `agent_generating`; prompt markers (`>`/`❯`/`›`) with user draft -> `user_typing` / `user_typing_multiline`; empty prompt -> `input_empty`.
 - `HS-WAKE-006` (`decided`): **Dual-Window Unstuck Evaluation:** When `input_empty`, Sanctuary MUST scan `ExtractActiveStatusWindow` (up to 6 non-markdown lines above prompt). When `modal_menu` or `no_prompt_found`, Sanctuary MUST scan `ExtractModalTailWindow` (last 16 non-empty lines) in `onlyModal = true` mode matching strictly rules with `MatchWhenModal`, `ActionKeys`, or `ActionNotifySupervisor`.
-- `HS-WAKE-007` (`decided`): **8 Built-In Unstuck Rules:** Implementations MUST ship built-in rules covering model-switch/update modals (`codex-stay-on-model`, `codex-update-skip`), workspace trust & safeguard modals (`claude-workspace-trust-confirm`, `claude-safeguard-flag-stay`, `workspace-trust-confirm`), transient stream drops (`transient-stream-drop-retry`), defensive audit refusal reframe (`security-review-refusal-reframe`, `MaxRetries: 1`, `NotifySupervisor: true`), and generic system dialogs (`harness-system-dialog`).
+- `HS-WAKE-007` (`decided`): **8 Built-In Unstuck Rules & Notify-Only Workspace Trust:** Implementations MUST ship built-in rules covering model-switch/update modals (`codex-stay-on-model`, `codex-update-skip`), notify-only workspace-trust escalation (`claude-workspace-trust-confirm`, `workspace-trust-confirm` — strictly `action = notify_supervisor`, empty payload, `notify_supervisor = true`, zero keystrokes sent, taking precedence over competing auto-key rules when a trust prompt is visible on screen even across cooldown/exhaustion; explicit opt-in same-ID override MAY be configured in `unstuck.{json,toml}`), safeguard modal (`claude-safeguard-flag-stay`), transient stream drops (`transient-stream-drop-retry`), defensive audit refusal reframe (`security-review-refusal-reframe`, `MaxRetries: 1`, `NotifySupervisor: true`), and generic system dialogs (`harness-system-dialog`).
 - `HS-WAKE-008` (`decided`): **Exhaustion Escalation:** When a matched rule reaches `count >= MaxRetries`, Sanctuary MUST emit a one-time `ActionNotifySupervisor` (`Exhausted: true`) firing both `unstuck` and `intervention_needed` so the supervising lead intervenes cleanly.
 
 ## 3. State Machine, Verdict Semantics & Data Model
@@ -201,6 +201,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ## 5. Honest Threat Model & Security Invariants
 - **Draft Preservation:** Sanctuary MUST NEVER inject reminders, nudges, or WakeHook text into an interactive terminal while a human operator is mid-draft (`user_typing*`) or while an agent is actively generating (`agent_generating`).
+- **No Silent Workspace Trust Escalation:** Built-in workspace-trust rules (`claude-workspace-trust-confirm`, `workspace-trust-confirm`) MUST NEVER send `y\n`, `<Down>\n`, or any approval keystrokes by default, and MUST suppress competing modal key rules whenever a workspace-trust prompt is visible on screen; explicit operator/supervisor approval or an explicit user rule in `unstuck.{json,toml}` is required.
 - **Bounded Command Execution:** Command-target WakeHooks MUST enforce a hard 5-second timeout and MUST NOT block host shutdown or freeze transitions.
 - **No Unbounded Reframe Loops:** `security-review-refusal-reframe` is strictly bounded to `MaxRetries = 1`, escalating to `intervention_needed` on repeat refusal rather than looping.
 
@@ -208,8 +209,8 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 | Rule IDs | Verification Target | Conformance Suite |
 |---|---|---|
 | `HS-WAKE-001..004` | `internal/sessionhost/wakehooks_test.go`, `internal/sanctuarycli/hooks_defaults_test.go` | `CONF-003` |
-| `HS-WAKE-005..008` | `internal/unstuck/unstuck_test.go`, `internal/sessionhost/reminders_test.go` | `CONF-003` |
-- Gate: `go vet ./... && go test -race -count=1 ./internal/unstuck/... ./internal/sessionhost/... ./internal/sanctuarycli/...`.
+| `HS-WAKE-005..008` | `crates/sanctuary-transport/tests/unstuck_trust.rs`, `internal/unstuck/unstuck_test.go`, `internal/sessionhost/{story003,reminders}_test.go` | `CONF-003` |
+- Gate: `rust-test --remote work-mac lint|test|prop|security|proof` + `go vet ./... && go test -race -count=1 ./internal/unstuck/... ./internal/sessionhost/... ./internal/sanctuarycli/...`.
 
 ---
 
