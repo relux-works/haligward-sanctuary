@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-005 type=conformance state=accepted rev_no=1 rev_id=rev_coqj3f42gcema25zddnuuiijau -->
+<!-- axiloom-spec-sync: key=CONF-005 type=conformance state=accepted rev_no=2 rev_id=rev_olo3njeu3gfh4fsek2a4goz62y -->
 
-> **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_coqj3f42gcema25zddnuuiijau`)
+> **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_olo3njeu3gfh4fsek2a4goz62y`)
 > **Grounded On:** [SPEC-009](./SPEC-009.md)
 
 # CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)

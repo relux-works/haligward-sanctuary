@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `560`
+- **Board Sequence (`board_seq`):** `562`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -867,7 +867,7 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 
 ### CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)
 
-- **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r1` (`rev_coqj3f42gcema25zddnuuiijau`)
+- **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r2` (`rev_olo3njeu3gfh4fsek2a4goz62y`)
 - **Grounded On:** `SPEC-009`
 
 # CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)
