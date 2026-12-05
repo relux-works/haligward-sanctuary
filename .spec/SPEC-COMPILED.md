@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `573`
+- **Board Sequence (`board_seq`):** `575`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -772,7 +772,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 
 ### REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
 
-- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r2` (`rev_mtehjcwx5lxjrdj26cj3nicm24`)
+- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r3` (`rev_qufchqc356kolkfudyy4kz65zq`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-008`, `SPEC-009`
 
 # REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
