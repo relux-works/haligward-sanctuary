@@ -1,5 +1,5 @@
 {
-  "board_seq": 536,
+  "board_seq": 550,
   "edges": [
     {
       "kind": "supports",
@@ -167,8 +167,8 @@
       "entity_id": "ent_rrhsnzi77y7hn6td4je6wwc57u",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_hpdnxqh66najygrhgr7c7amty4",
-      "rev_no": 5,
+      "rev_id": "rev_eoqqrggnmy2yu2wps5bogepwem",
+      "rev_no": 13,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-003: Quiescence-Aware GoalChains, Hot-Reloadable Auto-Unstuck, Reminders, Dual-Mode Switch, Freeze/Unfreeze & 3-Mode Access Control",
@@ -242,7 +242,7 @@
       "rev_id": "rev_4am4odoozwkr4wdtvrncxlvnze",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary",
       "type": "spec"
     },
@@ -290,7 +290,7 @@
       "rev_id": "rev_pe3it4k5ptqvpge5w4era4r7cq",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
       "type": "registry"
     },
@@ -326,7 +326,7 @@
       "rev_id": "rev_hohosraeexjlmgzq4hk62flna4",
       "rev_no": 2,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)",
       "type": "conformance"
     },
@@ -350,7 +350,7 @@
       "rev_id": "rev_coqj3f42gcema25zddnuuiijau",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)",
       "type": "conformance"
     },

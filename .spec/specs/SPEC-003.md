@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=5 rev_id=rev_hpdnxqh66najygrhgr7c7amty4 -->
+<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=13 rev_id=rev_eoqqrggnmy2yu2wps5bogepwem -->
 
-> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_hpdnxqh66najygrhgr7c7amty4`)
+> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r13` (`rev_eoqqrggnmy2yu2wps5bogepwem`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-003](./CONF-003.md), [REG-001](./REG-001.md), [SPEC-009](./SPEC-009.md)
 
@@ -22,27 +22,28 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-SUP-006` (`decided`): **Dual-Mode Switch:** `switch_mode` MUST transition between `headless` and `interactive` (`native` default | `tmux`) while preserving `GoalChain`, `Reminders`, `WakeHooks`, and `Selection`.
 - `HS-SUP-007` (`decided`): **Dynamic Model/Reasoning Self-Switch:** `model.set` MUST validate vendor/model/reasoning, save `SavedSelection` when `--revert-on goal_step|quiescent` is armed, and automatically restore `SavedSelection` on the armed event or explicit `model.revert`.
 - `HS-SUP-008` (`decided`): **Fleet Freeze & Unfreeze:** `freeze` MUST record `PreFreezeFence`, set `Frozen = true`, halt supervision tickers/GoalChain/Reminders/WakeHooks, suspend tracked process groups, and persist state; `unfreeze` MUST resume processes, restore `PreFreezeFence`, and flush deferred events.
-- `HS-SUP-009` (`decided`): **3-Mode Access Control Ceiling:** Access modes form a strict rank `locked (1) < local (2) < remote (3)`. Sessions MUST NOT exceed the global `features.json` ceiling (`access_exceeds_global_ceiling`). A session started in `locked` mode MUST remain immutably locked (`locked_access_immutable`). `remote` mode MUST require mutual TLS 1.3 with Ed25519 `authorized_keys`.
+- `HS-SUP-009` (`decided`): **3-Mode Access Control Ceiling & Pinned Mutual TLS 1.3:** Access modes form a strict rank `locked (1) < local (2) < remote (3)`. Sessions MUST NOT exceed the global `features.json` ceiling (`access_exceeds_global_ceiling`). A session started in `locked` mode MUST remain immutably locked (`locked_access_immutable`). `remote` mode MUST require TLS 1.3-only mutual Ed25519 authentication with (a) `<home>/authorized_keys` pinning client Ed25519 keys, (b) a persistent owner-only `0600` host Ed25519 identity at `<home>/host_ed25519.key` (zeroized in memory, non-symlink, inside a canonical `0700` home, with matching OpenSSH public key at `<home>/host_ed25519.pub`, surfaced via `tls-fingerprint` and active `status` `tls_host_public_key`, and server-side TLS 1.3 session resumption disabled so client certs are verified on every handshake), and (c) strict client-side constant-time pinned server public key verification (`--server-key` or `<home>/known_hosts`, verifying Ed25519 leaf self-signature, validity window, and constant-time key match; failing closed with `server_key_required` / `unpinned_server_key` / `server_key_mismatch` — unconditional server cert acceptance is FORBIDDEN).
 - `HS-SUP-010` (`decided`): **Feature Flag Governance:** Global feature toggles (`auto_unstuck`, `wake_hooks`, `reminders`, `model_switch`, `agent_self_goals`, `external_prompt`, `auto_supervisor_hook`, `interactive_backend`, `interactive_scrollback_lines`, `interactive_scroll_mode`, `interactive_detach_key`) MUST fail closed on unknown keys (`unsupported_feature_key`) or out-of-range values (`invalid_feature_value`).
 
 ## 3. State Machine, Verdict Semantics & Data Model
 - **`Goal.State`:** `inactive -> active -> satisfied|completed|exhausted` (`exhausted` when `nudges_sent >= MaxNudges`).
 - **`GoalStep.State`:** `pending -> active -> satisfied`.
-- **`AccessMode`:** `locked` (external prompts refused `access_locked`; self-goal allowed if enabled) | `local` (Unix IPC + peercred) | `remote` (TLS 1.3 + Ed25519 client cert).
+- **`AccessMode`:** `locked` (external prompts refused `access_locked`; self-goal allowed if enabled) | `local` (Unix IPC + peercred) | `remote` (TLS 1.3 mutual Ed25519 with pinned host key + pinned client `authorized_keys`).
 - **`Frozen`:** `false -> true (Freeze)` -> `false (Unfreeze)`.
 
 ## 4. Closed Wire / CLI / Config Contract & Deterministic Refusal Codes
-- **Refusal Codes:** `access_locked`, `locked_access_immutable`, `unsupported_access_mode`, `access_exceeds_global_ceiling`, `unsupported_feature_key`, `invalid_feature_value`, `invalid_goal_objective`, `goal_not_active`, `goal_predicate_unmet:<reason>`, `invalid_reminder`, `invalid_reminder_id`, `invalid_reminder_schedule`, `invalid_unstuck_rule`, `invalid_unstuck_action`, `invalid_unstuck_regex`, `invalid_unstuck_limits`, `invalid_model_selection`, `invalid_revert_event`, `unsupported_execution_mode`, `remote_access_not_enabled`, `unauthorized_ed25519_key`.
+- **Remote TLS CLI:** `haligward-sanctuary tls-fingerprint [--home <dir>] [--init]`; remote client commands accept `--remote <addr> --identity <key> [--server-key <key|path>] [--known-hosts <path>]`.
+- **Refusal Codes:** `access_locked`, `locked_access_immutable`, `unsupported_access_mode`, `access_exceeds_global_ceiling`, `unsupported_feature_key`, `invalid_feature_value`, `invalid_goal_objective`, `goal_not_active`, `goal_predicate_unmet:<reason>`, `invalid_reminder`, `invalid_reminder_id`, `invalid_reminder_schedule`, `invalid_unstuck_rule`, `invalid_unstuck_action`, `invalid_unstuck_regex`, `invalid_unstuck_limits`, `invalid_model_selection`, `invalid_revert_event`, `unsupported_execution_mode`, `remote_access_not_enabled`, `unauthorized_ed25519_key`, `host_key_unavailable`, `invalid_host_key`, `invalid_host_key_permissions`, `host_public_key_mismatch`, `server_key_required`, `unpinned_server_key`, `server_key_mismatch`, `invalid_server_key`, `server_key_unavailable`, `invalid_server_key_permissions`, `invalid_known_hosts`, `known_hosts_unavailable`, `invalid_known_hosts_permissions`, `invalid_authorized_keys_permissions`, `invalid_server_cert`, `server_key_not_ed25519`, `server_cert_expired`, `server_cert_bad_signature`, `server_signature_not_ed25519`, `client_signature_not_ed25519`.
 
 ## 5. Honest Threat Model & Security Invariants
 - **Privilege Escalation Prevention:** An agent inside a `locked` session MUST NOT lift its own access mode or bypass `external_prompt=false`. Self-goal tokens grant ONLY `goal.*` operations on the agent's own session.
 - **Unbounded Nudge Loops:** `MaxNudges` caps automated continuation; hitting `MaxNudges` transitions `Goal.State = exhausted` and fires `goal_stalled` to the supervisor instead of burning tokens infinitely.
-- **Remote Exposure:** `remote` mode refuses startup if `authorized_keys` is missing/empty (`no_authorized_keys`) or non-Ed25519 (`client_key_not_ed25519`).
+- **Remote Exposure & MITM Prevention:** `remote` mode refuses startup if `authorized_keys` is missing/empty/over-permissive (`no_authorized_keys`, `invalid_authorized_keys_permissions`), non-Ed25519 (`client_key_not_ed25519`), or if `<home>/host_ed25519.key` fails canonical `0700` home / `0600` owner-only / `O_NOFOLLOW` checks (`invalid_host_key_permissions`). Clients MUST NOT blindly accept unpinned or mismatched server certificates (`server_key_required`, `unpinned_server_key`, `server_key_mismatch`), defeating active MITM interception of prompts, keystrokes, and terminal streams.
 
 ## 6. Conformance Matrix & Verification Gates
 | Rule IDs | Verification Target | Conformance Suite |
 |---|---|---|
 | `HS-SUP-001..003` | `internal/goal/goal_test.go`, `internal/sessionhost/story003_test.go` | `CONF-003` |
 | `HS-SUP-004..008` | `internal/unstuck/unstuck_test.go`, `internal/sessionhost/{reminders,freeze,model_switch}_test.go` | `CONF-003` |
-| `HS-SUP-009..010` | `internal/sessionhost/{server,haligward_compat}_test.go` | `CONF-003` |
-- Gate: `go vet ./... && go test -race -count=1 ./internal/goal/... ./internal/unstuck/... ./internal/sessionhost/...`.
+| `HS-SUP-009..010` | `crates/sanctuary-transport/tests/tls_pinning.rs`, `crates/sanctuary-conformance/src/live/tls.rs`, `internal/sessionhost/{remote_tls_test,server,haligward_compat}_test.go` | `CONF-003` |
+- Gate: `rust-test --remote work-mac lint|test|prop|security|proof` + `go vet ./... && go test -race -count=1 ./internal/goal/... ./internal/unstuck/... ./internal/sessionhost/...`.
