@@ -1,5 +1,5 @@
 {
-  "board_seq": 558,
+  "board_seq": 560,
   "edges": [
     {
       "kind": "supports",
@@ -323,10 +323,10 @@
       "entity_id": "ent_4m5dwwrnc7w2nxrrfeepitjsbi",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_hohosraeexjlmgzq4hk62flna4",
-      "rev_no": 2,
+      "rev_id": "rev_cp3324kx662axzt5hu4fld4jaq",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)",
       "type": "conformance"
     },

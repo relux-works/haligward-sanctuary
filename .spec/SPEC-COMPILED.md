@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `558`
+- **Board Sequence (`board_seq`):** `560`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -832,7 +832,7 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 
 ### CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_hohosraeexjlmgzq4hk62flna4`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_cp3324kx662axzt5hu4fld4jaq`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`
 
 # CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)

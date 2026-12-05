@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Haligward Sanctuary` (`proj_pg3qxlk52nvedglyx4mlqix3di`)
-- **Board Sequence (`board_seq`):** `558`
+- **Board Sequence (`board_seq`):** `560`
 - **Published Nodes:** `21` (`27` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -26,7 +26,7 @@
 | [REG-001](./specs/REG-001.md) | `registry` | `accepted` | `unsupported` | r1 (`rev_pe3it4k5ptqvpge5w4era4r7cq`) | REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r3 (`rev_igayzdm2j25h6nzzfwxz5h5v7m`) | CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r4 (`rev_57fjs4rxzum574kbjgteekj3sq`) | CONF-002: SPEC-006 InteractiveBackend, Native PTY Multiplexer, Streaming Attach & Feature Toggle Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `unsupported` | r2 (`rev_hohosraeexjlmgzq4hk62flna4`) | CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004) |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r3 (`rev_cp3324kx662axzt5hu4fld4jaq`) | CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004) |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r2 (`rev_umdhbqwjn6uwrbh65s2pugp3xa`) | CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008) |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `unsupported` | r1 (`rev_coqj3f42gcema25zddnuuiijau`) | CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009) |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tuqywzxyah2mxks3viygpestzq`) | CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010) |
