@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `552`
+- **Board Sequence (`board_seq`):** `558`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -412,7 +412,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ### SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary
 
-- **Key:** `SPEC-009` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_4am4odoozwkr4wdtvrncxlvnze`)
+- **Key:** `SPEC-009` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_gcn2sxzhjjozlurzifwgo76tqa`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`
 - **Supports:** `CONF-005`, `REG-001`
 

@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Haligward Sanctuary` (`proj_pg3qxlk52nvedglyx4mlqix3di`)
-- **Board Sequence (`board_seq`):** `552`
+- **Board Sequence (`board_seq`):** `558`
 - **Published Nodes:** `21` (`27` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -19,7 +19,7 @@
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r3 (`rev_bqolyaw3epjsrpubzyghsaqb5q`) | SPEC-006: Interactive Terminal Backend Abstraction (Native PTY Multiplexer vs Tmux), Streaming Attach/Resize/Detach, and Feature Toggle |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r2 (`rev_4aqw3fdh4kuglpz4cwnwi2mgmm`) | SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005) |
 | [SPEC-008](./specs/SPEC-008.md) | `spec` | `accepted` | `supported` | r1 (`rev_re7dvnd7t7n2o3fqjt5cdlymcu`) | SPEC-008: Cross-UID 0660 Group Socket ACL, Kernel LOCAL_PEERCRED Verification & MaxRecords Applied-Record Compaction |
-| [SPEC-009](./specs/SPEC-009.md) | `spec` | `accepted` | `unsupported` | r1 (`rev_4am4odoozwkr4wdtvrncxlvnze`) | SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary |
+| [SPEC-009](./specs/SPEC-009.md) | `spec` | `accepted` | `supported` | r3 (`rev_gcn2sxzhjjozlurzifwgo76tqa`) | SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary |
 | [SPEC-010](./specs/SPEC-010.md) | `spec` | `accepted` | `supported` | r1 (`rev_wiql2tq2cotqyqfeebehaj56sq`) | SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 #![no_std] + Lean 4.36.0 Formal Proofs) |
 | [SPEC-011](./specs/SPEC-011.md) | `spec` | `accepted` | `supported` | r1 (`rev_x5772yytupegg46oieec4va66m`) | SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop |
 | [SPEC-012](./specs/SPEC-012.md) | `spec` | `accepted` | `supported` | r1 (`rev_lbqbbgkgzeph4jymz7obt4lwhy`) | SPEC-012: Bidirectional OSC 7501 Program Status Protocol (Parser, Streaming FSM, Inbound PTY Ingestion & Outbound Attach Badges) |
