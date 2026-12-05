@@ -103,26 +103,87 @@ func (e *Engine) Test(harness, text string) (MatchResult, bool) {
 
 // Evaluate checks hot-reloaded rules against text and enforces cooldown and max_retries.
 func (e *Engine) Evaluate(harness, text string, now time.Time) (MatchResult, bool) {
-	return e.evaluateInternal(harness, text, false, false, now)
+	return e.evaluateInternal(harness, text, "", false, true, false, now)
 }
 
 // EvaluateSupervision evaluates rules for live session supervision, supporting modal-only
 // scanning (when IsTmuxInputReady is false due to a system dialog) and one-time supervisor
 // escalation when a rule exhausts max_retries without resolving the matched state.
 func (e *Engine) EvaluateSupervision(harness, text string, onlyModal bool, now time.Time) (MatchResult, bool) {
-	return e.evaluateInternal(harness, text, onlyModal, true, now)
+	return e.EvaluateSupervisionGated(harness, text, onlyModal, true, now)
 }
 
-func (e *Engine) evaluateInternal(harness, text string, onlyModal, escalateOnExhaust bool, now time.Time) (MatchResult, bool) {
+// EvaluateSupervisionGated is EvaluateSupervision with the HS-WAKE-009 input
+// gate: when allowInject is false (the screen is not a confirmed blocked or
+// quiescent state) every input-injecting rule is skipped before matching, so
+// it neither fires, consumes a retry, starts a cooldown nor escalates
+// exhaustion; notify-only rules stay eligible.
+func (e *Engine) EvaluateSupervisionGated(harness, text string, onlyModal, allowInject bool, now time.Time) (MatchResult, bool) {
+	return e.evaluateInternal(harness, text, "", onlyModal, allowInject, true, now)
+}
+
+// EvaluateScreen is EvaluateSupervisionGated for a window cut from the full
+// visible screen. When a notify-only workspace-trust rule matches anywhere on
+// screen (HS-WAKE-007), only those trust rules are evaluated, against the
+// full screen, and every competing rule is suppressed, even when the prompt
+// sits above the clipped window. An empty screen skips that full-screen scan.
+func (e *Engine) EvaluateScreen(harness, window, screen string, onlyModal, allowInject bool, now time.Time) (MatchResult, bool) {
+	return e.evaluateInternal(harness, window, screen, onlyModal, allowInject, true, now)
+}
+
+// TrustVisible reports, side-effect free, whether a notify-only
+// workspace-trust rule for harness matches anywhere in screen (HS-WAKE-007).
+func (e *Engine) TrustVisible(harness, screen string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.trustVisibleLocked(harness, screen)
+}
+
+func (e *Engine) trustVisibleLocked(harness, screen string) bool {
+	if screen == "" {
+		return false
+	}
+	for _, c := range e.compiled {
+		if isNotifyOnlyTrust(c.rule) && harnessMatches(c.rule.Harness, harness) && c.re.MatchString(screen) {
+			return true
+		}
+	}
+	return false
+}
+
+// RuleMatches reports, side-effect free, whether rule ruleID is eligible for
+// this scan and still matches text (HS-WAKE-009: a deferred unstuck paste is
+// revalidated with it right before delivery).
+func (e *Engine) RuleMatches(harness, ruleID, text string, onlyModal bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.compiled {
+		if c.rule.ID == ruleID && eligible(c.rule, harness, onlyModal) && c.re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) evaluateInternal(harness, window, screen string, onlyModal, allowInject, escalateOnExhaust bool, now time.Time) (MatchResult, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	_ = e.reloadLocked(false)
 	if now.IsZero() {
 		now = time.Now()
 	}
-	gate := e.trustGateLocked(harness, text, onlyModal)
+	text := window
+	gate := e.trustVisibleLocked(harness, screen)
+	if gate {
+		text = screen
+	} else {
+		gate = e.trustGateLocked(harness, text, onlyModal)
+	}
 	for _, c := range e.compiled {
 		if !eligible(c.rule, harness, onlyModal) || (gate && !isNotifyOnlyTrust(c.rule)) {
+			continue
+		}
+		if !allowInject && IsInputInjecting(c.rule.Action) {
 			continue
 		}
 		loc := c.re.FindString(text)

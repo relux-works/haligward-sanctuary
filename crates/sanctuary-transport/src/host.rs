@@ -102,6 +102,17 @@ pub(crate) enum Interactive {
     Tmux(TmuxBackend),
 }
 
+impl Interactive {
+    /// PTY output activity sequence (`HS-WAKE-009`); `None` for tmux, whose
+    /// stability check falls back to screen equality.
+    fn output_seq(&self) -> Option<u64> {
+        match self {
+            Self::Native(s) => Some(s.output_seq()),
+            Self::Tmux(_) => None,
+        }
+    }
+}
+
 struct RunnerLink {
     client: RunnerClient,
     epoch: u64,
@@ -142,8 +153,90 @@ pub(crate) struct Inner {
     osc_commit_refill: Option<Instant>,
     osc_blocked_episode: u64,
     osc_last_hook_at: Option<Instant>,
+    /// `HS-WAKE-009` quiescence baseline: the previous supervision capture
+    /// with the PTY output sequence and observation counters sampled before
+    /// it. Cleared on attach input, on an interactive workload switch, while
+    /// the child reports authoritative `working` and whenever a counter
+    /// moved during a capture.
+    last_unstuck: Option<UnstuckBaseline>,
+    /// Bumped on every interactive workload start, stop and switch.
+    workload_epoch: u64,
+    /// Bumped on every attached-user input frame.
+    attach_input_seq: u64,
+    /// Observation each queued `unstuck:*` interactive item was derived
+    /// from, by item id (memory only: after a restart such an item has no
+    /// binding and is discarded instead of pasted).
+    unstuck_bindings: HashMap<String, UnstuckBinding>,
     output_log: Vec<u8>,
     output_base: i64,
+}
+
+/// `HS-WAKE-009` observation counters. An unstuck observation (a capture,
+/// its stability baseline and any keystroke or paste derived from it) is
+/// valid only while none of them moved since they were sampled before that
+/// capture: a workload start/stop/switch, attached-user input or a newer
+/// child OSC 7501 report invalidates it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnstuckCounters {
+    workload_epoch: u64,
+    attach_input_seq: u64,
+    program_status_seq: u64,
+}
+
+/// Previous supervision capture (`HS-WAKE-009` quiescence baseline).
+/// `output_seq` is `None` for tmux, which falls back to screen equality;
+/// `since` is when this exact observation was first captured.
+struct UnstuckBaseline {
+    screen: String,
+    output_seq: Option<u64>,
+    counters: UnstuckCounters,
+    since: Instant,
+}
+
+/// `HS-WAKE-009`: minimum time a capture must stay identical, with no PTY
+/// output and no counter move, before it counts as quiescent. Comparing two
+/// consecutive ticks alone is not enough: with a tick shorter than a child's
+/// redraw period, two ticks can fall between identical redraws.
+const UNSTUCK_QUIET_MIN: Duration = Duration::from_millis(750);
+
+/// Observation a queued `unstuck:*` interactive item was derived from.
+struct UnstuckBinding {
+    rule_id: String,
+    workload_epoch: u64,
+    attach_input_seq: u64,
+}
+
+/// Queue source prefix of unstuck-originated interactive items.
+const UNSTUCK_SOURCE_PREFIX: &str = "unstuck:";
+
+impl Inner {
+    fn unstuck_counters(&self) -> UnstuckCounters {
+        UnstuckCounters {
+            workload_epoch: self.workload_epoch,
+            attach_input_seq: self.attach_input_seq,
+            program_status_seq: self.program_status_seq,
+        }
+    }
+
+    /// `HS-WAKE-009` guard checked under the host lock right before an
+    /// unstuck attempt is charged and again right before any keystroke or
+    /// queued paste is dispatched: not security-stopped, not frozen, no stop
+    /// requested, fence `Open`, and no observation counter moved since
+    /// `counters` were sampled.
+    fn unstuck_admitted(&self, counters: UnstuckCounters) -> bool {
+        !self.poisoned
+            && Host::wait_delivery_admitted(&self.state)
+            && self.unstuck_counters() == counters
+    }
+
+    /// Whether the queued `unstuck:*` item `id` is still bound to the
+    /// current workload and attach-input sequence; returns its rule id.
+    fn unstuck_binding_current(&self, id: &str) -> Option<&str> {
+        self.unstuck_bindings
+            .get(id)
+            .filter(|b| b.workload_epoch == self.workload_epoch && b.attach_input_seq == self.attach_input_seq)
+            .map(|b| b.rule_id.as_str())
+    }
 }
 
 pub(crate) struct Host {
@@ -493,6 +586,11 @@ impl Host {
     fn bump_interactive_gen(&self) {
         self.interactive_gen_tx
             .send_modify(|g| *g = g.wrapping_add(1));
+        // HS-WAKE-009: every unstuck observation, stability baseline and
+        // queued unstuck paste of the previous workload is now stale.
+        let mut inner = self.lock();
+        inner.workload_epoch = inner.workload_epoch.wrapping_add(1);
+        inner.last_unstuck = None;
     }
 
     fn interactive_active(&self) -> bool {
@@ -1408,6 +1506,106 @@ impl Host {
         Ok(())
     }
 
+    /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
+    /// the observation `counters` (`HS-WAKE-009`). Refused unless
+    /// [`Inner::unstuck_admitted`] still holds under the host lock. A queued
+    /// copy from an older observation of the same rule is replaced; a prompt
+    /// already queued by another source is kept (dedupe).
+    fn enqueue_unstuck_interactive(
+        &self,
+        rule_id: &str,
+        payload: &str,
+        counters: UnstuckCounters,
+    ) -> Result<(), TransportError> {
+        let prompt = payload.trim();
+        if prompt.is_empty() {
+            return Err(coded("empty_prompt"));
+        }
+        let source = format!("{UNSTUCK_SOURCE_PREFIX}{rule_id}");
+        let item = InteractiveQueueItem {
+            id: format!("iq-{}", util::now_nanos()),
+            source: source.clone(),
+            prompt: prompt.to_owned(),
+            created_at: util::now_rfc3339(),
+            urgent: false,
+        };
+        self.commit(|inner, s| {
+            if !inner.unstuck_admitted(counters) {
+                return Err(coded("unstuck_observation_stale"));
+            }
+            let q = s.pending_interactive.make_mut();
+            q.retain(|e| e.source != source);
+            if !q.iter().any(|e| e.prompt == item.prompt) {
+                q.push(item.clone());
+                let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                    return Err(coded("queue_capacity_exceeded"));
+                }
+                inner.unstuck_bindings.insert(
+                    item.id.clone(),
+                    UnstuckBinding {
+                        rule_id: rule_id.to_owned(),
+                        workload_epoch: counters.workload_epoch,
+                        attach_input_seq: counters.attach_input_seq,
+                    },
+                );
+            }
+            let live: HashSet<&str> = q.iter().map(|e| e.id.as_str()).collect();
+            inner.unstuck_bindings.retain(|id, _| live.contains(id.as_str()));
+            Ok(())
+        })?;
+        self.notify_waiters();
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// `HS-WAKE-009`: removes every queued `unstuck:*` item that no longer
+    /// describes `screen` and returns the remaining `items`. An item is stale
+    /// when its observation binding is missing or its workload epoch or
+    /// attach-input sequence moved, when the capture is not an empty ready
+    /// prompt (`ready == false`, including a blank capture), when a
+    /// notify-only workspace-trust prompt is visible, or when its rule no
+    /// longer matches the prompt's status window. A stale unstuck paste is
+    /// discarded, never typed into a different prompt.
+    fn drop_stale_unstuck_items(
+        &self,
+        items: Vec<InteractiveQueueItem>,
+        screen: &str,
+        ready: bool,
+    ) -> Vec<InteractiveQueueItem> {
+        if !items.iter().any(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX)) {
+            return items;
+        }
+        let harness = self.harness();
+        let window = unstuck::active_status_window(screen);
+        let stale: HashSet<String> = {
+            let inner = self.lock();
+            let engine = lock(&self.unstuck);
+            let trust = engine.trust_visible(&harness, screen);
+            items
+                .iter()
+                .filter(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+                .filter(|i| {
+                    !ready
+                        || trust
+                        || !inner
+                            .unstuck_binding_current(&i.id)
+                            .is_some_and(|rule| engine.rule_matches(&harness, rule, &window, false))
+                })
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if stale.is_empty() {
+            return items;
+        }
+        let _ = self.commit(|inner, s| {
+            s.pending_interactive.make_mut().retain(|i| !stale.contains(&i.id));
+            inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
+            Ok(())
+        });
+        items.into_iter().filter(|i| !stale.contains(&i.id)).collect()
+    }
+
     pub(crate) fn notify_waiters(&self) {
         let inner = self.lock();
         for n in inner.waiters.values() {
@@ -1507,8 +1705,22 @@ impl Host {
             inner.state.pending_interactive.as_slice().to_vec()
         };
         let screen = self.capture(&interactive).await;
-        if !unstuck::is_input_ready(&screen).0 {
+        let ready = unstuck::is_input_ready(&screen).0;
+        let items = self.drop_stale_unstuck_items(items, &screen, ready);
+        if !ready || items.is_empty() {
             return Ok(false);
+        }
+        {
+            // Recheck the delivery guards and every unstuck binding under the
+            // host lock right before the paste (`HS-WAKE-009`).
+            let inner = self.lock();
+            if core::admit_delivery(guard_of(&inner.state)).is_err()
+                || items.iter().any(|i| {
+                    i.source.starts_with(UNSTUCK_SOURCE_PREFIX) && inner.unstuck_binding_current(&i.id).is_none()
+                })
+            {
+                return Ok(false);
+            }
         }
         let combined = coalesce_items(&items);
         match &interactive {
@@ -1523,6 +1735,7 @@ impl Host {
             s.pending_interactive
                 .make_mut()
                 .retain(|i| !ids.contains(&i.id));
+            inner.unstuck_bindings.retain(|id, _| !ids.contains(id));
             let g = core::set_input_state(guard_of(s), InputState::Busy).map_err(core_err)?;
             apply_guard(s, g);
             // Host-submitted prompt supersedes any stale child idle/done/error
@@ -2619,8 +2832,14 @@ impl Host {
 
     /// Clears synthetic unstuck-originated blocked status once the user sends
     /// interactive input.
+    /// Also advances the `HS-WAKE-009` attach-input sequence: a screen the
+    /// user is interacting with must settle again before any unstuck
+    /// injection, and in-flight observations and queued unstuck pastes taken
+    /// before this input are stale.
     pub(crate) fn on_attach_input(&self) {
         let mut inner = self.lock();
+        inner.attach_input_seq = inner.attach_input_seq.wrapping_add(1);
+        inner.last_unstuck = None;
         if !inner.program_status_from_child
             && inner
                 .program_status
@@ -2653,7 +2872,11 @@ impl Host {
                 Interactive::Native(s) => s.is_alive(),
                 Interactive::Tmux(_) => true,
             };
-            let (seq_before, authority_active, dirty_input) = {
+            // HS-WAKE-009: sample the observation counters and the PTY
+            // output sequence BEFORE capturing, so anything that lands
+            // during the capture invalidates it.
+            let output_seq = interactive.output_seq();
+            let (seq_before, authority_active, dirty_input, osc_state, counters) = {
                 let mut inner = self.lock();
                 let fresh = inner.program_status_from_child
                     && inner
@@ -2664,7 +2887,9 @@ impl Host {
                     inner.program_status_at = None;
                     inner.osc_input_dirty = None;
                 }
-                (inner.program_status_seq, fresh, inner.osc_input_dirty)
+                let osc_state = inner.program_status.as_ref().map(|p| p.state);
+                let counters = inner.unstuck_counters();
+                (inner.program_status_seq, fresh, inner.osc_input_dirty, osc_state, counters)
             };
             if authority_active {
                 // Only flush a deferred rate-limited OSC input transition;
@@ -2694,9 +2919,13 @@ impl Host {
                         Ok(())
                     });
                 }
+                if features(&self.snapshot()).auto_unstuck {
+                    self.osc_gated_unstuck(&interactive, osc_state, counters, output_seq).await;
+                }
             } else {
                 let screen = self.capture(&interactive).await;
                 let (ready, reason) = unstuck::is_input_ready(&screen);
+                let screen_stable = self.note_unstuck_screen(&screen, output_seq, counters);
                 // A notify-only prompt still on screen keeps Sanctuary's
                 // `blocked` status even when the pane otherwise looks ready.
                 let notify_visible = ready && self.notify_rule_visible(&screen, reason);
@@ -2736,7 +2965,14 @@ impl Host {
                     })
                     .unwrap_or(false);
                 if run_heuristics && features(&self.snapshot()).auto_unstuck {
-                    self.run_unstuck(&interactive, &screen, reason).await;
+                    // HS-WAKE-009: inject only into a modal or an empty prompt
+                    // that is unchanged since the previous tick; raw text with
+                    // no prompt marker (`no_prompt_found`) is notify-only.
+                    let allow_inject = match reason {
+                        "modal_menu" | "input_empty" => screen_stable,
+                        _ => false,
+                    };
+                    self.run_unstuck(&interactive, &screen, reason, allow_inject, counters).await;
                 }
             }
         }
@@ -2925,23 +3161,130 @@ impl Host {
     }
 
     /// Side-effect free: whether a notify-only rule still matches the window
-    /// `run_unstuck` scans for this screen (cooldown and retry budget ignored).
+    /// `run_unstuck` scans for this screen, or a notify-only workspace-trust
+    /// rule matches anywhere on the full screen (`HS-WAKE-007`); cooldown and
+    /// retry budget are ignored.
     fn notify_rule_visible(&self, screen: &str, reason: &str) -> bool {
         let Some((text, only_modal)) = unstuck_window(screen, reason) else {
             return false;
         };
-        lock(&self.unstuck).has_matching_notify_rule(&self.harness(), &text, only_modal)
+        let harness = self.harness();
+        let engine = lock(&self.unstuck);
+        engine.has_matching_notify_rule(&harness, &text, only_modal) || engine.trust_visible(&harness, screen)
     }
 
-    async fn run_unstuck(&self, interactive: &Interactive, screen: &str, reason: &str) {
+    /// Records `screen` as the latest supervision capture and reports whether
+    /// it is quiescent (`HS-WAKE-009`): identical to the previous capture for
+    /// at least [`UNSTUCK_QUIET_MIN`], with no PTY output in between
+    /// (`output_seq`, native PTY only; tmux falls back to screen equality)
+    /// and no observation counter moved. When
+    /// a counter moved since `counters` were sampled (a newer OSC 7501
+    /// report, attach input or a workload switch arrived during the capture)
+    /// the stale baseline is discarded and the capture is not stable.
+    fn note_unstuck_screen(&self, screen: &str, output_seq: Option<u64>, counters: UnstuckCounters) -> bool {
+        self.note_unstuck_screen_at(screen, output_seq, counters, Instant::now())
+    }
+
+    /// [`Host::note_unstuck_screen`] at `now`: the observation is quiescent
+    /// once it has stayed identical for at least [`UNSTUCK_QUIET_MIN`].
+    fn note_unstuck_screen_at(
+        &self,
+        screen: &str,
+        output_seq: Option<u64>,
+        counters: UnstuckCounters,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self.lock();
+        if inner.unstuck_counters() != counters {
+            inner.last_unstuck = None;
+            return false;
+        }
+        let same = inner.last_unstuck.as_ref().filter(|b| {
+            b.screen == screen && b.output_seq == output_seq && b.counters == counters
+        });
+        match same {
+            Some(b) => now.saturating_duration_since(b.since) >= UNSTUCK_QUIET_MIN,
+            None => {
+                inner.last_unstuck = Some(UnstuckBaseline {
+                    screen: screen.to_owned(),
+                    output_seq,
+                    counters,
+                    since: now,
+                });
+                false
+            }
+        }
+    }
+
+    /// `HS-WAKE-009` unstuck gating while the child's OSC 7501 status is
+    /// authoritative. The capture is always classified, so the classifier's
+    /// input vetoes hold under every OSC state:
+    /// - `blocked`: a `modal_menu` capture may inject without waiting for
+    ///   quiescence; an `input_empty` capture only once quiescent;
+    ///   `no_prompt_found` is notify-only; `user_typing*`,
+    ///   `agent_generating` and `empty_pane` are never scanned;
+    /// - `idle`: injects only into a quiescent `input_empty` prompt;
+    ///   `modal_menu` and `no_prompt_found` are notify-only, so a trust
+    ///   prompt still escalates;
+    /// - `done`/`error`: notify-only;
+    /// - `working`: never scans, so streamed output cannot inject.
+    async fn osc_gated_unstuck(
+        &self,
+        interactive: &Interactive,
+        osc_state: Option<sanctuary_wire::Osc7501State>,
+        counters: UnstuckCounters,
+        output_seq: Option<u64>,
+    ) {
+        use sanctuary_wire::Osc7501State;
+        let Some(state @ (Osc7501State::Blocked | Osc7501State::Idle | Osc7501State::Done | Osc7501State::Error)) =
+            osc_state
+        else {
+            self.lock().last_unstuck = None;
+            return;
+        };
+        let screen = self.capture(interactive).await;
+        let stable = self.note_unstuck_screen(&screen, output_seq, counters);
+        let (_, reason) = unstuck::is_input_ready(&screen);
+        let allow_inject = osc_allow_inject(state, reason, stable);
+        self.run_unstuck(interactive, &screen, reason, allow_inject, counters).await;
+    }
+
+    /// Evaluates the unstuck rules for `screen` classified as `reason`.
+    /// `allow_inject == false` (`HS-WAKE-009`) skips every keys/text/continue
+    /// rule in the engine and, as defense in depth, never writes to the PTY
+    /// or the interactive queue; notify-only rules still escalate. Nothing is
+    /// evaluated (no attempt charged) unless [`Inner::unstuck_admitted`] holds
+    /// for `counters` under the host lock, and the same guard is rechecked
+    /// right before any keystroke or queued paste.
+    async fn run_unstuck(
+        &self,
+        interactive: &Interactive,
+        screen: &str,
+        reason: &str,
+        allow_inject: bool,
+        counters: UnstuckCounters,
+    ) {
         let Some((text, only_modal)) = unstuck_window(screen, reason) else {
             return;
         };
         let harness = self.harness();
+        let scan = unstuck::Scan {
+            window: &text,
+            screen: Some(screen),
+            only_modal,
+            allow_inject,
+        };
         let (found, notify_visible) = {
+            // Lock order: host state, then engine (as in `flush_interactive`).
+            let inner = self.lock();
+            if !inner.unstuck_admitted(counters) {
+                return;
+            }
             let mut engine = lock(&self.unstuck);
-            let found = engine.evaluate(&harness, &text, only_modal, true, Instant::now());
-            let visible = found.is_none() && engine.has_matching_notify_rule(&harness, &text, only_modal);
+            let found = engine.evaluate_screen(&harness, scan, true, Instant::now());
+            let visible = found.is_none()
+                && (engine.has_matching_notify_rule(&harness, &text, only_modal)
+                    || engine.trust_visible(&harness, screen));
             (found, visible)
         };
         let Some(m) = found else {
@@ -2962,24 +3305,42 @@ impl Host {
             }
             return;
         };
-        match m.action.as_str() {
-            unstuck::ACTION_KEYS => match interactive {
-                Interactive::Native(s) => {
-                    let _ = s.send_keys(&m.payload);
+        if allow_inject && !m.exhausted && unstuck::is_input_injecting(&m.action) {
+            let dispatched = match m.action.as_str() {
+                unstuck::ACTION_KEYS => match interactive {
+                    Interactive::Native(s) => {
+                        // Recheck and write under the host lock: the write
+                        // only queues bytes for the PTY writer thread.
+                        let inner = self.lock();
+                        let admitted = inner.unstuck_admitted(counters);
+                        if admitted {
+                            let _ = s.send_keys(&m.payload);
+                        }
+                        admitted
+                    }
+                    Interactive::Tmux(t) => {
+                        let admitted = self.lock().unstuck_admitted(counters);
+                        if admitted {
+                            let _ = t.send_keys(&m.payload).await;
+                        }
+                        admitted
+                    }
+                },
+                _ => {
+                    let payload = if m.payload.trim().is_empty() {
+                        "continue".to_owned()
+                    } else {
+                        m.payload.trim_end_matches('\n').to_owned()
+                    };
+                    self.enqueue_unstuck_interactive(&m.rule_id, &payload, counters).is_ok()
                 }
-                Interactive::Tmux(t) => {
-                    let _ = t.send_keys(&m.payload).await;
-                }
-            },
-            unstuck::ACTION_TEXT | unstuck::ACTION_CONTINUE => {
-                let payload = if m.payload.trim().is_empty() {
-                    "continue".to_owned()
-                } else {
-                    m.payload.trim_end_matches('\n').to_owned()
-                };
-                let _ = self.enqueue_interactive(&format!("unstuck:{}", m.rule_id), &payload, false);
+            };
+            if !dispatched {
+                // The observation went stale (or a guard closed) between the
+                // charge and the dispatch: nothing was typed, so record no
+                // injecting event.
+                return;
             }
-            _ => {}
         }
         let event = UnstuckEvent {
             rule_id: m.rule_id.clone(),
@@ -3039,7 +3400,7 @@ const RUNNER_PARTIAL_CAP: usize = 64 * 1024;
 
 /// The text window and modal-only flag the unstuck engine scans for a screen
 /// classified as `reason`; `None` when that classification is never scanned
-/// or the window is blank.
+/// (`agent_generating`, `user_typing*`, `empty_pane`) or the window is blank.
 fn unstuck_window(screen: &str, reason: &str) -> Option<(String, bool)> {
     let (text, only_modal) = match reason {
         "input_empty" => (unstuck::active_status_window(screen), false),
@@ -3047,6 +3408,19 @@ fn unstuck_window(screen: &str, reason: &str) -> Option<(String, bool)> {
         _ => return None,
     };
     (!text.trim().is_empty()).then_some((text, only_modal))
+}
+
+/// `HS-WAKE-009` injection permission under an authoritative child OSC 7501
+/// `state` for a capture classified as `reason`. Only `blocked` waives the
+/// cross-tick quiescence wait, and only for a `modal_menu` capture; every
+/// other classification keeps its screen-scraping verdict or is notify-only.
+fn osc_allow_inject(state: sanctuary_wire::Osc7501State, reason: &str, stable: bool) -> bool {
+    use sanctuary_wire::Osc7501State;
+    match (state, reason) {
+        (Osc7501State::Blocked, "modal_menu") => true,
+        (Osc7501State::Blocked | Osc7501State::Idle, "input_empty") => stable,
+        _ => false,
+    }
 }
 
 
@@ -3186,6 +3560,342 @@ fn step_prompt(goal: &GoalStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Claim (HS-WAKE-009): only the classifier's own verdicts are scanned:
+    // `modal_menu` / `no_prompt_found` as the modal tail in modal-only mode
+    // and `input_empty` as the status window; generation, typing and blank
+    // classifications (and any reason the classifier never returns, such as
+    // the retired synthetic `osc_blocked`) are never scanned at all.
+    #[test]
+    fn unstuck_window_scans_only_classifier_verdicts() {
+        let screen = "Update available\n1. Update now\n2. Skip\nEnter to confirm\n";
+        for reason in ["modal_menu", "no_prompt_found"] {
+            assert_eq!(unstuck_window(screen, reason), Some((unstuck::modal_tail_window(screen), true)));
+            assert_eq!(unstuck_window(" \n \n", reason), None, "{reason}");
+        }
+        let ready = "stream disconnected before completion\n\u{276f} \n";
+        assert_eq!(unstuck_window(ready, "input_empty"), Some((unstuck::active_status_window(ready), false)));
+        for reason in ["agent_generating", "user_typing", "user_typing_multiline", "empty_pane", "osc_blocked"] {
+            assert_eq!(unstuck_window(screen, reason), None, "{reason}");
+        }
+    }
+
+    const ALL_REASONS: [&str; 7] = [
+        "input_empty",
+        "modal_menu",
+        "no_prompt_found",
+        "user_typing",
+        "user_typing_multiline",
+        "agent_generating",
+        "empty_pane",
+    ];
+
+    // Claim (HS-WAKE-009, findings on OSC authority): under an authoritative
+    // child OSC 7501 status the capture's classification still decides.
+    // `blocked` waives quiescence only for `modal_menu`; `blocked`/`idle` on
+    // an empty prompt inject only once quiescent; `no_prompt_found`, typing,
+    // generation and blank captures never inject under `blocked`; `idle`
+    // never injects into a modal; `done`/`error`/`working`/`clear` never
+    // inject. The table covers every classifier verdict in both stability
+    // states, so an "always allow" or "always refuse" gate fails it.
+    #[test]
+    fn unstuck_osc_allow_inject_truth_table() {
+        use sanctuary_wire::Osc7501State as S;
+        for stable in [false, true] {
+            for reason in ALL_REASONS {
+                let want = |state: S| match (state, reason) {
+                    (S::Blocked, "modal_menu") => true,
+                    (S::Blocked | S::Idle, "input_empty") => stable,
+                    _ => false,
+                };
+                for state in [S::Blocked, S::Idle, S::Done, S::Error, S::Working, S::Clear] {
+                    assert_eq!(osc_allow_inject(state, reason, stable), want(state), "{state:?} {reason} stable={stable}");
+                }
+            }
+            assert!(osc_allow_inject(S::Blocked, "modal_menu", stable), "blocked modal waives quiescence");
+        }
+        for reason in ["user_typing", "user_typing_multiline", "agent_generating", "empty_pane", "no_prompt_found"] {
+            assert!(!osc_allow_inject(S::Blocked, reason, true), "blocked must keep the {reason} veto");
+        }
+        for reason in ["modal_menu", "no_prompt_found"] {
+            assert!(!osc_allow_inject(S::Idle, reason, true), "idle {reason} must be notify-only");
+        }
+    }
+
+    // Claim (negative, security, HS-WAKE-009): the unstuck guard admits an
+    // open, running session whose counters did not move (positive control)
+    // and refuses each unsafe guard on its own (held/unknown/missing fence,
+    // frozen, stop requested, security stopped, poisoned store) and each
+    // single counter move (workload epoch, attach input, OSC report).
+    #[test]
+    fn unstuck_guard_refuses_every_unsafe_state_and_counter_move() {
+        let open = || Inner { state: open_state(), ..Inner::default() };
+        let counters = open().unstuck_counters();
+        assert!(open().unstuck_admitted(counters));
+        type Edit = fn(&mut Inner);
+        let cases: [(&str, Edit); 10] = [
+            ("held", |i| i.state.fence = Some(WireFence::Held)),
+            ("unknown", |i| i.state.fence = Some(WireFence::Unknown)),
+            ("missing", |i| i.state.fence = None),
+            ("frozen", |i| i.state.frozen = true),
+            ("stop", |i| i.state.stop_requested = true),
+            ("security", |i| i.state.security_stopped = true),
+            ("poisoned", |i| i.poisoned = true),
+            ("workload", |i| i.workload_epoch += 1),
+            ("attach", |i| i.attach_input_seq += 1),
+            ("osc", |i| i.program_status_seq += 1),
+        ];
+        for (name, edit) in cases {
+            let mut inner = open();
+            edit(&mut inner);
+            assert!(!inner.unstuck_admitted(counters), "{name} must block unstuck evaluation and dispatch");
+        }
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A host whose harness is `codex` (from `cmd`) with an absent, explicit
+    /// unstuck config, plus a native PTY child that switches to raw/no-echo,
+    /// draws `screen` and records its stdin in the returned log path.
+    async fn host_with_child(
+        dir: &std::path::Path,
+        screen: &str,
+    ) -> Result<(Arc<Host>, Arc<NativeSession>, PathBuf), Box<dyn std::error::Error>> {
+        let mut cfg = HostConfig::for_session(dir, "wake-009")?;
+        cfg.cmd = Some("/opt/bin/codex --flag".to_owned());
+        cfg.unstuck_config = Some(dir.join("unstuck.json"));
+        if let Some(parent) = cfg.state_dir.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        let session = start_recording_child(dir, "a", screen).await?;
+        *lock(&host.interactive) = Some(Interactive::Native(session.clone()));
+        let log = dir.join("a.log");
+        Ok((host, session, log))
+    }
+
+    async fn start_recording_child(
+        dir: &std::path::Path,
+        name: &str,
+        screen: &str,
+    ) -> Result<Arc<NativeSession>, Box<dyn std::error::Error>> {
+        let screen_file = dir.join(format!("{name}.screen"));
+        let log = dir.join(format!("{name}.log"));
+        std::fs::write(&screen_file, screen)?;
+        std::fs::write(&log, b"")?;
+        let script = format!(
+            "/bin/stty raw -echo; /bin/cat '{}'; exec /bin/cat > '{}'",
+            screen_file.display(),
+            log.display()
+        );
+        let session = NativeSession::start(&StartSpec {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+            env: Vec::new(),
+            workdir: dir.to_owned(),
+            rows: 40,
+            cols: 120,
+            scrollback_lines: 1000,
+        })?;
+        let marker = screen.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.capture_screen().contains(&marker) {
+            if Instant::now() > deadline {
+                return Err(format!("child never drew {marker:?}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Let the raw-mode switch and the draw settle before observing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(session)
+    }
+
+    /// Bytes the child recorded after a short settle window.
+    async fn typed(log: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        Ok(std::fs::read(log)?)
+    }
+
+    fn set_state(host: &Host, edit: impl FnOnce(&mut State)) -> TestResult {
+        host.commit(|_, s| {
+            edit(s);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    const UPDATE_MODAL: &str = "Update available\r\n\r\n1. Update now\r\n2. Skip\r\n\r\nEnter to confirm\r\n";
+
+    // Claim (negative, security, HS-WAKE-009): an unstuck observation whose
+    // counters moved after they were sampled (attach input, a newer OSC 7501
+    // report, a workload switch) and an observation made while the session
+    // is security-stopped, frozen, stop-requested or fenced is neither
+    // charged nor dispatched: zero bytes reach the PTY and no unstuck event
+    // is recorded, even for a modal match with injection allowed. Positive
+    // control: the same call with fresh counters and open guards types `2\r`
+    // at attempt 1 (no retry was consumed by the refused calls).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_unstuck_refuses_stale_or_stopped_observations() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), UPDATE_MODAL).await?;
+        let interactive = Interactive::Native(session.clone());
+        let screen = session.capture_screen();
+        assert_eq!(unstuck::is_input_ready(&screen), (false, "modal_menu"));
+        let counters = || host.lock().unstuck_counters();
+
+        type Move = fn(&Host);
+        let moves: [(&str, Move); 3] = [
+            ("attach input", |h| h.on_attach_input()),
+            ("osc report", |h| {
+                let session_gen = *h.interactive_gen().borrow();
+                h.apply_osc7501_batch(
+                    vec![sanctuary_wire::ProgramStatus {
+                        state: sanctuary_wire::Osc7501State::Working,
+                        app: "codex".to_owned(),
+                        ..sanctuary_wire::ProgramStatus::default()
+                    }],
+                    true,
+                    session_gen,
+                );
+            }),
+            ("workload switch", |h| h.bump_interactive_gen()),
+        ];
+        for (name, mv) in moves {
+            let sampled = counters();
+            mv(&host);
+            host.run_unstuck(&interactive, &screen, "modal_menu", true, sampled).await;
+            assert!(typed(&log).await?.is_empty(), "{name}: stale observation typed");
+            assert!(host.snapshot().unstuck_events.is_empty(), "{name}: stale observation charged");
+        }
+        type Guard = fn(&mut State, bool);
+        let guards: [(&str, Guard); 4] = [
+            ("security_stopped", |s, on| s.security_stopped = on),
+            ("frozen", |s, on| s.frozen = on),
+            ("stop_requested", |s, on| s.stop_requested = on),
+            ("fence held", |s, on| s.fence = Some(if on { WireFence::Held } else { WireFence::Open })),
+        ];
+        for (name, guard) in guards {
+            set_state(&host, |s| guard(s, true))?;
+            host.run_unstuck(&interactive, &screen, "modal_menu", true, counters()).await;
+            assert!(typed(&log).await?.is_empty(), "{name}: typed while guarded");
+            assert!(host.snapshot().unstuck_events.is_empty(), "{name}: charged while guarded");
+            set_state(&host, |s| guard(s, false))?;
+        }
+        host.run_unstuck(&interactive, &screen, "modal_menu", true, counters()).await;
+        assert_eq!(typed(&log).await?, b"2\r", "positive control");
+        let events = host.snapshot().unstuck_events;
+        let e = events.first().ok_or("no positive-control event")?;
+        assert_eq!((e.rule_id.as_str(), e.action.as_str(), e.attempt), ("codex-update-skip", "keys", 1));
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (HS-WAKE-009): the quiescence baseline is stable only for an
+    // identical screen with an unchanged PTY output sequence and unchanged
+    // counters held for at least `UNSTUCK_QUIET_MIN`; new output restarts the
+    // quiet window, a moved counter discards the baseline (the next capture
+    // must settle again from scratch), and a different output sequence or
+    // screen is never stable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unstuck_baseline_requires_identical_screen_output_and_counters() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), UPDATE_MODAL).await?;
+        let c0 = host.lock().unstuck_counters();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let note = |screen: &str, seq: Option<u64>, c: UnstuckCounters, ms: u64| {
+            host.note_unstuck_screen_at(screen, seq, c, at(ms))
+        };
+        assert!(!note("A", Some(1), c0, 0), "first capture");
+        assert!(!note("A", Some(1), c0, 100), "identical but not yet quiet long enough");
+        assert!(note("A", Some(1), c0, 760), "identical for the quiet window");
+        assert!(!note("A", Some(2), c0, 800), "output advanced");
+        assert!(!note("A", Some(2), c0, 1500), "quiet window restarts at the new output");
+        assert!(note("A", Some(2), c0, 1560));
+        assert!(!note("B", Some(2), c0, 1600), "screen changed");
+        assert!(!note("B", None, c0, 1700), "tmux baseline");
+        assert!(note("B", None, c0, 2500), "tmux falls back to screen equality");
+        host.on_attach_input();
+        assert!(!note("B", None, c0, 2600), "attach input during capture");
+        assert!(host.lock().last_unstuck.is_none(), "stale baseline discarded");
+        let c1 = host.lock().unstuck_counters();
+        assert!(!note("B", None, c1, 2700), "baseline restarts");
+        assert!(note("B", None, c1, 3500));
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    const STREAM_DROP: &str = "stream disconnected before completion\r\n\r\n\u{276f} \r\n";
+
+    // Claim (negative, security, HS-WAKE-009): at flush time every queued
+    // `unstuck:*` paste is revalidated and a stale one is discarded instead
+    // of typed: attach input or a workload switch after it was queued, a
+    // binding to a rule that no longer matches the prompt's status window,
+    // a missing binding (an item queued without one, as after a restart),
+    // and a blank capture all drop it with zero bytes typed; a queued item
+    // from another source survives a blank capture. A stale observation is
+    // refused at enqueue time. Positive control: a fresh binding on the same
+    // ready screen is pasted (`continue` + Enter) and leaves the queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_discards_stale_unstuck_pastes() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), STREAM_DROP).await?;
+        assert_eq!(unstuck::is_input_ready(&session.capture_screen()), (true, "input_empty"));
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        let rule = "transient-stream-drop-retry";
+        let counters = || host.lock().unstuck_counters();
+        let pending = || host.snapshot().pending_interactive.len();
+
+        type Move = fn(&Host);
+        let moves: [(&str, Move); 2] = [
+            ("attach input", |h| h.on_attach_input()),
+            ("workload switch", |h| h.bump_interactive_gen()),
+        ];
+        for (name, mv) in moves {
+            host.enqueue_unstuck_interactive(rule, "continue", counters())?;
+            assert_eq!(pending(), 1, "{name}");
+            mv(&host);
+            assert!(!host.flush_interactive().await?, "{name}: stale paste flushed");
+            assert_eq!(pending(), 0, "{name}: stale paste kept");
+            assert!(host.lock().unstuck_bindings.is_empty(), "{name}: binding leaked");
+        }
+        host.enqueue_unstuck_interactive("security-review-refusal-reframe", "reframe", counters())?;
+        assert!(!host.flush_interactive().await?, "unmatched rule flushed");
+        assert_eq!(pending(), 0, "unmatched rule kept");
+        host.enqueue_interactive("unstuck:transient-stream-drop-retry", "continue", false)?;
+        assert!(!host.flush_interactive().await?, "unbound unstuck item flushed");
+        assert_eq!(pending(), 0, "unbound unstuck item kept");
+        let stale = counters();
+        host.on_attach_input();
+        assert!(host.enqueue_unstuck_interactive(rule, "continue", stale).is_err());
+        assert_eq!(pending(), 0, "stale observation queued");
+        assert!(typed(&log).await?.is_empty(), "a stale unstuck paste was typed");
+
+        // Blank capture: a fresh binding is still discarded, another source's
+        // item survives.
+        let blank = start_recording_child(dir.path(), "blank", "").await?;
+        *lock(&host.interactive) = Some(Interactive::Native(blank.clone()));
+        assert_eq!(unstuck::is_input_ready(&blank.capture_screen()), (false, "empty_pane"));
+        host.enqueue_interactive("goal", "keep me", false)?;
+        host.enqueue_unstuck_interactive(rule, "continue", counters())?;
+        assert!(!host.flush_interactive().await?, "blank capture flushed");
+        let left = host.snapshot().pending_interactive;
+        assert_eq!(left.iter().map(|i| i.source.as_str()).collect::<Vec<_>>(), ["goal"]);
+        assert!(typed(&dir.path().join("blank.log")).await?.is_empty(), "typed into a blank capture");
+        blank.stop(Duration::from_secs(2)).await?;
+        set_state(&host, |s| s.pending_interactive = Default::default())?;
+
+        // Positive control.
+        *lock(&host.interactive) = Some(Interactive::Native(session.clone()));
+        host.enqueue_unstuck_interactive(rule, "continue", counters())?;
+        assert!(host.flush_interactive().await?, "fresh paste not flushed");
+        assert_eq!(pending(), 0);
+        let bytes = typed(&log).await?;
+        assert!(bytes.starts_with(b"\x1b[200~continue\x1b[201~"), "{bytes:?}");
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
 
     fn open_state() -> State {
         State {

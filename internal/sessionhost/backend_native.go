@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -69,6 +70,11 @@ type nativePTYSession struct {
 	screen  *VTScreen
 	replay  *RingBuffer
 	writeMu sync.Mutex
+
+	// outputSeq counts PTY reads that produced bytes (HS-WAKE-009): a child
+	// that keeps redrawing an identical screen still advances it, so screen
+	// equality alone never proves quiescence.
+	outputSeq atomic.Uint64
 
 	mu          sync.Mutex
 	exited      bool
@@ -147,6 +153,9 @@ func (s *nativePTYSession) readLoop() {
 		n, err := s.master.Read(buf)
 		if n > 0 {
 			chunk := bytes.Clone(buf[:n])
+			// The supervision ticker samples the sequence before it captures,
+			// so bytes landing during or after a capture change the next sample.
+			s.outputSeq.Add(1)
 			s.screen.Write(chunk)
 			s.replay.Write(chunk)
 			s.broadcast(chunk)
@@ -317,6 +326,16 @@ func (b *NativeBackend) CaptureScreen(_ context.Context, sessionID string) (stri
 		return "", nil
 	}
 	return sess.screen.PlainText(), nil
+}
+
+// OutputSeq reports the PTY output activity sequence of sessionID
+// (HS-WAKE-009); ok is false when the session does not exist.
+func (b *NativeBackend) OutputSeq(sessionID string) (seq uint64, ok bool) {
+	sess := b.get(sessionID)
+	if sess == nil {
+		return 0, false
+	}
+	return sess.outputSeq.Load(), true
 }
 
 func (b *NativeBackend) Resize(_ context.Context, sessionID string, rows, cols uint16) error {

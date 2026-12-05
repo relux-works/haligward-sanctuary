@@ -84,7 +84,11 @@ func ServeListenerWithACL(ctx context.Context, listener *net.UnixListener, host 
 		defer wg.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		lastUnstuckWindow := ""
+		// HS-WAKE-009: the interactive quiescence baseline and the headless
+		// follow-up-tick gate. Every tick evaluates the rules; cooldown,
+		// max_retries and one-time exhaustion belong to the unstuck engine.
+		var interactiveBase unstuckBaseline
+		var headless headlessUnstuck
 		for {
 			select {
 			case <-ctx.Done():
@@ -104,29 +108,11 @@ func ServeListenerWithACL(ctx context.Context, listener *net.UnixListener, host 
 				}
 				if st.Mode == ModeInteractive && !st.StopRequested && !st.SecurityStopped && (st.InteractiveBackend == BackendNative || st.TmuxSession != "") {
 					_, _ = host.FlushInteractiveQueue(ctx)
-					cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-					sessID := host.InteractiveSessionID()
-					if pane, err := host.InteractiveBackend().CaptureScreen(cctx, sessID); err == nil && pane != "" {
-						if ready, reason := IsInputReady(pane); ready {
-							win := ExtractActiveStatusWindow(pane)
-							if win != "" && win != lastUnstuckWindow {
-								lastUnstuckWindow = win
-								host.EvaluateUnstuck(win)
-							}
-						} else if reason == "no_prompt_found" || reason == "modal_menu" {
-							modalWin := ExtractModalTailWindow(pane)
-							if modalWin != "" && modalWin != lastUnstuckWindow {
-								lastUnstuckWindow = modalWin
-								host.EvaluateUnstuckWithMode(modalWin, true)
-							}
-						}
-					}
-					cancel()
+					headless = headlessUnstuck{}
+					host.superviseInteractive(ctx, &interactiveBase)
 				} else if !st.StopRequested && !st.SecurityStopped {
-					if win := host.ReadHeadlessOutputWindow(ctx); win != "" && win != lastUnstuckWindow {
-						lastUnstuckWindow = win
-						host.EvaluateUnstuck(win)
-					}
+					interactiveBase = unstuckBaseline{}
+					host.superviseHeadless(ctx, &headless)
 				}
 			}
 		}

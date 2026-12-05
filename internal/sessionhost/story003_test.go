@@ -229,7 +229,8 @@ type trustFakeTmux struct {
 	started  bool
 	sentKeys []string
 	// animate appends a capture counter, like a TUI redrawing its footer, so
-	// every supervision tick sees a changed window and re-evaluates the rules.
+	// every supervision tick sees a changed pane that never becomes
+	// quiescent (HS-WAKE-009): only notify-only rules can fire on it.
 	animate  bool
 	captures int
 }
@@ -432,17 +433,26 @@ func (f *trustFakeTmux) setPane(pane string) {
 	f.pane = pane
 }
 
+// setScreen replaces the pane and switches the footer animation on or off;
+// with animate off the pane is static and settles on the next tick.
+func (f *trustFakeTmux) setScreen(pane string, animate bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pane = pane
+	f.animate = animate
+}
+
 // Claim (negative, security, regression): on the live codex supervision tick
 // a pane showing the `Update available 1. Update now 2. Skip` banner above a
 // workspace-trust prompt yields only notify-only `workspace-trust-confirm`
 // events — 3 attempts plus the exhaustion escalation — and ZERO keystrokes
 // across the initial match, every cooldown tick and two further ticks after
 // exhaustion; the competing `codex-update-skip` keys rule never fires. The
-// fake pane redraws its footer every capture so each 1 s tick re-evaluates
-// (an unchanged window is deliberately evaluated only once).
-// Positive control: once the trust prompt clears and only the banner remains,
-// the same live tick types `codex-update-skip`'s "2\n", so the gate is
-// scoped to the visible trust prompt rather than silencing keys rules.
+// fake pane redraws its footer every capture, so it never becomes quiescent.
+// Positive control: once the trust prompt clears and only the banner remains
+// (and the pane stops redrawing, so HS-WAKE-009 sees a quiescent modal), the
+// same live tick types `codex-update-skip`'s "2\n", so the gate is scoped to
+// the visible trust prompt rather than silencing keys rules.
 func TestMixedPaneWorkspaceTrustPrecedenceLiveTick(t *testing.T) {
 	const banner = "Update available\n\n1. Update now\n2. Skip\n"
 	pane := banner + "\nDo you trust the files in this folder?\n\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm"
@@ -482,7 +492,7 @@ func TestMixedPaneWorkspaceTrustPrecedenceLiveTick(t *testing.T) {
 		t.Fatalf("Sanctuary typed into the mixed trust pane: %q", keys)
 	}
 
-	fake.setPane(banner + "\nEnter to confirm")
+	fake.setScreen(banner+"\nEnter to confirm", false)
 	ev := awaitUnstuckEvent(t, h, "codex-update-skip")
 	if ev.Action != unstuck.ActionKeys || ev.Payload != "2\n" {
 		t.Fatalf("control: expected codex-update-skip keys, got %+v", ev)
@@ -493,5 +503,537 @@ func TestMixedPaneWorkspaceTrustPrecedenceLiveTick(t *testing.T) {
 	}
 	if keys := fake.keys(); len(keys) != 1 || keys[0] != "2\n" {
 		t.Fatalf("control: expected exactly \"2\\n\" once the trust prompt cleared, got %q", keys)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HS-WAKE-009: anti-terminal-spoofing guard
+// ---------------------------------------------------------------------------
+
+// spoofChunk is modal chrome a model, a streamed file or a diff can print
+// verbatim: a workspace-trust question and a codex update banner, each with a
+// modal footer.
+const spoofChunk = "Do you trust the files in this folder?\nEnter to confirm\nUpdate available\n1. Update now\n2. Skip\nEnter to confirm"
+
+// Genuine, quiescent modals used as positive controls.
+const (
+	updateModal = "Update available\n\n1. Update now\n2. Skip\n\nEnter to confirm"
+	trustModal  = "Do you trust the files in this folder?\n\n❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm"
+)
+
+const optInTrustRule = `{"id":"workspace-trust-confirm","harness":"*","match":"(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)","action":"keys","payload":"y\n","cooldown_ms":2000,"max_retries":3,"match_when_modal":true}`
+
+// sentinelRule is a notify-only probe (unlimited retries, short cooldown)
+// whose events prove the live tick evaluated a window, with zero keystrokes.
+func sentinelRule(pattern string) string {
+	return `{"id":"spoof-sentinel","harness":"*","match":"` + pattern + `","action":"notify_supervisor","payload":"","cooldown_ms":300,"max_retries":0,"match_when_modal":true}`
+}
+
+func rulesFile(rules ...string) string {
+	return `{"rules":[` + strings.Join(rules, ",") + `]}`
+}
+
+// awaitUnstuckAttempt waits until ruleID fired at least attempt times. It
+// returns early once any injecting event is recorded, so the caller's
+// assertNothingInjected reports that violation instead of a timeout.
+func awaitUnstuckAttempt(t *testing.T, h *sessionhost.Host, ruleID string, attempt int) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, ev := range h.Snapshot().UnstuckEvents {
+			if (ev.RuleID == ruleID && ev.Attempt >= attempt) || ev.Action != unstuck.ActionNotifySupervisor {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s never reached attempt %d: %+v", ruleID, attempt, h.Snapshot().UnstuckEvents)
+}
+
+// assertNothingInjected: zero keys reached tmux and every recorded unstuck
+// event is notify-only with an empty payload.
+func assertNothingInjected(t *testing.T, h *sessionhost.Host, fake *trustFakeTmux, ctx string) {
+	t.Helper()
+	if keys := fake.keys(); len(keys) != 0 {
+		t.Fatalf("%s: Sanctuary injected %q", ctx, keys)
+	}
+	for _, ev := range h.Snapshot().UnstuckEvents {
+		if ev.Action != unstuck.ActionNotifySupervisor || ev.Payload != "" {
+			t.Fatalf("%s: injecting unstuck event %+v", ctx, ev)
+		}
+	}
+}
+
+// assertControlTypes: once the pane becomes the static control screen, the
+// live tick types exactly want, so the preceding silence came from the guard.
+func assertControlTypes(t *testing.T, fake *trustFakeTmux, control, want, ctx string) {
+	t.Helper()
+	fake.setScreen(control, false)
+	deadline := time.Now().Add(10 * time.Second)
+	for len(fake.keys()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if keys := fake.keys(); len(keys) != 1 || keys[0] != want {
+		t.Fatalf("%s: control expected exactly %q, got %q", ctx, want, keys)
+	}
+}
+
+// Claim (negative, security, HS-WAKE-009): active generation indicators win
+// over spoofed modal markers, so streamed modal text classifies as
+// agent_generating, never modal_menu. Positive controls: a real modal footer
+// "Enter to confirm · Esc to cancel" stays modal_menu, a bare "esc to cancel"
+// footer stays agent_generating, raw text with no prompt marker and no modal
+// chrome is no_prompt_found, and an empty prompt is input_empty.
+func TestIsInputReadyAntiSpoofOrdering(t *testing.T) {
+	for _, indicator := range []string{
+		"● Running (git diff)",
+		"✻ Thinking… (esc to interrupt)",
+		"Working (12s • Ctrl+C to interrupt)",
+		"Running command...",
+		"queued message (alt+m to send immediately)",
+		"⠋ Generating",
+		"⣾ Compiling",
+	} {
+		for _, pane := range []string{indicator + "\n" + spoofChunk, spoofChunk + "\n" + indicator + "\n❯ "} {
+			if ready, reason := sessionhost.IsInputReady(pane); ready || reason != "agent_generating" {
+				t.Fatalf("%q: got ready=%v reason=%q, want agent_generating", pane, ready, reason)
+			}
+		}
+	}
+	for _, c := range []struct {
+		pane, reason string
+		ready        bool
+	}{
+		{"Quick safety check\n\n❯ No, exit\n  Yes, I trust this folder\n\nEnter to confirm · Esc to cancel", "modal_menu", false},
+		{spoofChunk, "modal_menu", false},
+		{"Compacting conversation · esc to cancel\n❯ ", "agent_generating", false},
+		{"$ cat PR.md\n# Release notes\nDo you trust the files in this folder?\nUpdate available\n1. Update now\n2. Skip", "no_prompt_found", false},
+		{"done\n❯ ", "input_empty", true},
+	} {
+		if ready, reason := sessionhost.IsInputReady(c.pane); ready != c.ready || reason != c.reason {
+			t.Fatalf("%q: got ready=%v reason=%q, want %v %q", c.pane, ready, reason, c.ready, c.reason)
+		}
+	}
+}
+
+// Claim (negative, security, HS-WAKE-009): a pane that redraws every tick
+// (streaming stdout) with spoofed trust + update modals and footers never gets
+// a key — neither from codex-update-skip nor from an explicit opt-in "y\n"
+// trust rule — while the live tick keeps evaluating it (default rules: the
+// notify-only trust rule escalates; opt-in: a notify-only sentinel fires 3
+// times). Positive control: once the pane settles on a genuine update modal
+// the tick types "2\n".
+func TestStreamingSpoofNeverInjectsLiveTick(t *testing.T) {
+	for _, c := range []struct{ name, rules, probe string }{
+		{"default", "", "workspace-trust-confirm"},
+		{"opt-in", rulesFile(optInTrustRule, sentinelRule(`redraw [0-9]+`)), "spoof-sentinel"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &trustFakeTmux{pane: spoofChunk, animate: true}
+			h, _ := startTrustLiveTickWith(t, "openai", fake, c.rules)
+			attempts := 1
+			if c.probe == "spoof-sentinel" {
+				attempts = 3
+			}
+			awaitUnstuckAttempt(t, h, c.probe, attempts)
+			assertNothingInjected(t, h, fake, c.name)
+			assertControlTypes(t, fake, updateModal, "2\n", c.name)
+		})
+	}
+}
+
+// Claim (negative, security, HS-WAKE-009): raw file/PR text on a static pane
+// with no prompt marker and no modal chrome (no_prompt_found) never gets a
+// key over further ticks — not for an explicit opt-in "y\n" trust rule, not
+// for the built-in codex-update-skip banner rule — although the tick did
+// evaluate it (a notify-only sentinel fired). With default rules the trust
+// text still escalates intervention_needed with zero keys. Positive controls:
+// the same rules type "y\n" / "2\n" once a genuine modal settles.
+func TestRawTextWithoutPromptNeverInjectsLiveTick(t *testing.T) {
+	const rawTrust = "$ cat PR.md\n# Release notes\nDo you trust the files in this folder?\nUpdate available\n1. Update now\n2. Skip"
+	const rawBanner = "$ cat PR.md\n# Release notes\nUpdate available\n1. Update now\n2. Skip"
+	for _, raw := range []string{rawTrust, rawBanner} {
+		if ready, reason := sessionhost.IsInputReady(raw); ready || reason != "no_prompt_found" {
+			t.Fatalf("fixture must be no_prompt_found, got ready=%v reason=%q", ready, reason)
+		}
+	}
+	for _, c := range []struct{ name, pane, rules, control, keys string }{
+		{"opt-in-trust", rawTrust, rulesFile(optInTrustRule, sentinelRule(`Release notes`)), trustModal, "y\n"},
+		{"builtin-banner", rawBanner, rulesFile(sentinelRule(`Release notes`)), updateModal, "2\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			h, fake, _ := startTrustLiveTick(t, "openai", c.pane, c.rules)
+			awaitUnstuckAttempt(t, h, "spoof-sentinel", 1)
+			time.Sleep(2200 * time.Millisecond)
+			assertNothingInjected(t, h, fake, c.name)
+			assertControlTypes(t, fake, c.control, c.keys, c.name)
+		})
+	}
+	t.Run("default-trust", func(t *testing.T) {
+		t.Parallel()
+		h, fake, hookFile := startTrustLiveTick(t, "openai", rawTrust, "")
+		awaitUnstuckEvent(t, h, "workspace-trust-confirm")
+		if msg := awaitFileContent(t, hookFile); !strings.Contains(msg, "rule=workspace-trust-confirm") {
+			t.Fatalf("intervention_needed lacks the trust rule: %s", msg)
+		}
+		time.Sleep(2200 * time.Millisecond)
+		assertNothingInjected(t, h, fake, "default-trust")
+	})
+}
+
+// Claim (negative, security, HS-WAKE-009): a static pane with an active
+// generation indicator ("● Running (", "Esc to interrupt", a spinner) next to
+// spoofed trust + update modals is agent_generating: across ~2.5 s of live
+// ticks zero keys are sent and no unstuck event is recorded, even with an
+// explicit opt-in "y\n" rule. Positive control: the same modal text without
+// the indicators settles and gets "2\n" (codex-update-skip is earlier in rule
+// order than the opt-in trust rule).
+func TestGenerationIndicatorBeatsSpoofedModalLiveTick(t *testing.T) {
+	t.Parallel()
+	pane := "● Running (git diff)\n" + spoofChunk + "\n⠋ Working · Esc to interrupt"
+	if ready, reason := sessionhost.IsInputReady(pane); ready || reason != "agent_generating" {
+		t.Fatalf("fixture must be agent_generating, got ready=%v reason=%q", ready, reason)
+	}
+	h, fake, _ := startTrustLiveTick(t, "openai", pane, rulesFile(optInTrustRule))
+	time.Sleep(2500 * time.Millisecond)
+	assertNothingInjected(t, h, fake, "generating")
+	if evs := h.Snapshot().UnstuckEvents; len(evs) != 0 {
+		t.Fatalf("agent_generating pane was evaluated: %+v", evs)
+	}
+	assertControlTypes(t, fake, spoofChunk, "2\n", "generating")
+}
+
+// Claim (negative, security, HS-WAKE-009): raw headless stdout observed by
+// the protocol poll (protocol.go) is evaluated with injection gated. The codex
+// RPC fixture prints "stream disconnected" (trigger of the injecting
+// transient-stream-drop-retry continue rule, earlier in rule order) and
+// "Allow this action? [y/n]" mid-turn: only the notify-only
+// harness-system-dialog rule escalates and no injecting unstuck event is
+// recorded. Positive control: the same text evaluated with injection allowed
+// fires transient-stream-drop-retry at attempt 1 (no retry was consumed while
+// gated) and records its continue event, so the event check can see one.
+func TestHeadlessProtocolStdoutNeverInjects(t *testing.T) {
+	cfg, _, _ := setupProtocol(t, "spoof-output")
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	h := openHost(t, cfg)
+	awaitProtocol(t, h, "ready", func(s sessionhost.State) bool { return s.InputState == sessionhost.InputIdle })
+	if _, err := h.Enqueue(sessionhost.Notice{ID: "one", Reference: "synthetic/one"}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, h, "one", "applied")
+	awaitUnstuckEvent(t, h, "harness-system-dialog")
+	time.Sleep(300 * time.Millisecond)
+	for _, ev := range h.Snapshot().UnstuckEvents {
+		if ev.Action != unstuck.ActionNotifySupervisor || ev.Payload != "" {
+			t.Fatalf("injecting unstuck event from raw headless stdout: %+v", ev)
+		}
+	}
+	res, ok := h.EvaluateUnstuckGated("stream disconnected before completion", false, true)
+	if !ok || res.RuleID != "transient-stream-drop-retry" || res.Attempt != 1 || res.Action != unstuck.ActionContinue {
+		t.Fatalf("control: expected transient-stream-drop-retry attempt 1, got ok=%v res=%+v", ok, res)
+	}
+	evs := h.Snapshot().UnstuckEvents
+	if last := evs[len(evs)-1]; last.RuleID != "transient-stream-drop-retry" || last.Action != unstuck.ActionContinue {
+		t.Fatalf("control: continue event not recorded: %+v", evs)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HS-WAKE-009 remediation: safety guards, PTY output activity, full-screen
+// trust precedence, bounded retries and the headless follow-up-tick gate
+// ---------------------------------------------------------------------------
+
+// fastUpdateSkip overrides the built-in codex-update-skip with a short
+// cooldown so retries and exhaustion are reachable within a few ticks.
+const fastUpdateSkip = `{"id":"codex-update-skip","harness":"codex","match":"(?is)Update available.*1\\.\\s*Update now.*2\\.\\s*Skip","action":"keys","payload":"2\n","cooldown_ms":300,"max_retries":2,"match_when_modal":true}`
+
+// Claim (negative, security, HS-WAKE-009): once the session is
+// security-stopped, the unstuck evaluation of a quiescent update modal with
+// injection allowed sends zero keys and charges no attempt, across several
+// cooldown-separated calls. Positive control: the same call before the stop
+// typed "2\n" at attempt 1, so the rule matched and the cooldown (300 ms)
+// cannot explain the later silence.
+func TestSecurityStopBlocksUnstuckKeysOnStableModal(t *testing.T) {
+	a := &observedFixture{}
+	a.input.Store(sessionhost.InputIdle)
+	cfg, _ := setup(t, a, false)
+	cfg.Selection.Vendor = "openai"
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	if err := os.WriteFile(cfg.UnstuckRulesPath, []byte(rulesFile(fastUpdateSkip)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &trustFakeTmux{pane: updateModal}
+	cfg.Tmux = fake
+	h := openHost(t, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := h.SwitchMode(ctx, sessionhost.ModeInteractive); err != nil {
+		t.Fatal(err)
+	}
+	win := sessionhost.ExtractModalTailWindow(updateModal)
+	if res, ok := h.EvaluateUnstuckGated(win, true, true); !ok || res.Attempt != 1 || len(fake.keys()) != 1 {
+		t.Fatalf("control: expected attempt 1 and one key, got ok=%v res=%+v keys=%q", ok, res, fake.keys())
+	}
+	a.input.Store(sessionhost.InputSecurityStop)
+	if err := h.ObserveInput(); err != nil || !h.Snapshot().SecurityStopped {
+		t.Fatalf("security STOP not latched: %v", err)
+	}
+	for range 3 {
+		time.Sleep(400 * time.Millisecond)
+		if res, ok := h.EvaluateUnstuckGated(win, true, true); ok {
+			t.Fatalf("security-stopped session evaluated %+v", res)
+		}
+	}
+	if keys := fake.keys(); len(keys) != 1 {
+		t.Fatalf("security-stopped session typed: %q", keys)
+	}
+	if evs := h.Snapshot().UnstuckEvents; len(evs) != 1 {
+		t.Fatalf("security-stopped session charged attempts: %+v", evs)
+	}
+}
+
+// Claim (negative, security, HS-WAKE-009): a native-PTY child that erases
+// the display and redraws the EXACT same update modal every 150 ms yields
+// byte-identical captures on consecutive 1 s ticks, yet the live ticker
+// sends zero keystrokes and records no unstuck event while the redraw
+// continues, because PTY output activity (outputSeq) moved between the
+// captures. Positive control: once the redraw stops on the same modal, it
+// settles and the tick types "2\r".
+// Limit: the silent phase is ~3.5 s (about 3 ticks).
+func TestNativeIdenticalRedrawNeverInjectsLiveTick(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "redraw-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	flag := filepath.Join(dir, "stop-redraw")
+	stdinLog := filepath.Join(dir, "stdin.log")
+	modal := filepath.Join(dir, "modal.txt")
+	if err := os.WriteFile(modal, []byte("Update available\r\n\r\n1. Update now\r\n2. Skip\r\n\r\nEnter to confirm\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(flag, nil, 0o600) })
+	script := fmt.Sprintf("stty raw -echo; ( while [ ! -f '%s' ]; do printf '\\033[2J\\033[H'; cat '%s'; sleep 0.15; done ) & exec cat > '%s'", flag, modal, stdinLog)
+
+	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
+	cfg.Mode = sessionhost.ModeInteractive
+	cfg.InteractiveBackend = sessionhost.BackendNative
+	cfg.Workspace = dir
+	cfg.Selection.Vendor = "openai"
+	cfg.UnstuckRulesPath = filepath.Join(dir, "unstuck.json")
+	h := openHost(t, cfg)
+	startTestHostServer(t, h)
+	ctx := context.Background()
+	if _, err := h.StartInteractive(ctx, sessionhost.InteractiveStartSpec{WorkDir: dir, Command: []string{"/bin/sh", "-c", script}, Rows: 24, Cols: 100}); err != nil {
+		t.Fatalf("StartInteractive native: %v", err)
+	}
+	capture := func() string {
+		pane, _ := h.InteractiveBackend().CaptureScreen(ctx, h.InteractiveSessionID())
+		return pane
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(capture(), "Enter to confirm") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	first := capture()
+	if _, reason := sessionhost.IsInputReady(first); reason != "modal_menu" {
+		t.Fatalf("fixture must be a modal, got %q: %q", reason, first)
+	}
+	// Fixture: a later capture is byte-identical while the PTY output
+	// sequence advanced (a capture can also land mid-redraw; skip those).
+	seqer, ok := h.InteractiveBackend().(interface{ OutputSeq(string) (uint64, bool) })
+	if !ok {
+		t.Fatal("native backend must expose OutputSeq")
+	}
+	seq0, _ := seqer.OutputSeq(h.InteractiveSessionID())
+	identical := false
+	for end := time.Now().Add(3 * time.Second); !identical && time.Now().Before(end); time.Sleep(30 * time.Millisecond) {
+		seq, _ := seqer.OutputSeq(h.InteractiveSessionID())
+		identical = seq > seq0 && capture() == first
+	}
+	if !identical {
+		t.Fatalf("fixture: no byte-identical redraw observed after %q", first)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if typed, _ := os.ReadFile(stdinLog); len(typed) != 0 {
+		t.Fatalf("Sanctuary typed into a redrawing modal: %q", typed)
+	}
+	if evs := h.Snapshot().UnstuckEvents; len(evs) != 0 {
+		t.Fatalf("redrawing modal charged attempts: %+v", evs)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if typed, _ := os.ReadFile(stdinLog); len(typed) > 0 {
+			if !strings.HasPrefix(string(typed), "2\r") {
+				t.Fatalf("control: expected \"2\\r\", got %q", typed)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("control: the settled modal was never answered")
+}
+
+// Claim (negative, security, regression, HS-WAKE-007/009): on the live tick
+// a notify-only workspace-trust prompt anywhere on the visible pane wins over
+// the clipped modal tail: with the prompt 20 lines above a codex update
+// banner (whose 16-line tail alone resolves to codex-update-skip keys) zero
+// keys are sent, only notify-only trust events are recorded and
+// intervention_needed fires for the trust rule. Positive control: once only
+// the banner remains the same tick types "2\n".
+func TestFullScreenTrustPrecedenceLiveTick(t *testing.T) {
+	const banner = "Update available\n1. Update now\n2. Skip\nEnter to confirm"
+	var b strings.Builder
+	b.WriteString("Do you trust the files in this folder?\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&b, "build log line %d\n", i)
+	}
+	b.WriteString(banner)
+	pane := b.String()
+	if tail := sessionhost.ExtractModalTailWindow(pane); strings.Contains(tail, "trust") {
+		t.Fatalf("fixture: the trust line must be outside the modal tail: %q", tail)
+	}
+	h, fake, hookFile := startTrustLiveTick(t, "openai", pane, "")
+	awaitUnstuckAttempt(t, h, "workspace-trust-confirm", 1)
+	if msg := awaitFileContent(t, hookFile); !strings.Contains(msg, "rule=workspace-trust-confirm") {
+		t.Fatalf("intervention_needed lacks the trust rule: %s", msg)
+	}
+	time.Sleep(2200 * time.Millisecond)
+	assertNothingInjected(t, h, fake, "full-screen trust")
+	for _, ev := range h.Snapshot().UnstuckEvents {
+		if ev.RuleID != "workspace-trust-confirm" {
+			t.Fatalf("competing rule evaluated: %+v", ev)
+		}
+	}
+	assertControlTypes(t, fake, banner, "2\n", "banner only")
+}
+
+// Claim (HS-WAKE-009): a static (non-animated), unresolved update modal is
+// re-evaluated on every live tick once quiescent, so the engine's cooldown,
+// max_retries and one-time exhaustion govern it: exactly max_retries (2)
+// keys attempts, then one exhausted intervention_needed escalation, then
+// silence over further ticks.
+func TestStaticModalReachesRetriesAndExhaustionLiveTick(t *testing.T) {
+	h, fake, hookFile := startTrustLiveTick(t, "openai", updateModal, rulesFile(fastUpdateSkip))
+	deadline := time.Now().Add(15 * time.Second)
+	var evs []sessionhost.UnstuckEvent
+	for time.Now().Before(deadline) {
+		evs = h.Snapshot().UnstuckEvents
+		if len(evs) >= 3 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(evs) < 3 {
+		t.Fatalf("static modal never reached exhaustion: %+v", evs)
+	}
+	for i, want := range []struct {
+		action  string
+		attempt int
+	}{{unstuck.ActionKeys, 1}, {unstuck.ActionKeys, 2}, {unstuck.ActionNotifySupervisor, 2}} {
+		if evs[i].RuleID != "codex-update-skip" || evs[i].Action != want.action || evs[i].Attempt != want.attempt {
+			t.Fatalf("event %d: want %s attempt %d, got %+v", i, want.action, want.attempt, evs[i])
+		}
+	}
+	if msg := awaitFileContent(t, hookFile); !strings.Contains(msg, "rule=codex-update-skip") || !strings.Contains(msg, "exhausted=true") {
+		t.Fatalf("exhaustion escalation missing: %s", msg)
+	}
+	time.Sleep(2200 * time.Millisecond)
+	if evs := h.Snapshot().UnstuckEvents; len(evs) != 3 {
+		t.Fatalf("exhausted rule kept firing: %+v", evs)
+	}
+	if keys := fake.keys(); len(keys) != 2 || keys[0] != "2\n" || keys[1] != "2\n" {
+		t.Fatalf("expected exactly two \"2\\n\" attempts, got %q", keys)
+	}
+}
+
+func unstuckNoticeRecords(h *sessionhost.Host) []string {
+	var ids []string
+	for _, r := range h.Snapshot().Records {
+		if strings.HasPrefix(r.Notice.ID, "unstuck-") {
+			ids = append(ids, r.Notice.ID)
+		}
+	}
+	return ids
+}
+
+// Claim (negative, security, HS-WAKE-009): on the live headless ticker
+// (ServeListener), stdout bytes freshly appended to the exec log on every
+// tick and quoting an injecting rule's trigger ("stream disconnected") never
+// inject while they keep arriving, although the session reports idle: across
+// several ticks each arrival is evaluated notify-only (a sentinel event per
+// tick) and no injecting unstuck event or unstuck notice is recorded.
+// Positive control: once the stream goes quiet, the follow-up tick with no
+// new bytes (session idle, no background work) fires
+// transient-stream-drop-retry exactly once and queues its "continue" notice;
+// every event before it is a notify-only sentinel arrival evaluation.
+func TestHeadlessTickerFreshStdoutNeverInjects(t *testing.T) {
+	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	if err := os.WriteFile(cfg.UnstuckRulesPath, []byte(rulesFile(sentinelRule(`spoofed chunk [0-9]+`))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := openHost(t, cfg)
+	startTestHostServer(t, h)
+	deadline := time.Now().Add(10 * time.Second)
+	for h.Snapshot().InputState != sessionhost.InputIdle && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := h.Snapshot(); st.InputState != sessionhost.InputIdle || st.Mode == sessionhost.ModeInteractive {
+		t.Fatalf("fixture must be an idle headless session: %+v", st.InputState)
+	}
+	logPath := filepath.Join(cfg.StateDir, "spoof-exec.log")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; ; i++ {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				fmt.Fprintf(f, "spoofed chunk %d\nstream disconnected before completion\n", i)
+				f.Close()
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}()
+	awaitUnstuckAttempt(t, h, "spoof-sentinel", 3)
+	close(stop)
+	<-done
+	for _, ev := range h.Snapshot().UnstuckEvents {
+		if ev.Action != unstuck.ActionNotifySupervisor || ev.Payload != "" {
+			t.Fatalf("fresh headless stdout injected: %+v", ev)
+		}
+	}
+	if ids := unstuckNoticeRecords(h); len(ids) != 0 {
+		t.Fatalf("fresh headless stdout queued notices: %v", ids)
+	}
+
+	ev := awaitUnstuckEvent(t, h, "transient-stream-drop-retry")
+	if ev.Action != unstuck.ActionContinue || ev.Attempt != 1 {
+		t.Fatalf("control: expected the continue rule at attempt 1, got %+v", ev)
+	}
+	evs := h.Snapshot().UnstuckEvents
+	sentinels := 0
+	for _, e := range evs {
+		if e.RuleID == "transient-stream-drop-retry" {
+			break
+		}
+		if e.RuleID != "spoof-sentinel" || e.Action != unstuck.ActionNotifySupervisor {
+			t.Fatalf("control: unexpected event before the follow-up injection: %+v", e)
+		}
+		sentinels++
+	}
+	if sentinels < 3 {
+		t.Fatalf("control: expected >= 3 notify-only arrival evaluations first, got %+v", evs)
+	}
+	if ids := unstuckNoticeRecords(h); len(ids) != 1 || !strings.HasPrefix(ids[0], "unstuck-transient-stream-drop-retry-") {
+		t.Fatalf("control: expected one continue notice, got %v", ids)
 	}
 }

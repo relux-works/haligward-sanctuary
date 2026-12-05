@@ -292,6 +292,184 @@ func (h *Host) StepGoal(ctx context.Context) (bool, goal.Status, error) {
 	return false, st, nil
 }
 
+// noteAttachInput records attached-user input: an unstuck observation or a
+// queued unstuck paste taken before it is stale (HS-WAKE-009).
+func (h *Host) noteAttachInput() { h.attachInputSeq.Add(1) }
+
+// unstuckCounters (HS-WAKE-009) bind an unstuck observation to the workload
+// and the attached-user input it was captured under.
+type unstuckCounters struct {
+	workload    uint64
+	attachInput uint64
+}
+
+func (h *Host) unstuckCountersNow() unstuckCounters {
+	return unstuckCounters{workload: h.workloadEpoch.Load(), attachInput: h.attachInputSeq.Load()}
+}
+
+// unstuckBinding is the observation a queued "unstuck:*" item was derived from.
+type unstuckBinding struct {
+	ruleID   string
+	counters unstuckCounters
+}
+
+// unstuckSourcePrefix is the queue source prefix of unstuck-originated items.
+const unstuckSourcePrefix = "unstuck:"
+
+// unstuckQuietMin is the minimum time a capture must stay identical, with no
+// PTY output and no counter move, before it counts as quiescent (HS-WAKE-009).
+// It is below the 1 s ticker period, so an identical capture on the next tick
+// settles, while a child that keeps redrawing never does.
+const unstuckQuietMin = 750 * time.Millisecond
+
+// unstuckAdmittedLocked is the HS-WAKE-009 guard, checked under h.mu right
+// before an unstuck attempt is charged and again right before any key,
+// queued paste or notice is dispatched: host available, not
+// security-stopped, not frozen, no stop requested, fence open, and no
+// observation counter moved since c was sampled.
+func (h *Host) unstuckAdmittedLocked(c unstuckCounters) bool {
+	return h.ctx.Err() == nil && h.err == nil && !h.state.Frozen && !h.state.StopRequested &&
+		!h.state.SecurityStopped && h.state.Fence == "open" && h.unstuckCountersNow() == c
+}
+
+func (h *Host) unstuckAdmitted(c unstuckCounters) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.unstuckAdmittedLocked(c)
+}
+
+// unstuckBaseline is the supervision ticker's HS-WAKE-009 quiescence
+// baseline: the previous capture, the PTY output sequence and counters
+// sampled before it, and when this exact observation was first seen.
+type unstuckBaseline struct {
+	valid     bool
+	pane      string
+	outputSeq uint64
+	hasSeq    bool
+	counters  unstuckCounters
+	since     time.Time
+}
+
+// observe records a capture and reports whether it is quiescent: identical
+// pane, output sequence (native PTY only; tmux falls back to pane equality)
+// and counters for at least unstuckQuietMin. Any difference restarts it.
+func (b *unstuckBaseline) observe(pane string, seq uint64, hasSeq bool, c unstuckCounters, now time.Time) bool {
+	if b.valid && b.pane == pane && b.hasSeq == hasSeq && b.outputSeq == seq && b.counters == c {
+		return now.Sub(b.since) >= unstuckQuietMin
+	}
+	*b = unstuckBaseline{valid: true, pane: pane, outputSeq: seq, hasSeq: hasSeq, counters: c, since: now}
+	return false
+}
+
+// outputSequencer is implemented by backends that expose PTY output
+// activity (native); tmux falls back to pane equality.
+type outputSequencer interface {
+	OutputSeq(sessionID string) (uint64, bool)
+}
+
+// superviseInteractive runs one HS-WAKE-009 supervision pass over the
+// interactive pane. Counters and the output sequence are sampled before the
+// capture; if a counter moved during it (attach input, a workload switch)
+// the capture and the baseline are discarded. Every tick evaluates the
+// rules (cooldown, max_retries and one-time exhaustion are the engine's), so
+// a static unresolved modal is retried and escalated.
+func (h *Host) superviseInteractive(ctx context.Context, base *unstuckBaseline) {
+	counters := h.unstuckCountersNow()
+	backend := h.InteractiveBackend()
+	sessID := h.InteractiveSessionID()
+	var seq uint64
+	hasSeq := false
+	if sequencer, ok := backend.(outputSequencer); ok {
+		seq, hasSeq = sequencer.OutputSeq(sessID)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	pane, err := backend.CaptureScreen(cctx, sessID)
+	cancel()
+	if err != nil || pane == "" || h.unstuckCountersNow() != counters {
+		*base = unstuckBaseline{}
+		return
+	}
+	stable := base.observe(pane, seq, hasSeq, counters, time.Now())
+	if win, onlyModal, allowInject := supervisionScan(pane, stable); win != "" {
+		h.evaluateUnstuck(win, pane, onlyModal, allowInject, counters)
+	}
+}
+
+// headlessUnstuck is the supervision ticker's HS-WAKE-009 follow-up-tick
+// gate for raw headless output.
+type headlessUnstuck struct {
+	pending  string
+	counters unstuckCounters
+}
+
+// superviseHeadless evaluates newly appended raw headless output. The tick
+// that sees new bytes evaluates them notify-only; the window may inject only
+// on the follow-up tick, and only when no further bytes arrived, no counter
+// moved and the session is quiescent (headlessQuiescent).
+func (h *Host) superviseHeadless(ctx context.Context, hs *headlessUnstuck) {
+	counters := h.unstuckCountersNow()
+	win, fresh := h.readHeadlessOutput(ctx)
+	if fresh {
+		hs.pending, hs.counters = win, counters
+		if win != "" {
+			h.evaluateUnstuck(win, "", false, false, counters)
+		}
+		return
+	}
+	win, hs.pending = hs.pending, ""
+	if win == "" || counters != hs.counters || !h.headlessQuiescent() {
+		return
+	}
+	h.evaluateUnstuck(win, "", false, true, counters)
+}
+
+// headlessQuiescent reports trusted idle evidence for a headless session:
+// input idle, no queued or in-doubt record, and no registered background
+// task or runner descendant process.
+func (h *Host) headlessQuiescent() bool {
+	h.mu.Lock()
+	idle := h.state.InputState == InputIdle
+	for _, r := range h.state.Records {
+		if r.State == "queued" || r.State == "unknown" {
+			idle = false
+			break
+		}
+	}
+	pid := h.runnerPID
+	ctrl := h.goalCtrl
+	h.mu.Unlock()
+	if !idle {
+		return false
+	}
+	bg := 0
+	if ctrl != nil {
+		bg += ctrl.AddBackgroundTask(0)
+	}
+	if pid > 1 {
+		bg += goal.CountDescendantProcesses(pid)
+	}
+	return bg == 0
+}
+
+// supervisionScan picks the window, scan mode and HS-WAKE-009 injection
+// permission for a captured interactive pane. paneStable reports that the
+// pane is quiescent (unstuckBaseline.observe). Only a quiescent modal or a
+// quiescent empty prompt may inject; raw text with no prompt marker
+// (no_prompt_found) is notify-only; generation, user-typing and blank
+// states are not scanned (empty window).
+func supervisionScan(pane string, paneStable bool) (win string, onlyModal, allowInject bool) {
+	ready, reason := IsInputReady(pane)
+	switch {
+	case ready:
+		return ExtractActiveStatusWindow(pane), false, paneStable
+	case reason == "modal_menu":
+		return ExtractModalTailWindow(pane), true, paneStable
+	case reason == "no_prompt_found":
+		return ExtractModalTailWindow(pane), true, false
+	}
+	return "", false, false
+}
+
 // EvaluateUnstuck checks output text against the hot-reloadable unstuck rules
 // and records/dispatches the matching action if triggered.
 func (h *Host) EvaluateUnstuck(text string) (unstuck.MatchResult, bool) {
@@ -302,14 +480,22 @@ func (h *Host) EvaluateUnstuck(text string) (unstuck.MatchResult, bool) {
 // rules when IsTmuxInputReady is false), performs any configured auto-poke, and fires
 // WakeEventUnstuck / WakeEventInterventionNeeded hooks to subscribed supervisors.
 func (h *Host) EvaluateUnstuckWithMode(text string, onlyModal bool) (unstuck.MatchResult, bool) {
-	if h.unstuckEngine == nil || text == "" {
-		return unstuck.MatchResult{}, false
-	}
-	h.mu.Lock()
-	if h.state.Frozen || (h.state.Features != nil && !h.state.Features.AutoUnstuck) {
-		h.mu.Unlock()
-		return unstuck.MatchResult{}, false
-	}
+	return h.EvaluateUnstuckGated(text, onlyModal, true)
+}
+
+// EvaluateUnstuckGated is EvaluateUnstuckWithMode with the HS-WAKE-009
+// anti-terminal-spoofing gate. allowInject must be true only for a confirmed
+// blocked or quiescent screen; when false, input-injecting rules
+// (keys/text/continue) are skipped by the engine and, as defense in depth,
+// nothing is sent to the backend, the interactive queue or the notice
+// mailbox. Notify-only rules still record and escalate. The observation is
+// bound to the counters at call time and the safety guards apply.
+func (h *Host) EvaluateUnstuckGated(text string, onlyModal, allowInject bool) (unstuck.MatchResult, bool) {
+	return h.evaluateUnstuck(text, "", onlyModal, allowInject, h.unstuckCountersNow())
+}
+
+// unstuckHarnessLocked resolves the harness the unstuck rules are matched for.
+func (h *Host) unstuckHarnessLocked() string {
 	harness := h.state.Adapter
 	if h.state.Selection.Vendor != "" {
 		switch strings.ToLower(h.state.Selection.Vendor) {
@@ -323,18 +509,46 @@ func (h *Host) EvaluateUnstuckWithMode(text string, onlyModal bool) (unstuck.Mat
 			}
 		}
 	}
+	return harness
+}
+
+// evaluateUnstuck evaluates window (cut from the full visible screen, ""
+// when there is none) for an observation bound to counters. Nothing is
+// charged unless unstuckAdmittedLocked holds under h.mu; the guard is
+// rechecked right before any key, queued paste or notice, and a refused
+// dispatch records no event (nothing was typed).
+func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject bool, counters unstuckCounters) (unstuck.MatchResult, bool) {
+	if h.unstuckEngine == nil || window == "" {
+		return unstuck.MatchResult{}, false
+	}
+	h.mu.Lock()
+	if !h.unstuckAdmittedLocked(counters) || (h.state.Features != nil && !h.state.Features.AutoUnstuck) {
+		h.mu.Unlock()
+		return unstuck.MatchResult{}, false
+	}
+	harness := h.unstuckHarnessLocked()
 	interactiveActive := h.isInteractiveActiveLocked()
 	backendName := h.effectiveInteractiveBackendLocked()
 	backend := h.interactiveBackendLocked()
 	sessID := h.interactiveSessionIDForLocked(backendName)
 	tmuxSess := h.state.TmuxSession
 	execID := h.state.Execution
+	// Charged under h.mu so the guard above still holds (lock order: h.mu,
+	// then the engine's own lock).
+	res, ok := h.unstuckEngine.EvaluateScreen(harness, window, screen, onlyModal, allowInject, time.Now())
 	h.mu.Unlock()
-
-	res, ok := h.unstuckEngine.EvaluateSupervision(harness, text, onlyModal, time.Now())
 	if !ok {
 		return unstuck.MatchResult{}, false
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.IOTimeout)
+	defer cancel()
+
+	if allowInject && !res.Exhausted && unstuck.IsInputInjecting(res.Action) &&
+		!h.dispatchUnstuck(ctx, res, interactiveActive, backend, sessID, counters) {
+		return unstuck.MatchResult{}, false
+	}
+
 	ev := UnstuckEvent{
 		RuleID:    res.RuleID,
 		Action:    res.Action,
@@ -350,27 +564,10 @@ func (h *Host) EvaluateUnstuckWithMode(text string, onlyModal bool) (unstuck.Mat
 	}
 	h.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.IOTimeout)
-	defer cancel()
-
-	if !res.Exhausted && res.Action != unstuck.ActionNotifySupervisor {
-		if interactiveActive {
-			if res.Action == unstuck.ActionKeys {
-				// Modal dialogs hide the normal input prompt, so send keys directly to the interactive backend
-				keyPayload := res.Payload
-				if !strings.HasSuffix(keyPayload, "\n") && !strings.HasSuffix(keyPayload, ">") {
-					keyPayload += "\n"
-				}
-				_ = backend.SendKeys(ctx, sessID, keyPayload)
-			} else {
-				_, _ = h.EnqueueInteractive(ctx, "unstuck:"+res.RuleID, strings.TrimSuffix(res.Payload, "\n"))
-			}
-		} else if res.Action == unstuck.ActionContinue || res.Action == unstuck.ActionText || res.Action == unstuck.ActionKeys {
-			noticeID := fmt.Sprintf("unstuck-%s-%d-%d", res.RuleID, res.Attempt, time.Now().UnixNano())
-			_, _ = h.enqueueNotice(Notice{ID: noticeID, Prompt: res.Payload}, true)
-		}
+	text := window
+	if screen != "" {
+		text = screen
 	}
-
 	excerpt := strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
 	if len(excerpt) > 360 {
 		excerpt = excerpt[len(excerpt)-360:]
@@ -383,6 +580,163 @@ func (h *Host) EvaluateUnstuckWithMode(text string, onlyModal bool) (unstuck.Mat
 		h.FireWakeHooks(ctx, WakeEventInterventionNeeded, "intervention-"+triggerBase, detail)
 	}
 	return res, true
+}
+
+// dispatchUnstuck delivers an injecting match after rechecking the
+// HS-WAKE-009 guard for counters: keys go straight to the interactive
+// backend (modal dialogs hide the input prompt), text/continue join the
+// interactive queue bound to the observation, and headless sessions get an
+// internal notice. It reports false when the guard refused the dispatch.
+func (h *Host) dispatchUnstuck(ctx context.Context, res unstuck.MatchResult, interactiveActive bool, backend InteractiveBackend, sessID string, counters unstuckCounters) bool {
+	switch {
+	case interactiveActive && res.Action != unstuck.ActionKeys:
+		return h.enqueueUnstuckInteractive(ctx, res.RuleID, strings.TrimSuffix(res.Payload, "\n"), counters)
+	case !h.unstuckAdmitted(counters):
+		return false
+	case interactiveActive:
+		keyPayload := res.Payload
+		if !strings.HasSuffix(keyPayload, "\n") && !strings.HasSuffix(keyPayload, ">") {
+			keyPayload += "\n"
+		}
+		_ = backend.SendKeys(ctx, sessID, keyPayload)
+	default:
+		noticeID := fmt.Sprintf("unstuck-%s-%d-%d", res.RuleID, res.Attempt, time.Now().UnixNano())
+		_, _ = h.enqueueNotice(Notice{ID: noticeID, Prompt: res.Payload}, true)
+	}
+	return true
+}
+
+// enqueueUnstuckInteractive queues an unstuck text/continue prompt bound to
+// the observation counters (HS-WAKE-009) and attempts a flush. It is refused
+// (false) unless unstuckAdmittedLocked still holds under h.mu. A queued copy
+// from an older observation of the same rule is replaced; a prompt already
+// queued by another source is kept (dedupe).
+func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt string, counters unstuckCounters) bool {
+	prompt = strings.TrimSpace(prompt)
+	source := unstuckSourcePrefix + ruleID
+	h.mu.Lock()
+	if !h.unstuckAdmittedLocked(counters) {
+		h.mu.Unlock()
+		return false
+	}
+	if prompt == "" {
+		h.mu.Unlock()
+		return true
+	}
+	next := cloneState(h.state)
+	q := make([]InteractiveQueueItem, 0, len(next.PendingInteractive)+1)
+	dup := false
+	for _, it := range next.PendingInteractive {
+		if it.Source == source {
+			continue
+		}
+		dup = dup || it.Prompt == prompt
+		q = append(q, it)
+	}
+	if h.unstuckBindings == nil {
+		h.unstuckBindings = make(map[string]unstuckBinding)
+	}
+	if !dup {
+		item := InteractiveQueueItem{
+			ID:        fmt.Sprintf("iq-%d", time.Now().UnixNano()),
+			Source:    source,
+			Prompt:    prompt,
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		}
+		q = append(q, item)
+		h.unstuckBindings[item.ID] = unstuckBinding{ruleID: ruleID, counters: counters}
+	}
+	live := make(map[string]struct{}, len(q))
+	for _, it := range q {
+		live[it.ID] = struct{}{}
+	}
+	for id := range h.unstuckBindings {
+		if _, ok := live[id]; !ok {
+			delete(h.unstuckBindings, id)
+		}
+	}
+	if len(q) == 0 {
+		q = nil
+	}
+	next.PendingInteractive = q
+	err := h.persistLocked(next)
+	h.mu.Unlock()
+	if err != nil {
+		return true
+	}
+	h.notifyWaiters()
+	_, _ = h.FlushInteractiveQueue(ctx)
+	return true
+}
+
+// dropStaleUnstuckItems removes every queued "unstuck:*" item that no longer
+// describes screen and returns the remaining items (HS-WAKE-009). An item is
+// stale when its binding is missing or its counters moved, when the capture
+// is not an empty ready prompt (ready false, including a blank capture),
+// when a notify-only workspace-trust prompt is visible, or when its rule no
+// longer matches the prompt's status window. A stale unstuck paste is
+// discarded, never typed into a different prompt.
+func (h *Host) dropStaleUnstuckItems(items []InteractiveQueueItem, screen string, ready bool) []InteractiveQueueItem {
+	has := false
+	for _, it := range items {
+		has = has || strings.HasPrefix(it.Source, unstuckSourcePrefix)
+	}
+	if !has {
+		return items
+	}
+	window := ExtractActiveStatusWindow(screen)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	harness := h.unstuckHarnessLocked()
+	trust := h.unstuckEngine != nil && h.unstuckEngine.TrustVisible(harness, screen)
+	stale := make(map[string]struct{})
+	kept := make([]InteractiveQueueItem, 0, len(items))
+	for _, it := range items {
+		if strings.HasPrefix(it.Source, unstuckSourcePrefix) {
+			b, ok := h.unstuckBindings[it.ID]
+			if !ready || trust || !ok || b.counters != h.unstuckCountersNow() || h.unstuckEngine == nil ||
+				!h.unstuckEngine.RuleMatches(harness, b.ruleID, window, false) {
+				stale[it.ID] = struct{}{}
+				continue
+			}
+		}
+		kept = append(kept, it)
+	}
+	if len(stale) == 0 {
+		return items
+	}
+	for id := range stale {
+		delete(h.unstuckBindings, id)
+	}
+	if h.ctx.Err() == nil && h.err == nil {
+		next := cloneState(h.state)
+		remaining := make([]InteractiveQueueItem, 0, len(next.PendingInteractive))
+		for _, it := range next.PendingInteractive {
+			if _, ok := stale[it.ID]; !ok {
+				remaining = append(remaining, it)
+			}
+		}
+		if len(remaining) == 0 {
+			remaining = nil
+		}
+		next.PendingInteractive = remaining
+		_ = h.persistLocked(next)
+	}
+	return kept
+}
+
+// unstuckBindingsCurrentLocked reports whether every "unstuck:*" item in
+// items is still bound to the current counters.
+func (h *Host) unstuckBindingsCurrentLocked(items []InteractiveQueueItem) bool {
+	for _, it := range items {
+		if !strings.HasPrefix(it.Source, unstuckSourcePrefix) {
+			continue
+		}
+		if b, ok := h.unstuckBindings[it.ID]; !ok || b.counters != h.unstuckCountersNow() {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Host) reconcileAppliedFixtureRecords(ctx context.Context) {
@@ -489,10 +843,18 @@ func (h *Host) readRunnerBufferAll(ctx context.Context, execID string, epoch uin
 // in StateDir so the 1-second supervision loop runs EvaluateUnstuck on fresh
 // errors/refusals without ever re-triggering on historical already-handled lines.
 func (h *Host) ReadHeadlessOutputWindow(ctx context.Context) string {
+	win, _ := h.readHeadlessOutput(ctx)
+	return win
+}
+
+// readHeadlessOutput is ReadHeadlessOutputWindow that also reports whether
+// any new raw bytes arrived since the last watermark, including bytes the
+// line filter drops (HS-WAKE-009 follow-up-tick gate).
+func (h *Host) readHeadlessOutput(ctx context.Context) (string, bool) {
 	h.mu.Lock()
 	if h.ctx.Err() != nil || h.err != nil || h.state.Frozen {
 		h.mu.Unlock()
-		return ""
+		return "", false
 	}
 	execID := h.state.Execution
 	epoch := h.state.Epoch
@@ -505,6 +867,7 @@ func (h *Host) ReadHeadlessOutputWindow(ctx context.Context) string {
 
 	const maxTail = 4096
 	var out string
+	fresh := false
 	newRunnerWM := runnerWM
 	if hasClient {
 		rctx, cancel := context.WithTimeout(ctx, h.cfg.IOTimeout)
@@ -531,6 +894,7 @@ func (h *Host) ReadHeadlessOutputWindow(ctx context.Context) string {
 					}
 				}
 				newRunnerWM = off
+				fresh = fresh || len(buf) > 0
 				if len(buf) > maxTail {
 					buf = buf[len(buf)-maxTail:]
 				}
@@ -570,6 +934,7 @@ func (h *Host) ReadHeadlessOutputWindow(ctx context.Context) string {
 							buf := make([]byte, size-off)
 							if n, _ := f.ReadAt(buf, off); n > 0 {
 								newLogOff = off + int64(n)
+								fresh = true
 								if filtered := filterHeadlessUnstuckLines(string(buf[:n]), false); filtered != "" {
 									if out != "" {
 										out += "\n"
@@ -596,7 +961,7 @@ func (h *Host) ReadHeadlessOutputWindow(ctx context.Context) string {
 		}
 	}
 	h.mu.Unlock()
-	return strings.TrimSpace(out)
+	return strings.TrimSpace(out), fresh
 }
 
 func filterHeadlessUnstuckLines(raw string, skipFixtureJSON bool) string {

@@ -59,11 +59,26 @@ func IsTmuxInputReady(pane string) (bool, string) {
 	}
 	tail := lines[start:]
 
-	// 1. Check modal menu indicators first (before "esc to cancel" which also appears in modal footers
-	// like "Enter to confirm · Esc to cancel" or "Enter to select · ↑/↓ to navigate · Esc to cancel").
+	// 1. Active generation indicators (agent mid-turn, tool running, queued user message) win over
+	// modal markers (HS-WAKE-009): modal text printed by streaming output must never classify as
+	// modal_menu.
 	for _, raw := range tail {
 		trimmed := strings.TrimSpace(raw)
 		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "esc to interrupt") ||
+			strings.Contains(lower, "ctrl+c to interrupt") ||
+			strings.Contains(lower, "running command...") ||
+			strings.Contains(lower, "● running (") ||
+			strings.Contains(lower, "(alt+m to send immediately)") ||
+			strings.ContainsAny(trimmed, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷") {
+			return false, "agent_generating"
+		}
+	}
+
+	// 2. Modal menu indicators, checked before "esc to cancel" which also appears in modal footers
+	// like "Enter to confirm · Esc to cancel" or "Enter to select · ↑/↓ to navigate · Esc to cancel".
+	for _, raw := range tail {
+		lower := strings.ToLower(strings.TrimSpace(raw))
 		if strings.Contains(lower, "enter to confirm") ||
 			strings.Contains(lower, "enter to select") ||
 			strings.Contains(lower, "↑/↓ to navigate") ||
@@ -74,17 +89,9 @@ func IsTmuxInputReady(pane string) (bool, string) {
 		}
 	}
 
-	// 2. Check footer/status indicators that show the agent is mid-turn or already has a queued user message.
+	// 2b. A bare "esc to cancel" footer outside a modal means the agent is mid-turn.
 	for _, raw := range tail {
-		trimmed := strings.TrimSpace(raw)
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "esc to cancel") ||
-			strings.Contains(lower, "esc to interrupt") ||
-			strings.Contains(lower, "ctrl+c to interrupt") ||
-			strings.Contains(lower, "running command...") ||
-			strings.Contains(lower, "● running (") ||
-			strings.Contains(lower, "(alt+m to send immediately)") ||
-			strings.ContainsAny(trimmed, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷") {
+		if strings.Contains(strings.ToLower(strings.TrimSpace(raw)), "esc to cancel") {
 			return false, "agent_generating"
 		}
 	}
@@ -352,7 +359,7 @@ func (h *Host) FlushInteractiveQueue(ctx context.Context) (bool, error) {
 		h.mu.Unlock()
 		return false, errors.New("host_unavailable")
 	}
-	if len(h.state.PendingInteractive) == 0 || h.state.Frozen {
+	if len(h.state.PendingInteractive) == 0 || h.state.Frozen || h.state.StopRequested || h.state.SecurityStopped {
 		h.mu.Unlock()
 		return false, nil
 	}
@@ -377,11 +384,13 @@ func (h *Host) FlushInteractiveQueue(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if strings.TrimSpace(screen) != "" {
-		ready, _ := IsInputReady(screen)
-		if !ready {
-			return false, nil
-		}
+	// HS-WAKE-009: a blank capture is never a ready prompt (IsInputReady
+	// reports empty_pane), and queued unstuck pastes are revalidated
+	// against this capture before anything is typed.
+	ready, _ := IsInputReady(screen)
+	items = h.dropStaleUnstuckItems(items, screen, ready)
+	if !ready || len(items) == 0 {
+		return false, nil
 	}
 
 	combined := coalesceInteractiveItems(items)
@@ -401,12 +410,24 @@ func (h *Host) FlushInteractiveQueue(ctx context.Context) (bool, error) {
 		h.notifyWaiters()
 		return false, nil
 	}
+	// Recheck the delivery guards and every unstuck binding under h.mu right
+	// before the paste (HS-WAKE-009).
+	h.mu.Lock()
+	admitted := h.ctx.Err() == nil && h.err == nil && !h.state.Frozen && !h.state.StopRequested &&
+		!h.state.SecurityStopped && h.unstuckBindingsCurrentLocked(items)
+	h.mu.Unlock()
+	if !admitted {
+		return false, nil
+	}
 	if err := backend.PasteMessage(cctx, sessID, items[0].ID, combined); err != nil {
 		return false, err
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for _, it := range items {
+		delete(h.unstuckBindings, it.ID)
+	}
 	if h.ctx.Err() == nil && h.err == nil {
 		next := cloneState(h.state)
 		next.PendingInteractive = removeInteractiveItemsByID(next.PendingInteractive, items)

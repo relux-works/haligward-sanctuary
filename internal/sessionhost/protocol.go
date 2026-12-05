@@ -487,7 +487,9 @@ func (h *Host) pollProtocol() bool {
 		h.mu.Unlock()
 	}
 	if len(data) > 0 {
-		h.EvaluateUnstuck(string(data))
+		// HS-WAKE-009: raw streaming headless stdout is never a confirmed
+		// blocked/quiescent screen, so it may only escalate notify-only rules.
+		h.EvaluateUnstuckGated(string(data), false, false)
 	}
 	if terminal {
 		h.failProtocolObservation(false)

@@ -102,6 +102,7 @@ func serveAttachConn(ctx context.Context, conn net.Conn, reader *bufio.Reader, i
 			switch frame.Kind {
 			case "input":
 				if len(frame.Data) > 0 {
+					host.noteAttachInput()
 					_ = handle.WriteInput(frame.Data)
 				}
 			case "resize":

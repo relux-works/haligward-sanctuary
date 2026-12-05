@@ -101,3 +101,13 @@
   - The `tmux` backend's fail-closed path is tested. Live `tmux` delivery is
     not exercised in automated tests, so that they never touch an operator's
     tmux server.
+- **Unstuck stability choices awaiting confirmation (Rust and Go hosts):**
+  - Injection requires an identical observation held for at least 750 ms,
+    not just two equal adjacent ticks. A program that redraws less often than
+    the scan tick could otherwise look stable between two redraws.
+  - Only the native PTY backend exposes an output sequence. Under `tmux`,
+    stability compares the captured screen and the observation counters only,
+    so the host cannot see an identical redraw that a program repeats there.
+  - While the session is stopped, frozen, security-stopped or fenced, the
+    guard also skips notify-only rules. Supervisor notices are not sent and
+    retry budgets are not charged until delivery is admitted again.

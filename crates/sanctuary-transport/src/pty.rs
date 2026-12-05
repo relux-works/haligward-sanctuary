@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -131,6 +131,10 @@ enum PtyInput {
 pub(crate) struct NativeSession {
     pid: i64,
     alive: AtomicBool,
+    /// Monotonic count of PTY reads that produced bytes (`HS-WAKE-009`): a
+    /// child that keeps redrawing an identical screen still advances it, so
+    /// screen equality alone never proves quiescence.
+    output_seq: AtomicU64,
     query_reply_pending: Arc<AtomicBool>,
     input: Mutex<Option<mpsc::Sender<PtyInput>>>,
     resize_fd: OwnedFd,
@@ -191,6 +195,7 @@ impl NativeSession {
         let session = Arc::new(Self {
             pid,
             alive: AtomicBool::new(true),
+            output_seq: AtomicU64::new(0),
             query_reply_pending: query_reply_pending.clone(),
             input: Mutex::new(Some(input_tx)),
             resize_fd,
@@ -224,6 +229,10 @@ impl NativeSession {
                             break;
                         };
                         let chunk = buf[..n].to_vec();
+                        // The supervision tick samples the sequence before
+                        // it captures, so bytes landing during or after a
+                        // capture always change the next tick's sample.
+                        session.output_seq.fetch_add(1, Ordering::AcqRel);
                         lock(&session.screen).feed(&chunk);
                         {
                             let mut sb = lock(&session.scrollback);
@@ -350,6 +359,11 @@ impl NativeSession {
 
     pub(crate) fn capture_screen(&self) -> String {
         lock(&self.screen).text()
+    }
+
+    /// Current PTY output activity sequence (see `output_seq`).
+    pub(crate) fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
     }
 
     pub(crate) fn write_input(&self, data: &[u8]) -> Result<(), TransportError> {

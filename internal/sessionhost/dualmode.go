@@ -436,6 +436,8 @@ func (h *Host) SwitchModeWithBackend(ctx context.Context, targetMode, backendOve
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// HS-WAKE-009: every unstuck observation of the previous workload is stale.
+	h.workloadEpoch.Add(1)
 	next := cloneState(h.state)
 	next.Epoch++
 	next.Mode = targetMode
@@ -489,6 +491,8 @@ func (h *Host) StartInteractive(ctx context.Context, spec InteractiveStartSpec) 
 	if err := backend.Start(ctx, spec); err != nil {
 		return 0, err
 	}
+	// HS-WAKE-009: every unstuck observation of the previous workload is stale.
+	h.workloadEpoch.Add(1)
 	pid := backend.ProcessPID(ctx, spec.SessionID)
 	if pid > 0 {
 		h.SetRunnerPID(pid)

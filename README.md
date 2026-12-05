@@ -180,13 +180,45 @@ use only `propext`, `Classical.choice` and `Quot.sound`.
   through `sanctuary-store`. The built-in workspace-trust rules
   (`claude-workspace-trust-confirm`, `workspace-trust-confirm`) are
   notify-only: they send no keys, fire `intervention_needed` and mark the
-  session `blocked`. While such a notify-only trust rule matches the visible
-  screen, no other rule fires on that screen (for example an update banner
-  still drawn above the trust prompt), also during the rule's cooldown and
-  after it is exhausted, and `blocked` stays set until the prompt clears. An
+  session `blocked`. While such a notify-only trust rule matches anywhere on
+  the visible screen, including lines above the clipped window that is
+  otherwise scanned, no other rule fires on that screen (for example an
+  update banner drawn above or below the trust prompt), also during the
+  rule's cooldown and after it is exhausted, and `blocked` stays set until
+  the prompt clears. An
   operator who wants trust prompts answered automatically must define a rule
   with the same id in `unstuck.json` or `unstuck.toml`, which replaces the
-  built-in;
+  built-in.
+  Anti-terminal-spoofing guard (`HS-WAKE-009`): a rule that types into the
+  agent (`keys`, `text`, `continue`, built-in or operator opt-in) fires only
+  on a confirmed blocked or quiescent screen: a modal (`modal_menu`) while
+  the child reports OSC 7501 `state=blocked`, or a modal or empty prompt
+  (`input_empty`) that stayed identical for at least 750 ms with no PTY
+  output in between (native backend; `tmux` compares the captured screen
+  only), no attached-user input, no workload start, stop or switch and no
+  newer OSC 7501 report. Under OSC 7501 `idle` only such an empty prompt
+  qualifies.
+  Supervision skips scanning entirely (no rule is evaluated, no retry is
+  consumed) when the capture classifies as `agent_generating` (an active
+  generation indicator such as `esc to interrupt`, `● Running (` or a
+  spinner), `user_typing`, `user_typing_multiline` or `empty_pane`, also
+  under OSC 7501 `blocked`, and while the child reports OSC 7501 `working`.
+  It evaluates strictly notify-only (only `notify_supervisor` rules can fire
+  and escalate `intervention_needed`; gated rules consume no retry) for text
+  with no prompt marker and no modal chrome (`no_prompt_found`), for screens
+  that are not yet quiescent (streaming output, identical redraws), for a
+  modal under OSC 7501 `idle`, under OSC 7501 `done` or `error`, and for raw
+  headless stdout on the tick it arrives. Headless output may inject only
+  on the following tick, when no new bytes arrived, the session is idle and
+  no background task or runner descendant is active.
+  Nothing is evaluated or typed while the session is security-stopped,
+  frozen or stop-requested, or while its fence is not `open`; these guards
+  and the observation counters are checked again right before every
+  keystroke, queued paste or headless notice. A queued `unstuck:*` paste is
+  discarded instead of typed when attached-user input or a workload switch
+  happened after it was queued, when the capture is blank or not an empty
+  prompt, when a workspace-trust prompt is visible, or when its rule no
+  longer matches the prompt's status window;
 - `--detach` daemonization with no file-descriptor leaks, `list`, `doctor`,
   `up` and `runtime-provider/v1` delegation.
 
@@ -299,7 +331,7 @@ a clean tree must show no diff afterwards. It needs the pinned
 | macOS ps | `/bin/ps -p PID -o stat=` in `TestOwnedKernelChildLifecycle` | Non-reaping state observation of the explicitly owned child; no process discovery |
 | Rust (Edition 2024) / cargo | `rust-test --remote HOST lint\|test\|prop` (see `rust-testing.toml`) | Clippy, nextest, doctest and proptest verdicts as JSON/compact reports; build output in the host's cargo target directory |
 | Remote TLS pinning tests | `cargo test -p sanctuary-transport --test tls_pinning`; `cargo test -p sanctuary-transport tls::`; `cargo test -p sanctuary-cli --test cli_tls_pinning`; `go test -count=1 -run 'RemoteTLS\|HostIdentity\|HostPub\|HostHome\|HostKeyHome\|KnownHosts\|ServerKey\|ResolveServerPins\|RotatingHostCert\|VerifyEd25519Leaf\|Identity\|EmptyPin\|TLSHostPublicKey\|LeafIO' ./internal/sessionhost`; `go test -count=1 -run RemotePins ./internal/sanctuarycli` | Rogue-server/MITM, expiry, forged-signature, resumption, identity-vector, leaf-hygiene and known_hosts verdicts on stdout; private temporary homes only |
-| Workspace-trust precedence tests | `cargo test -p sanctuary-transport --test unstuck_trust`; `cargo test -p sanctuary-transport unstuck::`; `go test -count=1 ./internal/unstuck`; `go test -count=1 -run 'WorkspaceTrust\|MixedPane' ./internal/sessionhost` | Notify-only and zero-keystroke verdicts on stdout, including the live supervision tick |
+| Workspace-trust precedence and anti-spoofing tests (`HS-WAKE-009`) | `cargo test -p sanctuary-transport --test unstuck_trust`; `cargo test -p sanctuary-transport unstuck`; `go test -count=1 ./internal/unstuck`; `go test -count=1 -run 'WorkspaceTrust\|MixedPane\|Spoof\|WithoutPrompt\|GenerationIndicator\|HeadlessProtocolStdout\|HeadlessTicker\|SecurityStopBlocksUnstuck\|IdenticalRedraw\|FullScreenTrust\|StaticModal\|UnstuckAdmitted\|UnstuckBaseline\|SuperviseInteractive\|EvaluateUnstuck\|FlushDiscards' ./internal/sessionhost` | Notify-only and zero-keystroke verdicts on stdout, including the live supervision tick, native-PTY redraws and the headless ticker |
 | Shell conformance | `cargo build -p sanctuary-cli -p sanctuary-conformance`; `target/debug/sanctuary-conformance --suite shell --rust-bin target/debug/haligward-sanctuary --go-bin GO_BIN` | Per-vector PASS/FAIL lines on stdout (`SHELL-V05` covers TLS pinning) |
 | Charon + Aeneas | `scripts/verify-lean.sh` (`charon cargo --preset=aeneas -- --no-default-features`; `aeneas -backend lean`) | `lean/sanctuary_core.llbc` (ignored) and the generated `lean/SanctuaryCore/SanctuaryCore.lean` |
 | Lean 4.36.0 / lake | `rust-test --remote HOST proof`; `cd lean && lake build` | Kernel-checked theorems and the `CheckAxioms` gate verdict; build output in `lean/.lake/` (ignored) |

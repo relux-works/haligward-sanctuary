@@ -19,6 +19,17 @@ const (
 	ActionNotifySupervisor = "notify_supervisor"
 )
 
+// IsInputInjecting reports whether action writes keystrokes or text into the
+// agent's input (HS-WAKE-009). Such rules are state-gated: they may fire only
+// on a confirmed blocked or quiescent screen, never on raw streaming output.
+func IsInputInjecting(action string) bool {
+	switch action {
+	case ActionKeys, ActionText, ActionContinue:
+		return true
+	}
+	return false
+}
+
 // WorkspaceTrustSuggestedAction is the supervisor guidance for the built-in
 // workspace-trust rules. Workspace trust is a security decision: the built-ins
 // only notify; approving it requires an explicit operator action or an

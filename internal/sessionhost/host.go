@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -235,6 +236,17 @@ type Host struct {
 	headlessLogPath         string
 	headlessLogWatermark    int64
 	backend                 InteractiveBackend
+	// attachInputSeq counts attached-user input frames and workloadEpoch
+	// counts interactive workload starts and mode/backend/session switches.
+	// HS-WAKE-009: an unstuck observation (a capture, its quiescence
+	// baseline and any key or paste derived from it) is valid only while
+	// neither moved since they were sampled before that capture.
+	attachInputSeq atomic.Uint64
+	workloadEpoch  atomic.Uint64
+	// unstuckBindings binds each queued "unstuck:*" interactive item (by ID)
+	// to the observation it was derived from. Guarded by mu; memory only, so
+	// after a restart such an item has no binding and is discarded.
+	unstuckBindings map[string]unstuckBinding
 	// tlsListeners holds the pinnable `ssh-ed25519 <b64>` line of every
 	// remote TLS listener currently serving, in start order; status reports
 	// the newest, and the line disappears when its listener stops.

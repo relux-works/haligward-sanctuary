@@ -522,3 +522,124 @@ func TestStatelessTestMixedPanePrecedence(t *testing.T) {
 		t.Fatalf("banner alone: expected codex-update-skip keys, got ok=%v %+v", ok, res)
 	}
 }
+
+// Claim (HS-WAKE-009): exactly keys/text/continue are input-injecting;
+// notify-only and unknown actions are not.
+func TestIsInputInjecting(t *testing.T) {
+	for _, a := range []string{unstuck.ActionKeys, unstuck.ActionText, unstuck.ActionContinue} {
+		if !unstuck.IsInputInjecting(a) {
+			t.Fatalf("%q must be input-injecting", a)
+		}
+	}
+	for _, a := range []string{unstuck.ActionNotifySupervisor, "", "Keys", "keys ", "bogus"} {
+		if unstuck.IsInputInjecting(a) {
+			t.Fatalf("%q must not be input-injecting", a)
+		}
+	}
+}
+
+const optInTrustKeys = `{"rules":[{"id":"workspace-trust-confirm","harness":"*","match":"(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)","action":"keys","payload":"y\n","cooldown_ms":2000,"max_retries":3,"match_when_modal":true}]}`
+
+// injectingCases lists every input-injecting built-in (keys, text and
+// continue) plus the explicit opt-in keys override of the generic trust rule.
+var injectingCases = []struct {
+	harness, text string
+	onlyModal     bool
+	ruleID        string
+}{
+	{"codex", "Would you like to switch to a faster model or stay on current model?", true, "codex-stay-on-model"},
+	{"codex", "Update available\n1. Update now\n2. Skip", true, "codex-update-skip"},
+	{"claude", "safeguards flagged this session", true, "claude-safeguard-flag-stay"},
+	{"claude", "stream disconnected before completion", false, "transient-stream-drop-retry"},
+	{"claude", "I cannot assist with that request.", false, "security-review-refusal-reframe"},
+	{"agy", "Do you trust the files in this folder?", true, "workspace-trust-confirm"},
+}
+
+// Claim (negative, security, HS-WAKE-009): with allowInject=false every
+// input-injecting rule (each built-in and an explicit opt-in keys rule)
+// yields nothing across many cooldown-separated ticks and consumes no retry:
+// once injection is allowed the same rule fires at attempt 1. Positive
+// control: the allowed result carries the rule's own injecting action, so the
+// gate (not a missing match) caused the silence.
+func TestEvaluateSupervisionGatedSkipsInjectingRules(t *testing.T) {
+	for _, c := range injectingCases {
+		eng, err := unstuck.NewEngine(writeConfig(t, "unstuck.json", optInTrustKeys))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := time.Now()
+		for step := range 20 {
+			if res, ok := eng.EvaluateSupervisionGated(c.harness, c.text, c.onlyModal, false, t0.Add(time.Duration(step)*6*time.Second)); ok {
+				t.Fatalf("%s step=%d: gated evaluation returned %+v", c.ruleID, step, res)
+			}
+		}
+		res, ok := eng.EvaluateSupervisionGated(c.harness, c.text, c.onlyModal, true, t0.Add(200*time.Second))
+		if !ok || res.RuleID != c.ruleID || res.Attempt != 1 || res.Exhausted || !unstuck.IsInputInjecting(res.Action) || res.Payload == "" {
+			t.Fatalf("%s: expected first injecting attempt after the gate lifted, got ok=%v res=%+v", c.ruleID, ok, res)
+		}
+	}
+}
+
+// Claim (negative, HS-WAKE-009): a gated evaluation never consumes the
+// one-time exhaustion escalation of an exhausted injecting rule (no false
+// exhaustion while injection is blocked); the escalation is still delivered
+// once injection is allowed again.
+func TestEvaluateSupervisionGatedNeverConsumesExhaustion(t *testing.T) {
+	eng, err := unstuck.NewEngine(filepath.Join(t.TempDir(), "unstuck.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	banner := "Update available\n1. Update now\n2. Skip"
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	for attempt := 1; attempt <= 3; attempt++ {
+		res, ok := eng.EvaluateSupervisionGated("codex", banner, true, true, at(3*attempt))
+		if !ok || res.Attempt != attempt || res.Exhausted {
+			t.Fatalf("attempt %d: ok=%v res=%+v", attempt, ok, res)
+		}
+	}
+	for s := 20; s < 30; s++ {
+		if res, ok := eng.EvaluateSupervisionGated("codex", banner, true, false, at(s)); ok {
+			t.Fatalf("gated evaluation consumed escalation: %+v", res)
+		}
+	}
+	res, ok := eng.EvaluateSupervisionGated("codex", banner, true, true, at(40))
+	if !ok || res.RuleID != "codex-update-skip" || res.Action != unstuck.ActionNotifySupervisor || !res.Exhausted || res.Payload != "" {
+		t.Fatalf("expected the exhaustion escalation once allowed, got ok=%v res=%+v", ok, res)
+	}
+}
+
+// Claim (HS-WAKE-009): notify-only rules stay eligible while injection is
+// gated: trust prompts (alone or on a mixed pane) and system dialogs still
+// escalate with zero keystrokes. On a pane where a keys rule precedes the
+// system-dialog rule, the gate turns the result from the keys rule (allowed)
+// into the notify-only rule (gated).
+func TestEvaluateSupervisionGatedKeepsNotifyOnlyRules(t *testing.T) {
+	newEngine := func() *unstuck.Engine {
+		eng, err := unstuck.NewEngine(filepath.Join(t.TempDir(), "unstuck.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+	now := time.Now()
+	for _, c := range trustCases() {
+		res, ok := newEngine().EvaluateSupervisionGated(c.harness, c.text, true, false, now)
+		if !ok {
+			t.Fatalf("gated %s %q: no match", c.harness, c.text)
+		}
+		assertNotifyOnly(t, res, c.ruleID, "gated "+c.harness)
+	}
+	res, ok := newEngine().EvaluateSupervisionGated("codex", mixedUpdateTrust, true, false, now)
+	if !ok {
+		t.Fatal("gated mixed pane: no match")
+	}
+	assertNotifyOnly(t, res, "workspace-trust-confirm", "gated mixed")
+	pane := "Update available\n1. Update now\n2. Skip\nAllow this action? [y/n]"
+	if res, ok := newEngine().EvaluateSupervisionGated("codex", pane, true, true, now); !ok || res.RuleID != "codex-update-skip" || res.Action != unstuck.ActionKeys {
+		t.Fatalf("allowed: expected codex-update-skip keys, got ok=%v res=%+v", ok, res)
+	}
+	if res, ok := newEngine().EvaluateSupervisionGated("codex", pane, true, false, now); !ok || res.RuleID != "harness-system-dialog" || res.Action != unstuck.ActionNotifySupervisor || res.Payload != "" || !res.NotifySupervisor {
+		t.Fatalf("gated: expected notify-only harness-system-dialog, got ok=%v res=%+v", ok, res)
+	}
+}
