@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `585`
+- **Board Sequence (`board_seq`):** `587`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -777,7 +777,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 
 ### REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
 
-- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r3` (`rev_qufchqc356kolkfudyy4kz65zq`)
+- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r4` (`rev_j7luav5wftofoq2porqfavrytq`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-008`, `SPEC-009`
 
 # REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
@@ -800,7 +800,7 @@ This closed registry is the authoritative SSOT for all FSM enums, wire bounds, U
 - **IPC & Peer Auth:** `frame_too_large`, `invalid_frame`, `invalid_socket_path`, `invalid_socket_mode`, `socket_group_required`, `invalid_socket_group`, `unknown_socket_group:<name>`, `socket_directory_not_private`, `peer_refused`, `host_peer_refused`, `invalid_peer_identity`, `invalid_peer_socket`, `unsupported_platform`.
 - **Store & Host:** `invalid_state_directory`, `state_directory_not_private`, `state_lock_unavailable`, `invalid_state_lock`, `host_already_active`, `state_update_unknown`, `state_missing`, `state_unreadable`, `state_not_private`, `state_corrupt`, `state_capacity_exceeded`, `state_write_failed`, `state_sync_unknown`, `stale_session`, `unsupported_operation`, `queue_capacity_exceeded`, `request_conflict`, `reconciliation_required`, `session_stopped`, `security_stopped`, `locked_access_immutable`, `access_locked`, `access_exceeds_global_ceiling`.
 - **Debug-Attach:** `V00..V08` (`session_generation_stale`..`attach_in_use`) and `V09..V23` (`input_writer_required`..`input_right_required`).
-- **External `RuntimeProvider` Consumer:** `runtime_provider_unavailable`, `runtime_provider_failed`, `runtime_provider_invalid_response`.
+- **External `RuntimeProvider` & Declarative `up` Consumer:** `runtime_provider_unavailable`, `runtime_provider_failed`, `runtime_provider_invalid_response`, `invalid_haligward_bin`, `invalid_seat_launch_spec`, `seat_launch_spec_not_found`, `restart_stop_failed`.
 
 ---
 
