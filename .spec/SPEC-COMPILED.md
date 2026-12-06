@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `603`
+- **Board Sequence (`board_seq`):** `608`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -166,18 +166,18 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ### SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r5` (`rev_rh4y23xso7vw6bll7wy5lwvmzi`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r8` (`rev_ozb24jlamlzf7334yjlec2vrma`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-003`, `REG-001`
 
 # SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe
 
 ## 1. Abstract, Scope & Non-Goals
-This specification defines Sanctuary's event-driven supervisor escalation layer (`WakeHooks`), interactive screen readiness & modal dialog scanning (`IsInputReady`, `ExtractActiveStatusWindow`, `ExtractModalTailWindow`), the 8 built-in `Auto-Unstuck` rules (including notify-only workspace-trust escalation, modal navigation, and defensive security-review refusal auto-reframe), the Anti-Terminal-Spoofing Guard (`HS-WAKE-009`), and bounded exhaustion escalation.
+This specification defines Sanctuary's event-driven supervisor escalation layer (`WakeHooks`), interactive screen readiness & modal dialog scanning (`IsInputReady`, `ExtractActiveStatusWindow`, `ExtractModalTailWindow`), the 9 built-in `Auto-Unstuck` rules (including notify-only content-safety / Prohibited Use session-poisoning quarantine, notify-only workspace-trust escalation, modal navigation, and defensive security-review refusal auto-reframe), the Anti-Terminal-Spoofing Guard (`HS-WAKE-009`), and bounded exhaustion escalation.
 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are to be interpreted as described in RFC 2119 and RFC 8174.
 
-**Non-Goals & Out-of-Scope Boundaries:** Supervisor decision-making, task delegation, multi-agent routing policies, and workspace pre-trust provisioning for isolated managed homes live in external orchestrators/profile managers (out of scope; e.g., workspace-scoped managed-home pre-trust in an external launcher). Sanctuary guarantees deterministic detection, state-gated keystroke safety, deduplicated notification delivery, and bounded retry without blocking host shutdown.
+**Non-Goals & Out-of-Scope Boundaries:** Supervisor decision-making, task delegation, multi-agent routing policies, and workspace pre-trust provisioning for isolated managed homes live in external orchestrators/profile managers (out of scope; e.g., workspace-scoped managed-home pre-trust in an external launcher). Sanctuary guarantees deterministic detection, state-gated keystroke safety, poisoned-session resume quarantine, deduplicated notification delivery, and bounded retry without blocking host shutdown.
 
 ## 2. Terminology & Numbered Rule Inventory
 - `HS-WAKE-001` (`decided`): **Closed Wake Event Set:** WakeHooks support exactly 6 events: `quiescent`, `goal_step`, `goal_completed`, `goal_stalled`, `unstuck`, and `intervention_needed` (accepted alias: `supervisor_required`). Unknown events MUST be refused with `invalid_wake_hook`.
@@ -186,16 +186,18 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-WAKE-004` (`decided`): **Cross-UID & Multi-Target Delivery:** WakeHooks MUST support `TargetExecution` (with optional explicit cross-UID `TargetSocket`), `TmuxSession` (preferring host UDS first and respecting frozen markers), and `Command` (`sh -c`, 5s timeout, exporting `HALIGWARD_WAKE_*` and compat `ARCHON_WAKE_*`).
 - `HS-WAKE-005` (`decided`): **Empty-Input Draft Guard & Modal Detection (`IsInputReady`):** Inspecting the last 30 screen lines MUST classify active generation indicators (`esc to interrupt`, `ctrl+c to interrupt`, `running command...`, `● running (`, `(alt+m to send immediately)`, braille spinners) -> `agent_generating` BEFORE modal markers so streamed tool output containing modal strings cannot spoof `modal_menu`; modal overlays (`enter to confirm`, `enter to select`, `↑/↓ to navigate`, `enter continue · esc skip`, `safeguards flagged this session`, `☐ model switch`, or cursor-selected modal option) -> `modal_menu`; remaining `esc to cancel` -> `agent_generating`; prompt markers (`>`/`❯`/`›`) with user draft -> `user_typing` / `user_typing_multiline`; empty prompt -> `input_empty`; otherwise -> `no_prompt_found`.
 - `HS-WAKE-006` (`decided`): **Dual-Window Unstuck Evaluation:** When `input_empty`, Sanctuary MUST scan `ExtractActiveStatusWindow` (up to 6 non-markdown lines above prompt). When `modal_menu`, authoritative `OSC 7501 state=blocked`, or `no_prompt_found`, Sanctuary MUST scan `ExtractModalTailWindow` (last 16 non-empty lines) in `onlyModal = true` mode matching strictly rules with `MatchWhenModal`, `ActionKeys`, or `ActionNotifySupervisor`, subject to the state gate in `HS-WAKE-009`.
-- `HS-WAKE-007` (`decided`): **8 Built-In Unstuck Rules & Zero Auto-Accept for Trust/Permission Dialogs:** Implementations MUST ship built-in rules covering model-switch/update modals (`codex-stay-on-model`, `codex-update-skip`), notify-only workspace-trust escalation (`claude-workspace-trust-confirm`, `workspace-trust-confirm`), safeguard modal (`claude-safeguard-flag-stay`), transient stream drops (`transient-stream-drop-retry`), defensive audit refusal reframe (`security-review-refusal-reframe`, `MaxRetries: 1`, `NotifySupervisor: true`), and generic permission/system dialogs (`harness-system-dialog`). Built-in defaults MUST NEVER auto-accept workspace-trust, folder-trust, or RCE/permission confirmation dialogs (even in `native` mode): `claude-workspace-trust-confirm`, `workspace-trust-confirm`, and `harness-system-dialog` MUST strictly use `action = notify_supervisor`, empty payload, `notify_supervisor = true`, zero PTY keystroke injection, and workspace-trust rules MUST take precedence over competing auto-key rules when a trust prompt is visible on screen even across cooldown/exhaustion. Explicit same-ID operator opt-in overrides MAY still be configured in `unstuck.{json,toml}` for isolated OS seats, subject to `HS-WAKE-009`.
+- `HS-WAKE-007` (`decided`): **9 Built-In Unstuck Rules & Zero Auto-Accept for Trust/Permission Dialogs:** Implementations MUST ship built-in rules covering deterministic content-safety / Prohibited Use session poisoning (`content-safety-session-poisoned`, `HS-WAKE-010`), model-switch/update modals (`codex-stay-on-model`, `codex-update-skip`), notify-only workspace-trust escalation (`claude-workspace-trust-confirm`, `workspace-trust-confirm`), safeguard modal (`claude-safeguard-flag-stay`), transient stream drops (`transient-stream-drop-retry`), defensive audit refusal reframe (`security-review-refusal-reframe`, `MaxRetries: 1`, `NotifySupervisor: true`), and generic permission/system dialogs (`harness-system-dialog`). Built-in defaults MUST NEVER auto-accept workspace-trust, folder-trust, or RCE/permission confirmation dialogs (even in `native` mode): `claude-workspace-trust-confirm`, `workspace-trust-confirm`, and `harness-system-dialog` MUST strictly use `action = notify_supervisor`, empty payload, `notify_supervisor = true`, zero PTY keystroke injection, and workspace-trust rules MUST take precedence over competing auto-key rules when a trust prompt is visible on screen even across cooldown/exhaustion. Explicit same-ID operator opt-in overrides MAY still be configured in `unstuck.{json,toml}` for isolated OS seats, subject to `HS-WAKE-009`.
 - `HS-WAKE-008` (`decided`): **Exhaustion Escalation:** When a matched rule reaches `count >= MaxRetries`, Sanctuary MUST emit a one-time `ActionNotifySupervisor` (`Exhausted: true`) firing both `unstuck` and `intervention_needed` so the supervising lead intervenes cleanly.
 - `HS-WAKE-009` (`decided`): **Anti-Terminal-Spoofing Guard:** Any input-injecting unstuck rule (`action ∈ {keys, text, continue}`, whether built-in or explicit operator opt-in) MUST be strictly state-gated and eligible ONLY when the session is genuinely blocked or waiting at a quiescent harness prompt, NEVER on raw streaming stdout, file contents, `git diff`, or PR text:
   1. When authoritative child `OSC 7501` status is active (`SPEC-012`), input-injecting rules are eligible ONLY for `state = blocked` (modal-tail scan) or `state = idle` with a quiescent screen (status-window scan); `state = working | done | error` MUST refuse ALL input injection (`allow_inject = false`) regardless of screen text.
   2. When no authoritative child `OSC 7501` status is active, input-injecting rules are eligible ONLY for `modal_menu` or `input_empty` AND ONLY after the captured screen is quiescent/unchanged across consecutive supervision ticks (`screen_stable = true`). `no_prompt_found`, `agent_generating`, `user_typing`, `user_typing_multiline`, and `empty_pane` MUST strictly set `allow_inject = false`.
   3. In headless mode, raw streaming stdout chunks (`protocol` stream) MUST strictly set `allow_inject = false`; periodic headless ticks MAY allow input injection ONLY when `InputState == idle`.
-  4. When `allow_inject == false`, input-injecting rules MUST be skipped without injecting keystrokes/notices and without consuming retry counters; observational `notify_supervisor` rules remain eligible so genuine trust/dialog escalations still fire `intervention_needed` with zero PTY keystroke injection.
+  4. When `allow_inject == false`, input-injecting rules MUST be skipped without injecting keystrokes/notices and without consuming retry counters; observational `notify_supervisor` rules remain eligible so genuine trust/dialog/safety escalations still fire `intervention_needed` with zero PTY keystroke injection.
+- `HS-WAKE-010` (`decided`): **Deterministic Content-Safety / Prohibited Use Classification & Session Quarantine:** Built-in rule `content-safety-session-poisoned` (`harness: "*"`, `action: notify_supervisor`, empty payload, `notify_supervisor: true`, `match_when_modal: true`, `max_retries: 1`) MUST match deterministic server content-safety / Prohibited Use prompt-rejection signals (`the prompt could not be submitted`, `prohibited use`, `content safety filter`, `prompt contains sensitive words`, `blocked by ... safety`, `safety policy violation`). Whenever a content-safety signal is visible on the scanned window or screen, `content-safety-session-poisoned` MUST take strict precedence over all other rules (including `transient-stream-drop-retry`, even when `Error ID: <uuid>` co-occurs on the same screen, and even across cooldown or exhaustion), MUST inject ZERO `continue`/text/key retries, and MUST refuse any config override that sets an input-injecting action on `content-safety-session-poisoned`. Upon firing, the host MUST emit an immediate `intervention_needed` notification recommending `haligward up <seat> --fresh --attach` (substituting the concrete seat name) AND atomically quarantine `sessions/<seat>/runtime.json` (`0600`, `O_NOFOLLOW | O_NONBLOCK`, bounded `<= 256 KiB`): move any non-empty `last_conversation_id` to `quarantined_conversation_id`, clear `last_conversation_id`, and set `quarantined_reason = "content_safety_poisoned"` and RFC 3339 `quarantined_at` (idempotently preserving an existing `quarantined_conversation_id`, or creating a minimal quarantined `seat-runtime/v1` snapshot when `runtime.json` is absent in a valid non-symlink seat directory). While `runtime.json` carries a quarantine marker and no newer non-empty `last_conversation_id` exists, `resume_args` / `ResolveResume` MUST emit neither `--resume` nor `--continue` (and MUST never `--resume` a conversation ID equal to `quarantined_conversation_id`).
 
 ## 3. State Machine, Verdict Semantics & Data Model
 - **Screen Readiness State:** `agent_generating` | `user_typing` | `user_typing_multiline` | `modal_menu` | `no_prompt_found` | `input_empty`.
+- **Priority Gate Order:** `content-safety-session-poisoned` (`HS-WAKE-010`) > notify-only workspace-trust (`HS-WAKE-007`) > remaining eligible rules gated by `allow_inject` (`HS-WAKE-009`).
 - **Injection State Gate (`HS-WAKE-009`):** `allow_inject = true` iff (`OSC 7501 state == blocked`) OR (`OSC 7501 state == idle` && `screen_stable`) OR (no authoritative `OSC 7501` && `reason ∈ {modal_menu, input_empty}` && `screen_stable`) OR (headless periodic tick && `InputState == idle`); otherwise `allow_inject = false`.
 - **WakeHook Lifecycle:** `Registered -> Fired(dedup by LastTriggerKey) -> [Removed if Once | Active if !Once]`.
 - **Verdict Semantics:** `Admit` (valid event + valid target + `wake_hooks` enabled); `Refuse` (`wake_hooks_disabled`, `invalid_wake_hook`, `invalid_wake_hook_target`); `Close` (one-shot hook removed after delivery or explicit `hook.remove`/`hook.clear`).
@@ -207,6 +209,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ## 5. Honest Threat Model & Security Invariants
 - **Draft Preservation:** Sanctuary MUST NEVER inject reminders, nudges, or WakeHook text into an interactive terminal while a human operator is mid-draft (`user_typing*`) or while an agent is actively generating (`agent_generating`).
+- **Zero Retry Storms & Zero Poisoned-Resume Loops (`HS-WAKE-010`):** Deterministic content-safety / Prohibited Use blocks MUST NEVER trigger `continue` retry loops or revive a poisoned conversation ID on the next `up`. Quarantine writes MUST use `O_NOFOLLOW | O_NONBLOCK` and atomic `0600` temp-file replacement so symlinks or FIFOs inside a seat directory cannot hijack writes or block supervision.
 - **No Silent Workspace Trust or Permission Escalation:** Built-in workspace-trust and permission confirmation rules (`claude-workspace-trust-confirm`, `workspace-trust-confirm`, `harness-system-dialog`) MUST NEVER send `y\n`, `<Down>\n`, or any approval keystrokes by default (even in `native` mode), and workspace-trust prompts MUST suppress competing modal key rules whenever visible on screen.
 - **Anti-Terminal-Spoofing Defense (`HS-WAKE-009`):** Untrusted repository files, PR comments, logs, or diffs printed mid-stream into a terminal MUST NOT hijack Sanctuary into typing `y\n`, `2\n`, or any other keystrokes into an active process — even when an operator has explicitly configured an opt-in keystroke rule. Enforced via `OSC 7501` state authority, active-generation precedence over modal chrome, `no_prompt_found` injection refusal, and cross-tick screen quiescence.
 - **Bounded Command Execution:** Command-target WakeHooks MUST enforce a hard 5-second timeout and MUST NOT block host shutdown or freeze transitions.
@@ -216,7 +219,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 | Rule IDs | Verification Target | Conformance Suite |
 |---|---|---|
 | `HS-WAKE-001..004` | `internal/sessionhost/wakehooks_test.go`, `internal/sanctuarycli/hooks_defaults_test.go` | `CONF-003` |
-| `HS-WAKE-005..009` | `crates/sanctuary-transport/src/unstuck.rs`, `crates/sanctuary-transport/tests/unstuck_trust.rs`, `internal/unstuck/unstuck_test.go`, `internal/sessionhost/{story003,reminders}_test.go` | `CONF-003` |
+| `HS-WAKE-005..010` | `crates/sanctuary-transport/src/unstuck.rs`, `crates/sanctuary-transport/tests/unstuck_trust.rs`, `internal/unstuck/unstuck_test.go`, `internal/sessionhost/{story003,reminders}_test.go` | `CONF-003` |
 - Gate: `rust-test --remote work-mac lint|test|prop|security|proof` + `go vet ./... && go test -race -count=1 ./internal/unstuck/... ./internal/sessionhost/... ./internal/sanctuarycli/...`.
 
 ---
@@ -778,7 +781,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 
 ### REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
 
-- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r4` (`rev_j7luav5wftofoq2porqfavrytq`)
+- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_j7luav5wftofoq2porqfavrytq`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-008`, `SPEC-009`
 
 # REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
@@ -845,7 +848,7 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 
 ### CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_fb2hbsy4rwekfuh4h547acgj4y`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r4` (`rev_fb2hbsy4rwekfuh4h547acgj4y`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`
 
 # CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)

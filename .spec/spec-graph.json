@@ -1,5 +1,5 @@
 {
-  "board_seq": 603,
+  "board_seq": 608,
   "edges": [
     {
       "kind": "supports",
@@ -179,8 +179,8 @@
       "entity_id": "ent_opjgfag75bkpvbwf6eyhit6pry",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_rh4y23xso7vw6bll7wy5lwvmzi",
-      "rev_no": 5,
+      "rev_id": "rev_ozb24jlamlzf7334yjlec2vrma",
+      "rev_no": 8,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe",
@@ -290,7 +290,7 @@
       "rev_id": "rev_j7luav5wftofoq2porqfavrytq",
       "rev_no": 4,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
       "type": "registry"
     },
@@ -326,7 +326,7 @@
       "rev_id": "rev_fb2hbsy4rwekfuh4h547acgj4y",
       "rev_no": 4,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)",
       "type": "conformance"
     },
