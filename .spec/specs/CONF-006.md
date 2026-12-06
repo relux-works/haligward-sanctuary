@@ -1,6 +1,6 @@
 <!-- axiloom-spec-sync: key=CONF-006 type=conformance state=accepted rev_no=1 rev_id=rev_tuqywzxyah2mxks3viygpestzq -->
 
-> **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_tuqywzxyah2mxks3viygpestzq`)
+> **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_tuqywzxyah2mxks3viygpestzq`)
 > **Grounded On:** [SPEC-010](./SPEC-010.md)
 
 # CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)

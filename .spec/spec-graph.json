@@ -1,5 +1,5 @@
 {
-  "board_seq": 590,
+  "board_seq": 593,
   "edges": [
     {
       "kind": "supports",
@@ -251,11 +251,11 @@
       "entity_id": "ent_oq3mjqhvvnswi2vbc456nqwxme",
       "file": "specs/SPEC-010.md",
       "key": "SPEC-010",
-      "rev_id": "rev_wiql2tq2cotqyqfeebehaj56sq",
-      "rev_no": 1,
+      "rev_id": "rev_k3oldqhs6yg4dxf7vggh7wmpn4",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 #![no_std] + Lean 4.36.0 Formal Proofs)",
+      "title": "SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 `#![no_std]` + Lean 4.36.0 Formal Proofs)",
       "type": "spec"
     },
     {
@@ -362,7 +362,7 @@
       "rev_id": "rev_tuqywzxyah2mxks3viygpestzq",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)",
       "type": "conformance"
     },
