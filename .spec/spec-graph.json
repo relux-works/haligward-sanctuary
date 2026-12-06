@@ -1,5 +1,5 @@
 {
-  "board_seq": 608,
+  "board_seq": 610,
   "edges": [
     {
       "kind": "supports",
@@ -239,8 +239,8 @@
       "entity_id": "ent_jiosg4upvyleb5wmsqb7tebcf4",
       "file": "specs/SPEC-009.md",
       "key": "SPEC-009",
-      "rev_id": "rev_pdv32ouqfmxuoiawaqhv6yy7sa",
-      "rev_no": 5,
+      "rev_id": "rev_2rn675gr5ywgbwerwkma45ufoy",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary",
@@ -350,7 +350,7 @@
       "rev_id": "rev_qop3eokfecnj5txrwghw5zehly",
       "rev_no": 3,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)",
       "type": "conformance"
     },
