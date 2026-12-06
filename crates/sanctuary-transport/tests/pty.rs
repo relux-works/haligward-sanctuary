@@ -29,6 +29,87 @@ fn input(text: &str) -> AttachFrame {
     AttachFrame { kind: "input".to_owned(), data: GoBytes::from(text.as_bytes().to_vec()), ..AttachFrame::default() }
 }
 
+async fn wait_for_scrollback(cfg: &sanctuary_transport::HostConfig, marker: &str) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let obs = call(cfg, "observe", |_| {}).await?;
+            if obs
+                .runner
+                .is_some_and(|r| String::from_utf8_lossy(&r.data).contains(marker))
+            {
+                return Ok::<(), Box<dyn std::error::Error>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+async fn attach(host: &Running, execution: &str, rows: u16, cols: u16) -> Res<AttachClientStream> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client(&host.cfg).attach_stream(execution, rows, cols).await {
+                Ok((resp, stream)) if resp.code == "ok" => return Ok(stream),
+                Ok((resp, _)) => return Err(resp.code.into()),
+                Err(e) if e.code() == "attach_in_use" => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Box::new(e) as Box<dyn std::error::Error>),
+            }
+        }
+    })
+    .await?
+}
+
+async fn live_resize(stream: &mut AttachClientStream, rows: u16, cols: u16) -> TestResult {
+    stream
+        .send_frame(&AttachFrame {
+            kind: "resize".to_owned(),
+            rows,
+            cols,
+            ..AttachFrame::default()
+        })
+        .await?;
+    Ok(())
+}
+
+async fn detach(mut stream: AttachClientStream) -> TestResult {
+    stream
+        .send_frame(&AttachFrame {
+            kind: "detach".to_owned(),
+            ..AttachFrame::default()
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = stream.recv_frame().await? {
+            if frame.kind == "detach" {
+                return Ok::<(), Box<dyn std::error::Error>>(());
+            }
+        }
+        Err("missing detach response".into())
+    })
+    .await??;
+    Ok(())
+}
+
+async fn read_briefly(stream: &mut AttachClientStream) -> Res<String> {
+    let mut seen = String::new();
+    // Include any delayed duplicate signal output in the assertions.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    while let Ok(result) = tokio::time::timeout_at(deadline, stream.recv_frame()).await {
+        let frame = result?.ok_or("attach closed during redraw")?;
+        seen.push_str(&String::from_utf8_lossy(&frame.data));
+    }
+    Ok(seen)
+}
+
+async fn read_redraw(stream: &mut AttachClientStream, marker: &str) -> Res<String> {
+    let mut seen = read_until(stream, marker, Duration::from_secs(10)).await?;
+    seen.push_str(&read_briefly(stream).await?);
+    Ok(seen)
+}
+
 // Claim: attach streams PTY output, forwards input, applies TIOCSWINSZ
 // resize (seen by `stty size` in the child), refuses a second concurrent
 // attach, and `detach` ends the stream; `stop` then terminates the PTY child
@@ -99,11 +180,7 @@ async fn tmux_missing_fails_closed() -> TestResult {
     Ok(())
 }
 
-// Regression test for BUG-003 (P0-A): when a TUI workload (wrapped by a parent
-// process that places the TUI in a separate PGID) is already running at the
-// default 40x120 size, attaching at 45x201 must immediately trigger SIGWINCH
-// and stream the 45x201 redraw without dropping bytes; subsequent live resize
-// frames AND same-size re-attach must also deliver SIGWINCH + updated winsize.
+// A TUI in a separate PGID gets exactly one SIGWINCH for each size change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attach_resizes_running_nested_pgid_tui_on_initial_and_live_resize() -> TestResult {
     let home = tmp_home()?;
@@ -142,82 +219,229 @@ else:
     c.cmd = Some(format!("exec python3 -u {}", script_path.display()));
     let host = start(c).await?;
 
-    // Wait until the nested TUI child is up and running at the default 40x120.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ready = false;
-    while Instant::now() < deadline {
-        let obs = call(&host.cfg, "observe", |_| {}).await?;
-        let text = obs
-            .runner
-            .map(|r| String::from_utf8_lossy(&r.data).into_owned())
-            .unwrap_or_default();
-        if text.contains("READY:40x120") {
-            ready = true;
+    wait_for_scrollback(&host.cfg, "READY:40x120\r\n").await?;
+
+    let mut stream = attach(&host, "pty-winch", 45, 201).await?;
+    assert_eq!(
+        read_redraw(&mut stream, "REDRAW#1:45x201\r\n").await?,
+        "READY:40x120\r\nREDRAW#1:45x201\r\n"
+    );
+
+    live_resize(&mut stream, 55, 180).await?;
+    assert_eq!(
+        read_redraw(&mut stream, "REDRAW#2:55x180\r\n").await?,
+        "REDRAW#2:55x180\r\n"
+    );
+    live_resize(&mut stream, 55, 180).await?;
+    assert_eq!(read_briefly(&mut stream).await?, "");
+    detach(stream).await?;
+
+    let mut stream = attach(&host, "pty-winch", 55, 180).await?;
+    assert_eq!(
+        read_redraw(&mut stream, "REDRAW#2:55x180\r\n").await?,
+        "READY:40x120\r\nREDRAW#1:45x201\r\nREDRAW#2:55x180\r\n"
+    );
+    detach(stream).await?;
+
+    let mut stream = attach(&host, "pty-winch", 50, 160).await?;
+    assert_eq!(
+        read_redraw(&mut stream, "REDRAW#3:50x160\r\n").await?,
+        "READY:40x120\r\nREDRAW#1:45x201\r\nREDRAW#2:55x180\r\nREDRAW#3:50x160\r\n"
+    );
+    detach(stream).await?;
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_replay_and_resize_settles_at_latest_without_oscillation() -> TestResult {
+    let home = tmp_home()?;
+    let script_path = home.path().join("redraw.py");
+    let script = r#"import fcntl, os, signal, struct, termios
+
+winch_count = 0
+def on_winch(_sig, _frame):
+    global winch_count
+    winch_count += 1
+    buf = fcntl.ioctl(0, termios.TIOCGWINSZ, b'\x00' * 8)
+    r, c, _, _ = struct.unpack('HHHH', buf)
+    os.write(1, f'\x1b[?2026h\x1b[2J\x1b[HRESIZED_{r}x{c}\nWINCH_COUNT={winch_count}\nFINAL_LATEST_MSG\n\x1b[?2026l'.encode())
+
+signal.signal(signal.SIGWINCH, on_winch)
+for i in range(8):
+    os.write(1, f'\x1b[3J\x1b[2J\x1b[Hhistory\nOLD_FRAME_{i}\nLATEST_PRE_RESIZE\n'.encode())
+while True:
+    signal.pause()
+"#;
+    std::fs::write(&script_path, script)?;
+
+    let mut c = cfg(home.path(), "pty-redraw")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(format!("exec python3 -u {}", script_path.display()));
+    let host = start(c).await?;
+    wait_for_scrollback(&host.cfg, "OLD_FRAME_7\r\nLATEST_PRE_RESIZE\r\n").await?;
+
+    for _ in 0..2 {
+        let mut stream = attach(&host, "pty-redraw", 55, 180).await?;
+        let seen = read_redraw(&mut stream, "FINAL_LATEST_MSG\r\n\x1b[?2026l").await?;
+        assert_eq!(
+            seen,
+            "\x1b[?2026h\x1b[r\x1b[2J\x1b[HRESIZED_55x180\r\nWINCH_COUNT=1\r\nFINAL_LATEST_MSG\r\n\x1b[?2026l"
+        );
+        detach(stream).await?;
+    }
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_preserves_plain_scrollback_at_any_size() -> TestResult {
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "pty-lines")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(
+        r#"trap 'printf "resize line\n"' WINCH
+printf "first line\n  second\tline\n\nlast line\n"
+while IFS= read -r line; do :; done"#
+            .to_owned(),
+    );
+    let host = start(c).await?;
+    let lines = "first line\r\n  second\tline\r\n\r\nlast line\r\n";
+    wait_for_scrollback(&host.cfg, lines).await?;
+
+    for (rows, cols) in [(40, 120), (0, 120), (55, 180), (55, 180)] {
+        let mut stream = attach(&host, "pty-lines", rows, cols).await?;
+        let expected = if rows == 55 {
+            format!("{lines}resize line\r\n")
+        } else {
+            lines.to_owned()
+        };
+        assert_eq!(read_redraw(&mut stream, &expected).await?, expected);
+        detach(stream).await?;
+    }
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_lifecycle_logging_and_write_timeout_resilience() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "pty-log")?;
+    c.mode = WireMode::Interactive;
+    // Short RPC io_timeout (150ms) with default 30s attach_write_timeout:
+    // momentary client read pauses > io_timeout must NOT silently drop attach.
+    c.io_timeout = Duration::from_millis(150);
+    c.cmd = Some(
+        "echo READY; while IFS= read -r line; do echo \"ECHO:$line\"; done".to_owned(),
+    );
+    let host = start(c).await?;
+    wait_for_scrollback(&host.cfg, "READY").await?;
+
+    // 1. Clean detach logs attached + disconnected reason=detach, surviving a 350ms pause (> 150ms io_timeout).
+    let mut stream = attach(&host, "pty-log", 40, 120).await?;
+    let _ = read_until(&mut stream, "READY", Duration::from_secs(5)).await?;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    stream
+        .send_frame(&AttachFrame {
+            kind: "input".into(),
+            data: GoBytes::from(b"alive\n".to_vec()),
+            ..AttachFrame::default()
+        })
+        .await?;
+    let echoed = read_until(&mut stream, "ECHO:alive", Duration::from_secs(5)).await?;
+    assert!(echoed.contains("ECHO:alive"));
+    detach(stream).await?;
+
+    // 2. Abrupt client drop logs disconnected reason=eof.
+    let stream_eof = attach(&host, "pty-log", 40, 120).await?;
+    drop(stream_eof);
+    let log_path = host.cfg.state_dir.join("host.log");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if content.contains("reason=eof") {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing reason=eof in host.log: {content}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(ready, "nested TUI never became READY:40x120");
 
-    // Initial attach at 45x201 must trigger SIGWINCH and deliver the redraw
-    // exactly once across replay + live output (zero drops, zero duplicates).
-    let (resp, mut stream) = client(&host.cfg).attach_stream("pty-winch", 45, 201).await?;
-    assert_eq!(resp.code, "ok");
-    let seen1 = read_until(&mut stream, "REDRAW#1:45x201", Duration::from_secs(10)).await?;
-    assert_eq!(
-        seen1.matches("READY:40x120").count(),
-        1,
-        "READY marker should appear exactly once: {seen1:?}"
-    );
-    assert_eq!(
-        seen1.matches("REDRAW#1:45x201").count(),
-        1,
-        "REDRAW#1 marker should appear exactly once: {seen1:?}"
-    );
-
-    // Live resize frame to 55x180 must trigger a second redraw.
-    stream
+    // 3. Unknown frame kind logs disconnected reason=decode_err.
+    let mut stream_bad = attach(&host, "pty-log", 40, 120).await?;
+    stream_bad
         .send_frame(&AttachFrame {
-            kind: "resize".to_owned(),
-            rows: 55,
-            cols: 180,
+            kind: "bogus_kind".into(),
             ..AttachFrame::default()
         })
         .await?;
-    read_until(&mut stream, "REDRAW#2:55x180", Duration::from_secs(10)).await?;
-
-    // Detach cleanly, then re-attach at the SAME 55x180 size (verifies explicit
-    // SIGWINCH delivery even when XNU TIOCSWINSZ sees an unchanged size).
-    stream
-        .send_frame(&AttachFrame {
-            kind: "detach".to_owned(),
-            ..AttachFrame::default()
-        })
-        .await?;
-    let _ = read_until(&mut stream, "", Duration::from_secs(2)).await;
-    drop(stream);
-
-    // Wait briefly for server AttachGuard to release attach_active.
-    let mut stream2 = None;
-    let reattach_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < reattach_deadline {
-        match client(&host.cfg).attach_stream("pty-winch", 55, 180).await {
-            Ok((r, s)) if r.code == "ok" => {
-                stream2 = Some(s);
-                break;
-            }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+    let _ = stream_bad.recv_frame().await;
+    drop(stream_bad);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if content.contains("reason=decode_err") {
+            break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing reason=decode_err in host.log: {content}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let mut stream2 = stream2.ok_or("re-attach failed")?;
-    read_until(&mut stream2, "REDRAW#3:55x180", Duration::from_secs(10)).await?;
-    stream2
+
+    // 4. Host stop while attached logs disconnected reason=shutdown.
+    let mut stream_stop = attach(&host, "pty-log", 40, 120).await?;
+    let _ = read_until(&mut stream_stop, "READY", Duration::from_secs(5)).await?;
+    stop(host).await?;
+    drop(stream_stop);
+
+    let meta = std::fs::metadata(&log_path)?;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let log = std::fs::read_to_string(&log_path)?;
+    assert!(log.contains("attach event=attached execution=pty-log"), "{log}");
+    assert!(log.contains("attach event=disconnected execution=pty-log reason=detach"), "{log}");
+    assert!(log.contains("attach event=disconnected execution=pty-log reason=eof"), "{log}");
+    assert!(log.contains("attach event=disconnected execution=pty-log reason=decode_err"), "{log}");
+    assert!(log.contains("attach event=disconnected execution=pty-log reason=shutdown"), "{log}");
+
+    // 5. Short attach_write_timeout triggers disconnected reason=send_timeout on stalled reader.
+    let mut c_stall = cfg(home.path(), "pty-stall")?;
+    c_stall.mode = WireMode::Interactive;
+    c_stall.attach_write_timeout = Duration::from_millis(120);
+    c_stall.cmd = Some(
+        "echo READY; while IFS= read -r _; do python3 -c \"import sys; sys.stdout.write('X' * 524288); sys.stdout.flush()\"; done"
+            .to_owned(),
+    );
+    let stall_host = start(c_stall).await?;
+    wait_for_scrollback(&stall_host.cfg, "READY").await?;
+    let mut stall_stream = attach(&stall_host, "pty-stall", 40, 120).await?;
+    let _ = read_until(&mut stall_stream, "READY", Duration::from_secs(5)).await?;
+    // Trigger >512 KiB burst without reading from `stall_stream` so socket send buffer blocks.
+    stall_stream
         .send_frame(&AttachFrame {
-            kind: "detach".to_owned(),
+            kind: "input".into(),
+            data: GoBytes::from(b"burst\n".to_vec()),
             ..AttachFrame::default()
         })
         .await?;
-    drop(stream2);
-    stop(host).await?;
+    let stall_log_path = stall_host.cfg.state_dir.join("host.log");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let content = std::fs::read_to_string(&stall_log_path).unwrap_or_default();
+        if content.contains("reason=send_timeout") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing reason=send_timeout in host.log: {content}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(stall_stream);
+    stop(stall_host).await?;
     Ok(())
 }

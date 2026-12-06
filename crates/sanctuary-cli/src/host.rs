@@ -212,6 +212,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         selection,
         input_state,
         io_timeout,
+        attach_write_timeout: Duration::from_secs(30),
         poll_interval,
         stop_signal: stop_signal.into(),
         workspace,

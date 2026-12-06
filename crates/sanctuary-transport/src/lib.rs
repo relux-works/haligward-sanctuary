@@ -30,7 +30,10 @@ pub use tls::{
     ServerPinSource, ed25519_fingerprint, format_authorized_key, generate_identity_file,
     host_key_info, known_host_keys, parse_known_hosts, parse_server_key, resolve_server_pins,
 };
-pub use unstuck::is_input_ready;
+pub use unstuck::{
+    INPUT_GUARD_ACTION_BLOCK, INPUT_GUARD_ACTION_WARN, InputGuardConfig, InputGuardEngine,
+    InputGuardMatch, InputGuardRule, is_input_ready,
+};
 
 use sanctuary_store::StoreError;
 use sanctuary_wire::{
@@ -300,6 +303,10 @@ pub struct HostConfig {
     pub selection: Selection,
     pub input_state: Option<WireInputState>,
     pub io_timeout: Duration,
+    /// Per-frame write deadline for streaming interactive `attach` output
+    /// (`Duration::ZERO` defaults to `max(io_timeout, 30s)` so momentary
+    /// terminal backpressure never silently drops an attached session).
+    pub attach_write_timeout: Duration,
     pub poll_interval: Duration,
     pub stop_signal: String,
     pub workspace: PathBuf,
@@ -359,6 +366,7 @@ impl HostConfig {
             },
             input_state: None,
             io_timeout: Duration::from_secs(5),
+            attach_write_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(200),
             stop_signal: "term".to_owned(),
             workspace: PathBuf::new(),
@@ -505,6 +513,20 @@ pub fn test_unstuck_text(
     text: &str,
 ) -> Result<Option<UnstuckMatch>, TransportError> {
     unstuck::test_text(config_path, harness, text)
+}
+
+pub fn load_input_guard(
+    config_path: Option<&Path>,
+) -> Result<InputGuardConfig, TransportError> {
+    unstuck::load_input_guard(config_path)
+}
+
+pub fn test_input_guard(
+    config_path: Option<&Path>,
+    harness: &str,
+    text: &str,
+) -> Result<Option<InputGuardMatch>, TransportError> {
+    unstuck::test_input_guard(config_path, harness, text)
 }
 
 pub async fn freeze_fleet(

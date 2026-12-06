@@ -13,6 +13,7 @@ use sanctuary_wire::{Osc7501Event, Osc7501StreamParser, osc7501};
 use std::{
     collections::{BTreeSet, VecDeque},
     io::{Read, Write},
+    ops::Range,
     os::fd::OwnedFd,
     path::PathBuf,
     sync::{
@@ -51,22 +52,189 @@ pub(crate) struct StartSpec {
     pub scrollback_lines: i64,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Start,
+    Inter,
+    Csi,
+    Osc,
+    String,
+    StringEsc {
+        osc: bool,
+    },
+}
+
+impl EscapeState {
+    fn next(self, b: u8) -> Self {
+        use EscapeState::*;
+
+        match (self, b) {
+            (_, 0x18 | 0x1a) => Ground, // CAN or SUB aborts the sequence.
+            (Osc | StringEsc { osc: true }, 0x07) | (StringEsc { .. }, b'\\') => Ground,
+            (Osc | String, 0x1b) => StringEsc { osc: self == Osc },
+            (StringEsc { osc }, 0x1b) => StringEsc { osc },
+            (StringEsc { osc: true }, _) => Osc,
+            (StringEsc { osc: false }, _) => String,
+            (Osc | String, _) => self,
+            (_, 0x1b) => Start,
+            (Ground, _) | (_, 0x00..=0x1f | 0x7f) => self,
+            (Start, b'[') => Csi,
+            (Start, b']') => Osc,
+            (Start, b'P' | b'X' | b'^' | b'_') => String,
+            (Start | Inter, 0x20..=0x2f) => Inter,
+            (Csi, 0x20..=0x3f) => Csi,
+            _ => Ground,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Ring {
     data: VecDeque<u8>,
     cap: usize,
+    // Scanner state at the boundary between discarded and retained bytes.
+    state: EscapeState,
+    last_dropped: u8,
+    dropped: bool,
 }
 
 impl Ring {
     fn push(&mut self, bytes: &[u8]) {
-        if bytes.len() >= self.cap {
-            self.data.clear();
-            self.data.extend(&bytes[bytes.len() - self.cap..]);
-            return;
-        }
         let overflow = (self.data.len() + bytes.len()).saturating_sub(self.cap);
-        self.data.drain(..overflow);
-        self.data.extend(bytes);
+        let drain = overflow.min(self.data.len());
+        let (discarded, retained) = bytes.split_at(overflow - drain);
+        for b in self.data.drain(..drain).chain(discarded.iter().copied()) {
+            self.state = self.state.next(b);
+            self.last_dropped = b;
+            self.dropped = true;
+        }
+        self.data.extend(retained);
     }
+
+    fn snapshot(&self) -> Vec<u8> {
+        if !self.dropped {
+            return self.data.iter().copied().collect();
+        }
+        let mut state = self.state;
+        let mut start = if state == EscapeState::Ground {
+            0
+        } else {
+            self.data.len()
+        };
+        if !(self.last_dropped == b'\n' && state == EscapeState::Ground) {
+            for (i, &b) in self.data.iter().enumerate() {
+                state = state.next(b);
+                if b == b'\n' && state == EscapeState::Ground {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+        self.data
+            .range(start..)
+            .copied()
+            .skip_while(|b| (b & 0xc0) == 0x80)
+            .collect()
+    }
+}
+
+const RESET_MARGINS: &[u8] = b"\x1b[r";
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const ERASE_SAVED_LINES: &[u8] = b"\x1b[3J";
+
+fn replay_controls(raw: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let mut state = EscapeState::Ground;
+    let mut start = 0;
+    raw.iter().enumerate().filter_map(move |(i, &b)| {
+        let previous = state;
+        state = state.next(b);
+        if b == 0x1b && state == EscapeState::Start {
+            start = i;
+        }
+        (state == EscapeState::Ground && matches!(previous, EscapeState::Start | EscapeState::Csi))
+            .then_some(start..i + 1)
+    })
+}
+
+fn is_full_screen_clear(sequence: &[u8]) -> bool {
+    matches!(sequence, b"\x1b[2J" | ERASE_SAVED_LINES | b"\x1bc")
+}
+
+pub(crate) fn contains_full_screen_clear(raw: &[u8]) -> bool {
+    replay_controls(raw).any(|span| is_full_screen_clear(&raw[span]))
+}
+
+pub(crate) fn normalize_attach_replay(raw: &[u8]) -> Vec<u8> {
+    let mut cluster_start = 0;
+    let mut cluster_end = 0;
+    let mut last_clear = None;
+    let mut in_sync = false;
+    for span in replay_controls(raw) {
+        let sequence = &raw[span.clone()];
+        if span.start != cluster_end {
+            cluster_start = span.start;
+        }
+        if is_full_screen_clear(sequence) {
+            last_clear = Some(cluster_start);
+        }
+        match sequence {
+            SYNC_BEGIN => in_sync = true,
+            SYNC_END => in_sync = false,
+            _ => {}
+        }
+        if matches!(
+            sequence,
+            SYNC_BEGIN
+                | b"\x1b[H"
+                | b"\x1b[1;1H"
+                | RESET_MARGINS
+                | b"\x1b[?25l"
+                | ERASE_SAVED_LINES
+                | b"\x1b[2J"
+        ) {
+            cluster_end = span.end;
+        }
+    }
+
+    let Some(start) = last_clear else {
+        let mut replay = raw.to_vec();
+        if in_sync {
+            replay.extend_from_slice(SYNC_END);
+        }
+        return replay;
+    };
+
+    let kept = &raw[start..];
+    let mut replay = Vec::with_capacity(kept.len() + RESET_MARGINS.len() + SYNC_END.len());
+    let mut copied = 0;
+    in_sync = false;
+    for span in replay_controls(kept) {
+        match &kept[span.clone()] {
+            ERASE_SAVED_LINES => {
+                replay.extend_from_slice(&kept[copied..span.start]);
+                copied = span.end;
+            }
+            SYNC_BEGIN => in_sync = true,
+            SYNC_END => in_sync = false,
+            _ => {}
+        }
+    }
+    replay.extend_from_slice(&kept[copied..]);
+    let reset_at = if replay.starts_with(SYNC_BEGIN) {
+        SYNC_BEGIN.len()
+    } else {
+        0
+    };
+    if !replay[reset_at..].starts_with(RESET_MARGINS) {
+        replay.splice(reset_at..reset_at, RESET_MARGINS.iter().copied());
+    }
+    if in_sync {
+        replay.extend_from_slice(SYNC_END);
+    }
+    replay
 }
 
 /// Opens a controlling-TTY PTY master/slave pair with `FD_CLOEXEC` set on both
@@ -128,6 +296,11 @@ enum PtyInput {
     QueryReply,
 }
 
+struct SessionScreen {
+    screen: Screen,
+    size: (u16, u16),
+}
+
 pub(crate) struct NativeSession {
     pid: i64,
     alive: AtomicBool,
@@ -139,7 +312,7 @@ pub(crate) struct NativeSession {
     input: Mutex<Option<mpsc::Sender<PtyInput>>>,
     resize_fd: OwnedFd,
     scrollback: Mutex<Ring>,
-    screen: Mutex<Screen>,
+    screen: Mutex<SessionScreen>,
     output: broadcast::Sender<Vec<u8>>,
     exited_tx: watch::Sender<bool>,
     reader_done_tx: watch::Sender<bool>,
@@ -200,10 +373,13 @@ impl NativeSession {
             input: Mutex::new(Some(input_tx)),
             resize_fd,
             scrollback: Mutex::new(Ring {
-                data: VecDeque::new(),
                 cap: scrollback_bytes(spec.scrollback_lines),
+                ..Ring::default()
             }),
-            screen: Mutex::new(Screen::new(rows, cols)),
+            screen: Mutex::new(SessionScreen {
+                screen: Screen::new(rows, cols),
+                size: (rows, cols),
+            }),
             output,
             exited_tx,
             reader_done_tx,
@@ -233,7 +409,7 @@ impl NativeSession {
                         // it captures, so bytes landing during or after a
                         // capture always change the next tick's sample.
                         session.output_seq.fetch_add(1, Ordering::AcqRel);
-                        lock(&session.screen).feed(&chunk);
+                        lock(&session.screen).screen.feed(&chunk);
                         {
                             let mut sb = lock(&session.scrollback);
                             sb.push(&chunk);
@@ -350,15 +526,15 @@ impl NativeSession {
     /// output so post-attach resize redraws are neither dropped nor duplicated.
     pub(crate) fn attach_snapshot(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
         let sb = lock(&self.scrollback);
-        (sb.data.iter().copied().collect(), self.output.subscribe())
+        (sb.snapshot(), self.output.subscribe())
     }
 
     pub(crate) fn replay(&self) -> Vec<u8> {
-        lock(&self.scrollback).data.iter().copied().collect()
+        lock(&self.scrollback).snapshot()
     }
 
     pub(crate) fn capture_screen(&self) -> String {
-        lock(&self.screen).text()
+        lock(&self.screen).screen.text()
     }
 
     /// Current PTY output activity sequence (see `output_seq`).
@@ -378,46 +554,44 @@ impl NativeSession {
         }
     }
 
-    /// `TIOCSWINSZ` on the master plus explicit `SIGWINCH` delivery to the
-    /// controlling-TTY foreground PGID, the session leader PGID, and any
-    /// descendant process groups spawned by wrapper commands.
-    pub(crate) fn resize(&self, rows: u16, cols: u16) -> Result<(), TransportError> {
+    /// Resizes the PTY and signals process groups outside the foreground group.
+    /// The kernel signals the foreground group when the size changes.
+    pub(crate) fn resize(&self, rows: u16, cols: u16) -> Result<bool, TransportError> {
         if rows == 0 || cols == 0 || rows > MAX_PTY_ROWS || cols > MAX_PTY_COLS {
             return Err(coded("invalid_window_size"));
         }
-        let size = rustix::termios::Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        {
+        let fg_pgid = {
             // Hold `screen` across `tcsetwinsize` + `screen.resize` so the
             // reader thread cannot parse the immediate kernel-triggered
             // SIGWINCH redraw under the stale dimensions.
             let mut screen = lock(&self.screen);
+            if screen.size == (rows, cols) {
+                return Ok(false);
+            }
+            let fg_pgid = rustix::termios::tcgetpgrp(&self.resize_fd)
+                .ok()
+                .map(|p| p.as_raw_nonzero().get());
+            let size = rustix::termios::Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
             rustix::termios::tcsetwinsize(&self.resize_fd, size)
                 .map_err(|e| TransportError::coded("resize_failed", e.to_string()))?;
-            screen.resize(rows, cols);
-        }
-        self.signal_tree(Signal::SIGWINCH);
-        Ok(())
-    }
-
-    pub(crate) fn signal_winch(&self) {
-        self.signal_tree(Signal::SIGWINCH);
-    }
-
-    fn collect_signal_targets(&self) -> Result<SignalTargets, String> {
-        let fg = if self.is_alive() {
-            rustix::termios::tcgetpgrp(&self.resize_fd).ok()
-        } else {
-            None
+            screen.screen.resize(rows, cols);
+            screen.size = (rows, cols);
+            fg_pgid
         };
-        collect_targets_from_parts(self.pid, self.is_alive(), fg)
+        self.signal_tree_excluding(Signal::SIGWINCH, fg_pgid);
+        Ok(true)
     }
 
-    fn signal_tree(&self, signal: Signal) {
+    fn signal_tree_excluding(&self, signal: Signal, excluded_pgid: Option<i32>) {
+        // An unknown foreground group cannot be safely sent a second signal.
+        let Some(pgid) = excluded_pgid else {
+            return;
+        };
         let Ok(root_sid) = i32::try_from(self.pid) else {
             return;
         };
@@ -425,27 +599,22 @@ impl NativeSession {
             return;
         }
         let alive = self.is_alive();
-        match self.collect_signal_targets() {
-            Ok(targets) => targets.send_verified(signal, root_sid, alive),
+        let mut targets = match collect_targets_from_parts(self.pid, alive, None) {
+            Ok(targets) => targets,
             Err(_) => {
-                // Fallback when `ps` is unavailable: still signal foreground +
-                // root PGID while the session leader is alive.
+                // The root PGID is known while the session leader is alive.
                 let mut fallback = SignalTargets::default();
-                let self_pgid = nix::unistd::getpgrp().as_raw();
                 if alive {
-                    if let Ok(fg) = rustix::termios::tcgetpgrp(&self.resize_fd) {
-                        let raw = fg.as_raw_nonzero().get();
-                        if raw > 1 && raw != self_pgid {
-                            fallback.pgids.insert(raw);
-                        }
-                    }
-                    if root_sid != self_pgid {
-                        fallback.pgids.insert(root_sid);
-                    }
+                    fallback.pgids.insert(root_sid);
                 }
-                fallback.send_verified(signal, root_sid, alive);
+                fallback
             }
-        }
+        };
+        targets.pgids.remove(&pgid);
+        targets.pids.retain(|&pid| {
+            nix::unistd::getpgid(Some(Pid::from_raw(pid))).is_ok_and(|group| group.as_raw() != pgid)
+        });
+        targets.send_verified(signal, root_sid, alive);
     }
 
     /// Tier-2 atomic bracketed paste followed by a submitting carriage return.
@@ -647,6 +816,67 @@ mod tests {
         pty::{Winsize, openpty},
     };
     use std::{os::fd::AsRawFd, process::Stdio};
+
+    #[test]
+    fn ring_overflow_resumes_after_ground_newline() {
+        let mut ring = Ring {
+            cap: 12,
+            ..Ring::default()
+        };
+        ring.push(b"prefix\x1b[31");
+        ring.push(b"\nmold\n");
+        ring.push(b"kept\n");
+        assert_eq!(ring.snapshot(), b"kept\n");
+
+        // A large push discards both the old ring and part of the new input.
+        ring.push(b"\x1bPdiscard\n\x1b[2J\nnot-yet\x1b\\\nnext\n");
+        assert_eq!(ring.snapshot(), b"next\n");
+    }
+
+    #[test]
+    fn ring_overflow_without_newlines_starts_at_a_safe_boundary() {
+        let mut ring = Ring {
+            cap: 6,
+            ..Ring::default()
+        };
+        ring.push("あtail".as_bytes());
+        assert_eq!(ring.snapshot(), b"tail");
+
+        ring.push(b"\x1b[31mtail");
+        assert!(ring.snapshot().is_empty());
+        ring.push(b"\x1b]title has no terminator");
+        assert!(ring.snapshot().is_empty());
+    }
+
+    #[test]
+    fn replay_keeps_the_latest_clear_cluster_and_closes_sync() {
+        let raw = b"obsolete\x1b[2Jold\x1b[?2026h\x1b[?25l\x1b[3J\x1b[1;1H\x1b[2J\x1b[Hlatest";
+        assert!(contains_full_screen_clear(raw));
+        assert_eq!(
+            normalize_attach_replay(raw),
+            b"\x1b[?2026h\x1b[r\x1b[?25l\x1b[1;1H\x1b[2J\x1b[Hlatest\x1b[?2026l"
+        );
+        let already_reset = b"\x1b[r\x1b[2Jlatest";
+        assert_eq!(normalize_attach_replay(already_reset), already_reset);
+        let reset_in_sync = b"\x1b[?2026h\x1b[r\x1b[2Jlatest\x1b[?2026l";
+        assert_eq!(normalize_attach_replay(reset_in_sync), reset_in_sync);
+        assert_eq!(normalize_attach_replay(b"old\x1b[3Jnew"), b"\x1b[rnew");
+        assert_eq!(normalize_attach_replay(b"old\x1bcnew"), b"\x1b[r\x1bcnew");
+    }
+
+    #[test]
+    fn replay_preserves_plain_scrollback_and_ignores_control_string_payloads() {
+        let raw = b"one\r\ntwo\x1b[J\x1b[K\r\n\x1b]title\x1b[3J\x1b[?2026h\x07\x1bP\x07\x1bc\x1b[2J\x1b\\\x1b_\x1b[3J\x1b\\\x1b^\x1b[2J\x1b\\\x1bX\x1bc\x1b\\";
+        assert!(!contains_full_screen_clear(raw));
+        assert_eq!(normalize_attach_replay(raw), raw);
+        let raw = b"line\x1b[?2026h\r\n\x1b]title\x1b[?2026l\x07";
+        assert_eq!(
+            normalize_attach_replay(raw),
+            [raw.as_slice(), SYNC_END].concat()
+        );
+        let raw = b"\x1b[2J\x1b]title\x1b[3J\x07latest";
+        assert_eq!(normalize_attach_replay(raw), [RESET_MARGINS, raw].concat());
+    }
 
     /// Lists every fd >= 3 that is a terminal, as seen by a `/bin/sh` child,
     /// and verifies controlling-TTY access (`/dev/tty`, `TTY`, `TPGID`).

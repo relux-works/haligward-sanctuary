@@ -15,6 +15,66 @@ pub(crate) const ACTION_KEYS: &str = "keys";
 pub(crate) const ACTION_CONTINUE: &str = "continue";
 pub(crate) const ACTION_NOTIFY: &str = "notify_supervisor";
 
+pub const INPUT_GUARD_ACTION_BLOCK: &str = "block";
+pub const INPUT_GUARD_ACTION_WARN: &str = "warn";
+pub(crate) const DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS: u64 = 5_000;
+
+/// Hot-reloadable pre-submit `input_guard` rule (`DIR-074`) loaded from
+/// `unstuck.toml` / `unstuck.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputGuardRule {
+    pub id: String,
+    pub harness: String,
+    #[serde(rename = "match", alias = "match_regex")]
+    pub match_regex: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hold_window_ms() -> u64 {
+    DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS
+}
+
+/// Hot-reloadable `[input_guard]` configuration section in `unstuck.toml` / `unstuck.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputGuardConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub double_enter_hold: bool,
+    #[serde(default = "default_hold_window_ms")]
+    pub hold_window_ms: u64,
+    #[serde(default)]
+    pub rules: Vec<InputGuardRule>,
+}
+
+impl Default for InputGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            double_enter_hold: false,
+            hold_window_ms: DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Deterministic match outcome for pre-submit `input_guard` checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputGuardMatch {
+    pub rule_id: String,
+    pub action: String,
+    pub message: String,
+    pub matched_text: String,
+}
+
 pub(crate) const CONTENT_SAFETY_RULE_ID: &str = "content-safety-session-poisoned";
 const CONTENT_SAFETY_MATCH: &str = r"(?i)(the prompt could not be submitted|prohibited use|content safety filter|prompt contains sensitive words|blocked by.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)";
 
@@ -280,35 +340,115 @@ impl From<&UnstuckRule> for FileRule {
 #[serde(default)]
 struct RuleFile {
     rules: Vec<FileRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_guard: Option<InputGuardConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    input_guard_rules: Vec<InputGuardRule>,
 }
 
-fn is_json(path: &Path, trimmed: &str) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        || trimmed.starts_with('{')
-        || (trimmed.starts_with('[') && !trimmed.starts_with("[["))
+struct ParsedFile {
+    rules: Vec<UnstuckRule>,
+    input_guard: Option<InputGuardConfig>,
 }
 
-fn parse_rules(path: &Path, raw: &str) -> Result<Vec<UnstuckRule>, TransportError> {
+fn normalize_input_guard_rule(mut rule: InputGuardRule) -> InputGuardRule {
+    if rule.harness.trim().is_empty() {
+        rule.harness = "*".to_owned();
+    }
+    if rule.action.trim().is_empty() {
+        rule.action = INPUT_GUARD_ACTION_BLOCK.to_owned();
+    }
+    rule
+}
+
+pub(crate) fn validate_input_guard_rule(rule: &InputGuardRule) -> Result<Regex, TransportError> {
+    if rule.id.trim().is_empty() || rule.match_regex.trim().is_empty() {
+        return Err(coded("invalid_input_guard_rule"));
+    }
+    if ![INPUT_GUARD_ACTION_BLOCK, INPUT_GUARD_ACTION_WARN].contains(&rule.action.as_str()) {
+        return Err(coded("invalid_input_guard_action"));
+    }
+    Regex::new(&rule.match_regex).map_err(|_| coded("invalid_input_guard_regex"))
+}
+
+fn parse_file(path: &Path, raw: &str) -> Result<ParsedFile, TransportError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParsedFile {
+            rules: Vec::new(),
+            input_guard: None,
+        });
     }
-    let rules: Vec<FileRule> = if is_json(path, trimmed) {
+    let file: RuleFile = if is_json(path, trimmed) {
         if trimmed.starts_with('[') {
-            serde_json::from_str(trimmed).map_err(|_| coded("invalid_unstuck_config"))?
+            RuleFile {
+                rules: serde_json::from_str(trimmed)
+                    .map_err(|_| coded("invalid_unstuck_config"))?,
+                input_guard: None,
+                input_guard_rules: Vec::new(),
+            }
         } else {
             serde_json::from_str::<RuleFile>(trimmed)
                 .map_err(|_| coded("invalid_unstuck_config"))?
-                .rules
         }
     } else {
-        toml::from_str::<RuleFile>(trimmed)
-            .map_err(|_| coded("invalid_unstuck_config"))?
-            .rules
+        toml::from_str::<RuleFile>(trimmed).map_err(|_| coded("invalid_unstuck_config"))?
     };
-    Ok(rules.into_iter().map(UnstuckRule::from).collect())
+    let input_guard = if file.input_guard.is_some() || !file.input_guard_rules.is_empty() {
+        let mut cfg = file.input_guard.unwrap_or_default();
+        cfg.rules.extend(file.input_guard_rules);
+        cfg.rules = cfg
+            .rules
+            .into_iter()
+            .map(normalize_input_guard_rule)
+            .collect();
+        if cfg.hold_window_ms == 0 {
+            cfg.hold_window_ms = DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS;
+        }
+        Some(cfg)
+    } else {
+        None
+    };
+    Ok(ParsedFile {
+        rules: file.rules.into_iter().map(UnstuckRule::from).collect(),
+        input_guard,
+    })
+}
+
+fn parse_rules(path: &Path, raw: &str) -> Result<Vec<UnstuckRule>, TransportError> {
+    Ok(parse_file(path, raw)?.rules)
+}
+
+pub(crate) fn load_input_guard(
+    config_path: Option<&Path>,
+) -> Result<InputGuardConfig, TransportError> {
+    let mut cfg = InputGuardConfig::default();
+    if let Some(path) = resolve(config_path) {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                if let Some(parsed) = parse_file(&path, &raw)?.input_guard {
+                    cfg = parsed;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for rule in &cfg.rules {
+        validate_input_guard_rule(rule)?;
+    }
+    Ok(cfg)
+}
+
+fn is_json(path: &Path, trimmed: &str) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        return true;
+    }
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("toml")) {
+        return false;
+    }
+    trimmed.starts_with('{') || (trimmed.starts_with('[') && !trimmed.starts_with("[["))
 }
 
 fn merge(builtins: Vec<UnstuckRule>, custom: Vec<UnstuckRule>) -> Vec<UnstuckRule> {
@@ -390,7 +530,7 @@ pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>,
     Ok(merged)
 }
 
-fn format_toml(rules: &[UnstuckRule]) -> String {
+fn format_toml(rules: &[UnstuckRule], input_guard: Option<&InputGuardConfig>) -> String {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
     let mut out = String::new();
     for (i, r) in rules.iter().enumerate() {
@@ -415,17 +555,45 @@ fn format_toml(rules: &[UnstuckRule]) -> String {
             out.push_str(&format!("suggested_action = {}\n", q(&r.suggested_action)));
         }
     }
+    if let Some(guard) = input_guard {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[input_guard]\n");
+        out.push_str(&format!("enabled = {}\n", guard.enabled));
+        if guard.double_enter_hold {
+            out.push_str("double_enter_hold = true\n");
+        }
+        if guard.hold_window_ms != DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS {
+            out.push_str(&format!("hold_window_ms = {}\n", guard.hold_window_ms));
+        }
+        for r in &guard.rules {
+            out.push_str("\n[[input_guard.rules]]\n");
+            out.push_str(&format!("id = {}\n", q(&r.id)));
+            out.push_str(&format!("harness = {}\n", q(&r.harness)));
+            out.push_str(&format!("match = {}\n", q(&r.match_regex)));
+            out.push_str(&format!("action = {}\n", q(&r.action)));
+            if !r.message.is_empty() {
+                out.push_str(&format!("message = {}\n", q(&r.message)));
+            }
+        }
+    }
     out
 }
 
 pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<PathBuf, TransportError> {
     validate_rule(&rule)?;
     let path = resolve(config_path).ok_or_else(|| coded("missing_unstuck_config_path"))?;
-    let mut existing = match std::fs::read_to_string(&path) {
-        Ok(raw) => parse_rules(&path, &raw)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let parsed = match std::fs::read_to_string(&path) {
+        Ok(raw) => parse_file(&path, &raw)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ParsedFile {
+            rules: Vec::new(),
+            input_guard: None,
+        },
         Err(e) => return Err(e.into()),
     };
+    let mut existing = parsed.rules;
+    let existing_guard = parsed.input_guard;
     for r in existing.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
         validate_rule(r)?;
     }
@@ -448,12 +616,14 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
     {
         let file = RuleFile {
             rules: existing.iter().map(FileRule::from).collect(),
+            input_guard: existing_guard,
+            input_guard_rules: Vec::new(),
         };
         let mut s = serde_json::to_string_pretty(&file)?;
         s.push('\n');
         s
     } else {
-        format_toml(&existing)
+        format_toml(&existing, existing_guard.as_ref())
     };
     let dir = path.parent().unwrap_or(Path::new("/"));
     let mut tmp = tempfile::Builder::new()
@@ -639,6 +809,9 @@ impl Engine {
             if let Some(last) = st.last_fire {
                 let cooldown = Duration::from_millis(u64::try_from(rule.cooldown_ms).unwrap_or(0));
                 if rule.cooldown_ms > 0 && now.duration_since(last) < cooldown {
+                    if trust_gate {
+                        return None;
+                    }
                     continue;
                 }
             }
@@ -664,6 +837,9 @@ impl Engine {
                         exhausted: true,
                         suggested_action: suggested,
                     });
+                }
+                if trust_gate {
+                    return None;
                 }
                 continue;
             }
@@ -766,6 +942,131 @@ pub(crate) fn test_text(
         }
     }
     Ok(None)
+}
+
+fn compile_input_guard(rules: Vec<InputGuardRule>) -> Vec<(InputGuardRule, Regex)> {
+    rules
+        .into_iter()
+        .filter_map(|r| Regex::new(&r.match_regex).ok().map(|re| (r, re)))
+        .collect()
+}
+
+fn input_guard_message(rule: &InputGuardRule) -> String {
+    if rule.message.trim().is_empty() {
+        format!(
+            "Input matched pre-submit guard rule {:?}; rephrase before submitting.",
+            rule.id
+        )
+    } else {
+        rule.message.trim().to_owned()
+    }
+}
+
+fn evaluate_compiled_input_guard(
+    enabled: bool,
+    compiled: &[(InputGuardRule, Regex)],
+    harness: &str,
+    text: &str,
+) -> Option<InputGuardMatch> {
+    if !enabled || text.trim().is_empty() {
+        return None;
+    }
+    for (rule, re) in compiled {
+        if !harness_matches(&rule.harness, harness) {
+            continue;
+        }
+        if let Some(found) = re.find(text) {
+            return Some(InputGuardMatch {
+                rule_id: rule.id.clone(),
+                action: rule.action.clone(),
+                message: input_guard_message(rule),
+                matched_text: found.as_str().to_owned(),
+            });
+        }
+    }
+    None
+}
+
+/// Hot-reloadable pre-submit `input_guard` engine (`(mtime, size)` polling).
+/// Broken config edits retain the previously compiled ruleset.
+pub struct InputGuardEngine {
+    path: Option<PathBuf>,
+    stamp: Option<(SystemTime, u64)>,
+    enabled: bool,
+    double_enter_hold: bool,
+    hold_window_ms: u64,
+    compiled: Vec<(InputGuardRule, Regex)>,
+    loaded: bool,
+}
+
+impl InputGuardEngine {
+    pub fn new(config_path: Option<&Path>) -> Self {
+        let mut engine = Self {
+            path: resolve(config_path),
+            stamp: None,
+            enabled: true,
+            double_enter_hold: false,
+            hold_window_ms: DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS,
+            compiled: Vec::new(),
+            loaded: false,
+        };
+        if engine.reload(true).is_err() {
+            engine.loaded = true;
+        }
+        engine
+    }
+
+    /// Reloads only when the config file's `(mtime, size)` changed.
+    pub fn reload(&mut self, force: bool) -> Result<(), TransportError> {
+        let stamp = self.path.as_ref().and_then(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+        });
+        if !force && self.loaded && stamp == self.stamp {
+            return Ok(());
+        }
+        let cfg = load_input_guard(self.path.as_deref())?;
+        self.enabled = cfg.enabled;
+        self.double_enter_hold = cfg.double_enter_hold;
+        self.hold_window_ms = cfg.hold_window_ms;
+        self.compiled = compile_input_guard(cfg.rules);
+        self.stamp = stamp;
+        self.loaded = true;
+        Ok(())
+    }
+
+    pub fn evaluate(&mut self, harness: &str, text: &str) -> Option<InputGuardMatch> {
+        let _ = self.reload(false);
+        evaluate_compiled_input_guard(self.enabled, &self.compiled, harness, text)
+    }
+
+    pub fn double_enter_hold(&mut self) -> (bool, Duration) {
+        let _ = self.reload(false);
+        let active = self.enabled && self.double_enter_hold && !self.compiled.is_empty();
+        let ms = if self.hold_window_ms == 0 {
+            DEFAULT_INPUT_GUARD_HOLD_WINDOW_MS
+        } else {
+            self.hold_window_ms
+        };
+        (active, Duration::from_millis(ms))
+    }
+}
+
+/// Stateless pre-submit guard check for `rules test --input`.
+pub(crate) fn test_input_guard(
+    config_path: Option<&Path>,
+    harness: &str,
+    text: &str,
+) -> Result<Option<InputGuardMatch>, TransportError> {
+    let cfg = load_input_guard(config_path)?;
+    let compiled = compile_input_guard(cfg.rules);
+    Ok(evaluate_compiled_input_guard(
+        cfg.enabled,
+        &compiled,
+        harness,
+        text,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1434,6 +1735,105 @@ mod tests {
             assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), (rule_id, ACTION_KEYS, "2\n"));
             assert!(!m.notify_supervisor, "{rule_id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn input_guard_parses_hot_reloads_and_preserves_on_add_rule() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unstuck.toml");
+        std::fs::write(
+            &path,
+            r#"
+[input_guard]
+enabled = true
+double_enter_hold = true
+hold_window_ms = 5000
+
+[[input_guard.rules]]
+id = "no-danger-phrase"
+harness = "codex"
+match = "(?i)forbidden\\s+trigger"
+action = "block"
+message = "Rephrase defensively before submitting."
+
+[[input_guard.rules]]
+id = "soft-caution"
+harness = "*"
+match = "(?i)caution\\s+phrase"
+action = "warn"
+message = "Double-check phrasing."
+"#,
+        )?;
+        let mut guard = InputGuardEngine::new(Some(&path));
+        assert_eq!(guard.double_enter_hold(), (true, Duration::from_secs(5)));
+        let blocked = guard
+            .evaluate("codex", "please run FORBIDDEN trigger now")
+            .ok_or("expected block")?;
+        assert_eq!(blocked.rule_id, "no-danger-phrase");
+        assert_eq!(blocked.action, INPUT_GUARD_ACTION_BLOCK);
+        assert!(blocked.message.contains("Rephrase defensively"));
+        // Harness filtering: codex-only rule does not match claude.
+        assert!(guard.evaluate("claude", "please run forbidden trigger now").is_none());
+        // Wildcard warn rule matches claude.
+        let warn = guard
+            .evaluate("claude", "this has caution phrase inside")
+            .ok_or("expected warn")?;
+        assert_eq!(warn.rule_id, "soft-caution");
+        assert_eq!(warn.action, INPUT_GUARD_ACTION_WARN);
+        // Clean input passes.
+        assert!(guard.evaluate("codex", "run cargo test on module").is_none());
+        // Broken config edit retains previously compiled rules.
+        std::fs::write(&path, "[[input_guard.rules]\nbroken = [")?;
+        assert!(guard.evaluate("codex", "forbidden trigger").is_some());
+        // Hot-reload updates rules on valid edit (size changes).
+        std::fs::write(
+            &path,
+            r#"
+[input_guard]
+enabled = true
+double_enter_hold = false
+
+[[input_guard.rules]]
+id = "updated-rule"
+harness = "*"
+match = "(?i)new-blocked-token"
+action = "block"
+message = "Updated soft notice."
+"#,
+        )?;
+        assert!(guard.evaluate("codex", "forbidden trigger").is_none());
+        let updated = guard
+            .evaluate("claude", "contains new-blocked-token here")
+            .ok_or("expected updated match")?;
+        assert_eq!(updated.rule_id, "updated-rule");
+        assert_eq!(guard.double_enter_hold(), (false, Duration::from_secs(5)));
+        // add_rule must preserve [input_guard] in unstuck.toml.
+        add_rule(
+            Some(&path),
+            rule("custom-unstuck", "*", "overloaded", ACTION_TEXT, "retry", 1000, 1),
+        )?;
+        let after = test_input_guard(Some(&path), "claude", "new-blocked-token")?
+            .ok_or("input_guard lost after add_rule")?;
+        assert_eq!(after.rule_id, "updated-rule");
+        // Invalid regex / action rejected fail-closed.
+        let bad = dir.path().join("bad.json");
+        std::fs::write(
+            &bad,
+            r#"{"input_guard":{"rules":[{"id":"bad","harness":"*","match":"[unclosed","action":"block"}]}}"#,
+        )?;
+        let bad_re = test_input_guard(Some(&bad), "*", "x")
+            .err()
+            .ok_or("expected invalid_input_guard_regex")?;
+        assert_eq!(bad_re.code(), "invalid_input_guard_regex");
+        std::fs::write(
+            &bad,
+            r#"{"input_guard":{"rules":[{"id":"bad","harness":"*","match":"ok","action":"drop"}]}}"#,
+        )?;
+        let bad_act = test_input_guard(Some(&bad), "*", "ok")
+            .err()
+            .ok_or("expected invalid_input_guard_action")?;
+        assert_eq!(bad_act.code(), "invalid_input_guard_action");
         Ok(())
     }
 }

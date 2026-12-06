@@ -524,6 +524,77 @@ fn coalescer_atomic_dec2026_deadline_and_burst() {
 }
 
 #[test]
+fn attach_coalescer_wraps_replay_and_flushes_first_interactive_echo_immediately() {
+    let now = Instant::now();
+    let later = |ms| now + Duration::from_millis(ms);
+    let lines = b"0123456789abcdef0123456789abcdef\r\n";
+    let raw = [lines.as_slice(), lines].concat();
+    let wrapped = [b"\x1b[?2026h".as_slice(), &raw, b"\x1b[?2026l"].concat();
+    for (wrap, expected) in [(true, wrapped.as_slice()), (false, raw.as_slice())] {
+        let mut c = OutputCoalescer::for_attach(wrap);
+        assert!(c.push(lines, now).is_empty());
+        assert!(c.push(lines, later(10)).is_empty());
+        assert_eq!(c.next_deadline(), Some(later(26)));
+        assert!(c.tick(later(25)).is_empty());
+        assert_eq!(c.tick(later(26)), expected);
+        assert_eq!(c.push(b"key", later(26)), b"key");
+        assert!(c.next_deadline().is_none());
+        assert!(c.push(lines, later(27)).is_empty());
+        assert!(c.push(lines, later(28)).is_empty());
+        assert_eq!(c.tick(later(43)), expected);
+    }
+    let mut c = OutputCoalescer::for_attach(true);
+    assert!(c.push(&raw, now).is_empty());
+    assert_eq!(c.tick(later(16)), wrapped);
+}
+
+#[test]
+fn attach_coalescer_bounds_replay_and_preserves_app_sync() {
+    let now = Instant::now();
+    let later = |ms| now + Duration::from_millis(ms);
+    let mut c = OutputCoalescer::for_attach(false);
+    for ms in [0, 10, 20, 30] {
+        assert!(c.push(b"line\r\n", later(ms)).is_empty());
+    }
+    assert_eq!(c.next_deadline(), Some(later(32)));
+    assert_eq!(c.tick(later(32)), b"line\r\nline\r\nline\r\nline\r\n");
+
+    let mut c = OutputCoalescer::for_attach(false);
+    let large = vec![b'x'; 256 * 1024];
+    assert_eq!(c.push(&large, now), large);
+
+    let body = vec![b'x'; 64];
+    let app_frame = [b"\x1b[?2026h".as_slice(), &body, b"\x1b[?2026l"].concat();
+    for split in 1..app_frame.len() {
+        let mut c = OutputCoalescer::for_attach(true);
+        assert!(c.push(&app_frame[..split], now).is_empty());
+        assert_eq!(c.push(&app_frame[split..], later(5)), app_frame);
+    }
+
+    let mut c = OutputCoalescer::for_attach(true);
+    let fake_frame = [b"\x1bP\x07".as_slice(), &app_frame, b"\x1b\\"].concat();
+    assert!(c.push(&fake_frame, now).is_empty());
+    assert_eq!(
+        c.tick(later(16)),
+        [b"\x1b[?2026h".as_slice(), &fake_frame, b"\x1b[?2026l"].concat()
+    );
+}
+
+#[test]
+fn attach_coalescer_keeps_sync_wrappers_outside_split_utf8() {
+    let now = Instant::now();
+    let mut c = OutputCoalescer::for_attach(true);
+    let mut first = vec![b'x'; 64];
+    first.extend_from_slice(b"\xe2\x82");
+    assert!(c.push(&first, now).is_empty());
+    let deadline = now + Duration::from_millis(16);
+    assert_eq!(c.tick(deadline), first);
+    assert!(!c.is_at_ground());
+    assert_eq!(c.push(b"\xac", deadline), b"\xac");
+    assert!(c.is_at_ground());
+}
+
+#[test]
 fn wait_separates_io_timeout_from_wait_deadline() -> Result<()> {
     let home = tempfile::Builder::new().prefix("scli-w-").tempdir_in("/tmp")?;
     let home_str = home.path().to_str().ok_or_else(|| CliError::args("utf8"))?;
@@ -625,5 +696,59 @@ fn pipe_window_survives_drained_nonblocking_pipe() -> Result<()> {
     let after = fcntl(r.as_raw_fd(), FcntlArg::F_GETFL).map_err(|e| CliError::runtime(e.to_string()))?;
     assert_eq!(after, before, "caller flags not restored");
     drop(w);
+    Ok(())
+}
+
+#[test]
+fn rules_test_input_evaluates_input_guard_and_rejects_conflict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = dir.path().join("unstuck.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[input_guard]
+enabled = true
+
+[[input_guard.rules]]
+id = "guard-demo"
+harness = "codex"
+match = "(?i)blocked-token"
+action = "block"
+message = "Rephrase safely."
+"#,
+    )?;
+    let cfg_s = cfg.display().to_string();
+    let hit = rules(&[
+        "test".into(),
+        "--config".into(),
+        cfg_s.clone(),
+        "--harness".into(),
+        "codex".into(),
+        "--input".into(),
+        "contains BLOCKED-TOKEN".into(),
+    ])?;
+    assert_eq!(hit, 0);
+
+    let miss = rules(&[
+        "test".into(),
+        "--config".into(),
+        cfg_s.clone(),
+        "--harness".into(),
+        "claude".into(),
+        "--input".into(),
+        "contains BLOCKED-TOKEN".into(),
+    ])?;
+    assert_eq!(miss, 1);
+
+    let conflict = rules(&[
+        "test".into(),
+        "--config".into(),
+        cfg_s,
+        "--text".into(),
+        "a".into(),
+        "--input".into(),
+        "b".into(),
+    ]);
+    assert!(conflict.is_err());
     Ok(())
 }

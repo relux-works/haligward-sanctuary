@@ -272,6 +272,16 @@ fn parse_feature_bool(raw: &str) -> Result<bool> {
         _ => parse_bool(raw),
     }
 }
+fn rules_config_in_home(home_dir: &std::path::Path, prefer_existing: bool) -> PathBuf {
+    let json = home_dir.join("unstuck.json");
+    let toml = home_dir.join("unstuck.toml");
+    if prefer_existing && !json.exists() && toml.exists() {
+        toml
+    } else {
+        json
+    }
+}
+
 fn rules(args: &[String]) -> Result<u8> {
     let (sub, args) = subcommand(args)?;
     let (extra, boolean) = match sub {
@@ -280,14 +290,14 @@ fn rules(args: &[String]) -> Result<u8> {
             "id harness match action payload cooldown-ms max-retries suggested-action",
             "notify-supervisor match-when-modal",
         ),
-        "test" => ("harness text", ""),
+        "test" => ("harness text input", ""),
         _ => return Err(CliError::args("unknown_rules_subcommand")),
     };
     let f = parse(args, &format!("config home {extra}"), boolean)?;
     let path = f
         .optional("config")
         .map(PathBuf::from)
-        .or_else(|| f.has("home").then(|| home(&f).join("unstuck.json")));
+        .or_else(|| f.has("home").then(|| rules_config_in_home(&home(&f), sub != "add")));
     match sub {
         "list" => {
             let rules = transport::load_unstuck_rules(path.as_deref())?;
@@ -300,6 +310,18 @@ fn rules(args: &[String]) -> Result<u8> {
             emit(&json!({"code":"ok","rule":rule_json(&rule)?}))?;
         }
         "test" => {
+            if f.has("input") {
+                if f.has("text") {
+                    return Err(CliError::args("conflicting_rules_test_flags"));
+                }
+                let found = transport::test_input_guard(
+                    path.as_deref(),
+                    f.value("harness", "*"),
+                    f.value("input", ""),
+                )?;
+                emit(&json!({"matched":found.is_some(),"mode":"input_guard","result":found}))?;
+                return Ok(u8::from(found.is_none()));
+            }
             let found = transport::test_unstuck_text(
                 path.as_deref(),
                 f.value("harness", "*"),
@@ -1205,7 +1227,10 @@ async fn attach(args: &[String]) -> Result<u8> {
                 s.interactive_detach_key
             }
         });
-        terminal::attach(&client, &s.execution, scroll, &key, osc_mode).await?;
+        let unstuck_cfg = f
+            .has("home")
+            .then(|| rules_config_in_home(&home(&f), true));
+        terminal::attach(&client, &s.execution, scroll, &key, osc_mode, unstuck_cfg.as_deref()).await?;
     }
     Ok(0)
 }

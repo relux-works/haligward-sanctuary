@@ -5,7 +5,7 @@ use sanctuary_core::CoreError;
 use sanctuary_wire::{GO_ZERO_TIME, RefusalCode};
 use std::{
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -84,24 +84,117 @@ pub(crate) fn pid_alive(pid: i64) -> bool {
     )
 }
 
-/// Parses `ps -axo pid=,ppid=,pgid=,stat=` output into non-zombie `(pid, ppid, pgid)` rows.
-pub(crate) fn parse_ps_rows(text: &str) -> Vec<(i64, i64, i64)> {
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 || fields[3].starts_with(['Z', 'z']) {
-            continue;
+/// Live non-zombie `(pid, ppid, pgid)` rows from the OS process table without
+/// spawning external subprocesses (`0` forks/execs).
+#[cfg(target_os = "macos")]
+const DARWIN_SZOMB: i32 = 5;
+
+/// Reads `(state, ppid, pgid)` from a Linux `/proc/<pid>/stat` payload, locating
+/// the last `)` so process names with spaces or parentheses parse unambiguously.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_linux_proc_stat_row(stat: &str) -> Option<(char, i64, i64)> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<i64>().ok()?;
+    let pgid = fields.next()?.parse::<i64>().ok()?;
+    Some((state, ppid, pgid))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_row(raw_pid: i32) -> Option<(i64, i64, i64)> {
+    use libproc::{bsd_info::BSDInfo, proc_pid};
+    if raw_pid <= 0 {
+        return None;
+    }
+    if let Ok(info) = proc_pid::pidinfo::<BSDInfo>(raw_pid, 0) {
+        if i32::try_from(info.pbi_status).ok() == Some(DARWIN_SZOMB) {
+            return None;
         }
-        if let (Ok(pid), Ok(ppid), Ok(pgid)) = (
-            fields[0].parse::<i64>(),
-            fields[1].parse::<i64>(),
-            fields[2].parse::<i64>(),
-        ) && pid > 0
-        {
-            rows.push((pid, ppid, pgid));
+        return Some((
+            i64::from(info.pbi_pid),
+            i64::from(info.pbi_ppid),
+            i64::from(info.pbi_pgid),
+        ));
+    }
+    let info = proc_pid::kproc_info(raw_pid).ok()?;
+    if info.status == DARWIN_SZOMB {
+        return None;
+    }
+    Some((
+        i64::from(info.pid),
+        i64::from(info.ppid),
+        i64::from(info.pgid),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_parent_pid(raw_pid: i32) -> Option<i64> {
+    use libproc::{bsd_info::BSDInfo, proc_pid};
+    if raw_pid <= 1 {
+        return None;
+    }
+    if let Ok(info) = proc_pid::pidinfo::<BSDInfo>(raw_pid, 0) {
+        return Some(i64::from(info.pbi_ppid));
+    }
+    proc_pid::kproc_info(raw_pid)
+        .ok()
+        .map(|info| i64::from(info.ppid))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+    use libproc::processes::{ProcFilter, pids_by_type};
+    let pids = pids_by_type(ProcFilter::All)
+        .map_err(|e| format!("libproc_listpids_failed:{e}"))?;
+    let mut rows = Vec::with_capacity(pids.len());
+    for raw in pids {
+        let Ok(pid) = i32::try_from(raw) else {
+            continue;
+        };
+        if let Some(row) = macos_proc_row(pid) {
+            rows.push(row);
         }
     }
-    rows
+    Ok(rows)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+    let entries = std::fs::read_dir("/proc").map_err(|e| format!("proc_read_dir_failed:{e}"))?;
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = text.parse::<i64>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((state, ppid, pgid)) = parse_linux_proc_stat_row(&stat) else {
+            continue;
+        };
+        if matches!(state, 'Z' | 'z' | 'X' | 'x') {
+            continue;
+        }
+        rows.push((pid, ppid, pgid));
+    }
+    Ok(rows)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+    Err("unsupported_platform_proc_probe".to_owned())
 }
 
 fn collect_descendants_from_rows(root: i64, rows: &[(i64, i64, i64)]) -> Vec<(i64, i64)> {
@@ -128,9 +221,8 @@ fn collect_descendants_from_rows(root: i64, rows: &[(i64, i64, i64)]) -> Vec<(i6
     out
 }
 
-/// Synchronous bounded process table snapshot via `ps -axo pid=,ppid=,pgid=,stat=`
-/// (zombies excluded, strict 2s deadline + kill/reap on timeout, fallible thread
-/// spawn). Returns non-zombie `(pid, pgid)` pairs that EITHER belong to the PTY
+/// Synchronous native zero-fork process table snapshot (zombies excluded).
+/// Returns non-zombie `(pid, pgid)` pairs that EITHER belong to the PTY
 /// session (`getsid(pid) == root_sid`, which survives wrapper exit and
 /// reparenting to PID 1) OR, when `include_ppid_tree` is true, descend from
 /// `root_sid` via `ppid`.
@@ -144,8 +236,7 @@ pub(crate) fn session_members_sync(
     let Ok(root_raw) = i32::try_from(root_sid) else {
         return Ok(Vec::new());
     };
-    let bytes = run_ps_bounded(&["-axo", "pid=,ppid=,pgid=,stat="], &[])?;
-    let rows = parse_ps_rows(&String::from_utf8_lossy(&bytes));
+    let rows = process_table_snapshot()?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let root_pid_nix = nix::unistd::Pid::from_raw(root_raw);
@@ -166,83 +257,6 @@ pub(crate) fn session_members_sync(
         }
     }
     Ok(out)
-}
-
-/// Maximum bytes read from `ps` stdout (1 MiB) so a misbehaving child cannot OOM.
-const MAX_PS_OUTPUT_BYTES: u64 = 1024 * 1024;
-
-fn ps_binary() -> &'static str {
-    for candidate in ["/bin/ps", "/usr/bin/ps"] {
-        if Path::new(candidate).is_file() {
-            return candidate;
-        }
-    }
-    "ps"
-}
-
-/// Runs `ps <args>` synchronously with a strict 2s deadline: clean environment,
-/// absolute `/bin/ps` when present, stdin closed, stderr discarded, bounded
-/// 1 MiB stdout read, child killed and reaped on timeout or wait failure, and
-/// reader thread spawned fallibly. A non-zero exit is an error.
-fn run_ps_bounded(args: &[&str], envs: &[(&str, &str)]) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut command = std::process::Command::new(ps_binary());
-    command
-        .env_clear()
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let mut child = command.spawn().map_err(|e| format!("ps_spawn_failed:{e}"))?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("ps_stdout_missing".to_owned());
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let reader = std::thread::Builder::new()
-        .name("sanctuary-ps-read".to_owned())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(MAX_PS_OUTPUT_BYTES).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        })
-        .map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            format!("ps_reader_spawn_failed:{e}")
-        })?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let exited_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("ps_timeout".to_owned());
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("ps_wait_failed:{e}"));
-            }
-        }
-    };
-    let rem = deadline.saturating_duration_since(std::time::Instant::now());
-    let bytes = rx
-        .recv_timeout(rem.max(Duration::from_millis(50)))
-        .map_err(|_| "ps_read_timeout".to_owned())?;
-    let _ = reader.join();
-    if !exited_ok {
-        return Err("ps_nonzero_exit".to_owned());
-    }
-    Ok(bytes)
 }
 
 /// Live identity of a local process: owning uid, UTC start instant, and on
@@ -271,102 +285,11 @@ pub(crate) enum RunnerLiveness {
     Unverifiable(String),
 }
 
-/// Allowed skew between a recorded start instant and the live one: `ps`
-/// truncates `lstart` to whole seconds.
+/// Allowed skew between a recorded start instant and the live one (seconds).
 const START_TOLERANCE_SECS: i64 = 2;
 const START_TOLERANCE_ABS: u64 = 2;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LINUX_USER_HZ: u64 = 100;
-
-fn month_from_abbrev(value: &str) -> Option<time::Month> {
-    use time::Month;
-    Some(match value {
-        "Jan" => Month::January,
-        "Feb" => Month::February,
-        "Mar" => Month::March,
-        "Apr" => Month::April,
-        "May" => Month::May,
-        "Jun" => Month::June,
-        "Jul" => Month::July,
-        "Aug" => Month::August,
-        "Sep" => Month::September,
-        "Oct" => Month::October,
-        "Nov" => Month::November,
-        "Dec" => Month::December,
-        _ => return None,
-    })
-}
-
-/// Parses C-locale `lstart` fields (`Fri Dec  4 21:54:50 2026`, already split)
-/// as a UTC instant; the weekday must agree with the date.
-fn parse_lstart_utc(fields: &[&str]) -> Option<i64> {
-    let [weekday, month, day, hms, year] = fields else {
-        return None;
-    };
-    let month = month_from_abbrev(month)?;
-    let day = day.parse::<u8>().ok()?;
-    let year = year.parse::<i32>().ok()?;
-    let mut clock = hms.split(':');
-    let hour = clock.next()?.parse::<u8>().ok()?;
-    let minute = clock.next()?.parse::<u8>().ok()?;
-    let second = clock.next()?.parse::<u8>().ok()?;
-    if clock.next().is_some() {
-        return None;
-    }
-    let date = time::Date::from_calendar_date(year, month, day).ok()?;
-    let expected_weekday = match date.weekday() {
-        time::Weekday::Monday => "Mon",
-        time::Weekday::Tuesday => "Tue",
-        time::Weekday::Wednesday => "Wed",
-        time::Weekday::Thursday => "Thu",
-        time::Weekday::Friday => "Fri",
-        time::Weekday::Saturday => "Sat",
-        time::Weekday::Sunday => "Sun",
-    };
-    if *weekday != expected_weekday {
-        return None;
-    }
-    let clock = time::Time::from_hms(hour, minute, second).ok()?;
-    Some(
-        time::PrimitiveDateTime::new(date, clock)
-            .assume_utc()
-            .unix_timestamp(),
-    )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PsParse {
-    Identity(ProcessIdentity),
-    Zombie,
-    Malformed,
-}
-
-/// Parses one `TZ=UTC0 LC_ALL=C ps -o uid=,stat=,lstart=` row, distinguishing
-/// zombies (`PsParse::Zombie`) from malformed/missing rows (`PsParse::Malformed`).
-pub(crate) fn parse_ps_identity_classified(line: &str) -> PsParse {
-    let mut rows = line.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(row) = rows.next() else {
-        return PsParse::Malformed;
-    };
-    if rows.next().is_some() {
-        return PsParse::Malformed;
-    }
-    let fields: Vec<&str> = row.split_whitespace().collect();
-    let [uid, stat, lstart @ ..] = fields.as_slice() else {
-        return PsParse::Malformed;
-    };
-    if stat.starts_with(['Z', 'z']) {
-        return PsParse::Zombie;
-    }
-    let (Ok(uid), Some(start_epoch_secs)) = (uid.parse::<u32>(), parse_lstart_utc(lstart)) else {
-        return PsParse::Malformed;
-    };
-    PsParse::Identity(ProcessIdentity {
-        uid,
-        start_epoch_secs,
-        linux_boot_token: None,
-    })
-}
 
 /// Parses `/proc/<pid>/stat` into `(state_char, starttime_ticks)`, locating the
 /// last `)` so process names containing spaces or parentheses never break parsing.
@@ -474,37 +397,51 @@ pub(crate) fn probe_process_identity(pid: i64) -> ProcessProbe {
     {
         probe_linux_proc(raw)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let pid_arg = raw.to_string();
-        let bytes = match run_ps_bounded(
-            &["-o", "uid=,stat=,lstart=", "-p", &pid_arg],
-            &[("LC_ALL", "C"), ("TZ", "UTC0")],
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                // Re-check liveness: if the process exited while ps was running, it is dead.
-                if matches!(
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
-                    Err(nix::errno::Errno::ESRCH)
-                ) {
+        probe_macos_proc(raw)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ProcessProbe::Unavailable("unsupported_platform_proc_probe".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_proc(raw: i32) -> ProcessProbe {
+    use libproc::{bsd_info::BSDInfo, proc_pid};
+    match proc_pid::pidinfo::<BSDInfo>(raw, 0) {
+        Ok(info) => {
+            if i32::try_from(info.pbi_status).ok() == Some(DARWIN_SZOMB) {
+                return ProcessProbe::Dead;
+            }
+            let Ok(start_epoch_secs) = i64::try_from(info.pbi_start_tvsec) else {
+                return ProcessProbe::Unavailable("libproc_start_time_overflow".to_owned());
+            };
+            ProcessProbe::Alive(ProcessIdentity {
+                uid: info.pbi_uid,
+                start_epoch_secs,
+                linux_boot_token: None,
+            })
+        }
+        Err(err) => {
+            if let Ok(k) = proc_pid::kproc_info_raw(raw) {
+                if i32::from(k.kp_proc.p_stat) == DARWIN_SZOMB {
                     return ProcessProbe::Dead;
                 }
-                return ProcessProbe::Unavailable(err);
+                return ProcessProbe::Alive(ProcessIdentity {
+                    uid: k.kp_eproc.e_ucred.cr_uid,
+                    start_epoch_secs: k.kp_proc.p_un.tv_sec,
+                    linux_boot_token: None,
+                });
             }
-        };
-        match parse_ps_identity_classified(&String::from_utf8_lossy(&bytes)) {
-            PsParse::Identity(id) => ProcessProbe::Alive(id),
-            PsParse::Zombie => ProcessProbe::Dead,
-            PsParse::Malformed => {
-                if matches!(
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
-                    Err(nix::errno::Errno::ESRCH)
-                ) {
-                    ProcessProbe::Dead
-                } else {
-                    ProcessProbe::Unavailable("ps_parse_failed".to_owned())
-                }
+            if matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                ProcessProbe::Dead
+            } else {
+                ProcessProbe::Unavailable(format!("libproc_probe_failed:{err}"))
             }
         }
     }
@@ -642,29 +579,49 @@ pub(crate) fn ancestor_pids_from_rows(
     out
 }
 
-/// Returns the current process PID and all ancestor PIDs via `ps -axo pid=,ppid=`.
-/// Returns `Err` if the process-table probe fails so callers can fail safe
-/// instead of risking SIGSTOPing an enclosing shell or tmux pane.
+/// Returns the current process PID and all ancestor PIDs up to (excluding) PID 1
+/// via native zero-fork kernel queries. Fails closed (`Err`) if the process-table
+/// probe fails so callers never risk SIGSTOPing an enclosing shell or tmux pane.
 pub(crate) fn caller_and_ancestor_pids() -> Result<std::collections::HashSet<i64>, String> {
     let me = i64::from(std::process::id());
     let ppid = i64::from(nix::unistd::getppid().as_raw());
-    let bytes = run_ps_bounded(&["-axo", "pid=,ppid="], &[])?;
-    let text = String::from_utf8_lossy(&bytes);
-    let rows: Vec<(i64, i64)> = text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse::<i64>().ok()?;
-            let parent = fields.next()?.parse::<i64>().ok()?;
-            (pid > 0 && parent >= 0).then_some((pid, parent))
-        })
-        .collect();
-    let mut out = ancestor_pids_from_rows(me, &rows);
-    out.insert(me);
-    if ppid > 1 {
-        out.extend(ancestor_pids_from_rows(ppid, &rows));
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = std::collections::HashSet::from([me]);
+        let mut cur = ppid;
+        while cur > 1 && out.insert(cur) {
+            let Ok(raw) = i32::try_from(cur) else {
+                break;
+            };
+            match macos_parent_pid(raw) {
+                Some(next) => cur = next,
+                None => {
+                    // Fallback to full table snapshot if an ancestor raced or
+                    // direct lookup returned an error; fail closed if that fails.
+                    let rows: Vec<(i64, i64)> = process_table_snapshot()?
+                        .into_iter()
+                        .map(|(p, pp, _)| (p, pp))
+                        .collect();
+                    out.extend(ancestor_pids_from_rows(cur, &rows));
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
-    Ok(out)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rows: Vec<(i64, i64)> = process_table_snapshot()?
+            .into_iter()
+            .map(|(p, pp, _)| (p, pp))
+            .collect();
+        let mut out = ancestor_pids_from_rows(me, &rows);
+        out.insert(me);
+        if ppid > 1 {
+            out.extend(ancestor_pids_from_rows(ppid, &rows));
+        }
+        Ok(out)
+    }
 }
 
 /// [`caller_and_ancestor_pids`] on the blocking pool.
@@ -675,48 +632,28 @@ pub(crate) async fn caller_and_ancestor_pids_async()
         .map_err(|e| format!("ancestry_task_failed:{e}"))?
 }
 
-/// Descendant PIDs of `root` via `ps -axo pid=,ppid=,stat=` (zombies excluded).
+/// Synchronous native zero-fork descendant PIDs of `root` (zombies excluded).
+pub(crate) fn descendant_pids_sync(root: i64) -> Vec<i64> {
+    if root <= 1 {
+        return Vec::new();
+    }
+    let Ok(rows) = process_table_snapshot() else {
+        return Vec::new();
+    };
+    collect_descendants_from_rows(root, &rows)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Native zero-fork descendant PIDs of `root` (zombies excluded) on the blocking pool.
 pub(crate) async fn descendant_pids(root: i64) -> Vec<i64> {
     if root <= 1 {
         return Vec::new();
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,stat="])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let Ok(Ok(output)) = output else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut children: std::collections::HashMap<i64, Vec<i64>> = Default::default();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 3 || fields[2].starts_with(['Z', 'z']) {
-            continue;
-        }
-        if let (Ok(pid), Ok(ppid)) = (fields[0].parse::<i64>(), fields[1].parse::<i64>())
-            && pid > 0 {
-                children.entry(ppid).or_default().push(pid);
-            }
-    }
-    let mut out = Vec::new();
-    let mut queue: std::collections::VecDeque<i64> =
-        children.get(&root).cloned().unwrap_or_default().into();
-    let mut seen = std::collections::HashSet::from([root]);
-    while let Some(pid) = queue.pop_front() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        out.push(pid);
-        if let Some(next) = children.get(&pid) {
-            queue.extend(next.iter().copied());
-        }
-    }
-    out
+    tokio::task::spawn_blocking(move || descendant_pids_sync(root))
+        .await
+        .unwrap_or_default()
 }
 
 /// Last `max` bytes of a log file, lossily decoded.
@@ -752,6 +689,7 @@ pub(crate) async fn until_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -767,65 +705,16 @@ mod tests {
         })
     }
 
-    // Claim: a C-locale/UTC `ps -o uid=,stat=,lstart=` row (padded day,
-    // trailing blanks, macOS and procps stat flags) parses to the owning uid
-    // and the exact UTC epoch second.
-    #[test]
-    fn parse_ps_identity_accepts_c_locale_rows() {
-        let expected = PsParse::Identity(ProcessIdentity {
-            uid: ME,
-            start_epoch_secs: FRI_EPOCH,
-            linux_boot_token: None,
-        });
-        assert_eq!(parse_ps_identity_classified("  501 SNs  Fri Dec  4 21:54:50 2026    \n"), expected);
-        assert_eq!(parse_ps_identity_classified("501 Ss+ Fri Dec 4 21:54:50 2026"), expected);
-        assert_eq!(
-            parse_ps_identity_classified("0 R Tue Feb 29 00:00:00 2028"),
-            PsParse::Identity(ProcessIdentity {
-                uid: 0,
-                start_epoch_secs: 1_835_395_200,
-                linux_boot_token: None,
-            })
-        );
-    }
-
-    // Claim: zombies classify distinctly as Zombie; empty, extra rows, invalid
-    // uid, bad month/weekday/date/clock classify as Malformed (never Alive).
-    #[test]
-    fn parse_ps_identity_classifies_zombies_and_malformed_rows() {
-        for zombie in [
-            "501 Z Fri Dec  4 21:54:50 2026",
-            "501 Zs Fri Dec  4 21:54:50 2026",
-            "501 z Fri Dec  4 21:54:50 2026",
-        ] {
-            assert_eq!(parse_ps_identity_classified(zombie), PsParse::Zombie, "{zombie:?}");
-        }
-        for bad in [
-            "",
-            "   \n",
-            "501 S Fri Dec  4 21:54:50 2026\n501 S Fri Dec  4 21:54:50 2026",
-            "abc S Fri Dec  4 21:54:50 2026",
-            "-1 S Fri Dec  4 21:54:50 2026",
-            "501 S Fri Dez  4 21:54:50 2026",
-            "501 S Thu Dec  4 21:54:50 2026",
-            "501 S Fri Feb 30 21:54:50 2026",
-            "501 S Fri Dec  4 25:54:50 2026",
-            "501 S Fri Dec  4 21:54 2026",
-            "501 S Fri Dec  4 21:54:50:00 2026",
-            "501 S Fri Dec  4 21:54:50",
-            "501 S Fri Dec  4 21:54:50 2026 extra",
-        ] {
-            assert_eq!(parse_ps_identity_classified(bad), PsParse::Malformed, "{bad:?}");
-        }
-    }
-
     // Claim: Linux /proc parsers handle comm names containing spaces/parens,
-    // extract euid, btime, and clock-step-immune boot tokens, and reject garbage.
+    // extract state/ppid/pgid, euid, btime, and clock-step-immune boot tokens,
+    // and reject garbage.
     #[test]
     fn parse_linux_proc_helpers_handle_parens_and_boot_tokens() {
         let stat = "12345 (my (weird) proc) S 1 12345 12345 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 100 10\n";
         assert_eq!(parse_linux_proc_stat(stat), Some(('S', 987_654)));
+        assert_eq!(parse_linux_proc_stat_row(stat), Some(('S', 1, 12345)));
         assert_eq!(parse_linux_proc_stat("12345 (bad"), None);
+        assert_eq!(parse_linux_proc_stat_row("12345 (bad"), None);
         let status = "Name:\tsh\nUid:\t1000\t501\t501\t501\nGid:\t1000\t1000\n";
         assert_eq!(parse_linux_proc_status_euid(status), Some(501));
         assert_eq!(parse_linux_proc_status_euid("Name:\tsh\n"), None);
@@ -980,14 +869,41 @@ mod tests {
         let parent = i64::from(nix::unistd::getppid().as_raw());
         if parent > 1 {
             assert!(mine.contains(&parent));
-            // Independently look up grandparent via ps to prove the multi-hop walk works.
-            if let Ok(gp_bytes) = run_ps_bounded(&["-o", "ppid=", "-p", &parent.to_string()], &[])
-                && let Ok(gp) = String::from_utf8_lossy(&gp_bytes).trim().parse::<i64>()
+            let rows = process_table_snapshot().map_err(|e| format!("snapshot failed: {e}"))?;
+            if let Some(&(_, gp, _)) = rows.iter().find(|&&(p, _, _)| p == parent)
                 && gp > 1
             {
                 assert!(mine.contains(&gp), "grandparent {gp} missing from {mine:?}");
             }
         }
+        Ok(())
+    }
+
+    // Claim: native process probes find a live child in descendant_pids and
+    // session_members_sync, exclude zombies/reaped children, and spawn zero
+    // `/bin/ps` subprocesses.
+    #[test]
+    fn native_probes_find_descendants_without_spawning_ps() -> TestResult {
+        // Source-level guardrail: production code in util.rs must never invoke `ps`.
+        let src = include_str!("util.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains("Command::new(\"ps\")") && !prod.contains("\"/bin/ps\""),
+            "util.rs production code must never spawn external ps subprocesses"
+        );
+        let me = i64::from(std::process::id());
+        let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+        let cpid = i64::from(child.id());
+        let found = descendant_pids_sync(me);
+        let members = session_members_sync(me, true).map_err(|e| format!("members failed: {e}"))?;
+        child.kill()?;
+        child.wait()?;
+        assert!(found.contains(&cpid), "child {cpid} missing from descendants {found:?}");
+        assert!(
+            members.iter().any(|&(p, _)| p == cpid),
+            "child {cpid} missing from session_members {members:?}"
+        );
+        assert!(!descendant_pids_sync(me).contains(&cpid));
         Ok(())
     }
 }

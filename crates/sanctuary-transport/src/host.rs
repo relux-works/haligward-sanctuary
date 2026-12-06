@@ -143,6 +143,8 @@ pub(crate) struct Inner {
     hook_gen_next: u64,
     reminders_inflight: HashSet<String>,
     background: i64,
+    last_descendant_poll: Option<Instant>,
+    last_descendant_pid: i64,
     idle_since: Option<Instant>,
     last_nudge: Option<Instant>,
     runner_writes: i64,
@@ -203,6 +205,97 @@ struct UnstuckBaseline {
 /// consecutive ticks alone is not enough: with a tick shorter than a child's
 /// redraw period, two ticks can fall between identical redraws.
 const UNSTUCK_QUIET_MIN: Duration = Duration::from_millis(750);
+
+/// Maximum size of `sessions/<seat>/host.log` before trimming to its latest half.
+const MAX_HOST_LOG_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn append_bounded_log(
+    path: &std::path::Path,
+    line: &str,
+    max_bytes: u64,
+) -> std::io::Result<()> {
+    use std::{
+        fs::OpenOptions,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let clean: String = line
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let entry = format!("{} {}\n", util::now_rfc3339(), clean.trim());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(entry.as_bytes())?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    drop(file);
+    if max_bytes > 0
+        && len > max_bytes
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let keep = usize::try_from(max_bytes / 2).unwrap_or(512 * 1024);
+        let mut start = bytes.len().saturating_sub(keep);
+        if start > 0
+            && let Some(nl) = bytes[start..].iter().position(|&b| b == b'\n')
+        {
+            start = (start + nl + 1).min(bytes.len());
+        }
+        if let Some(dir) = path.parent()
+            && let Ok(mut tmp) = tempfile::Builder::new().prefix(".host-log-").tempfile_in(dir)
+        {
+            let _ = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+            if tmp.write_all(&bytes[start..]).is_ok() {
+                let _ = tmp.persist(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decouples descendant process-table scans in `supervise_tick` from the 50ms
+/// loop so native kernel queries run at most once per second while active and
+/// once every two seconds while idle (`DIR-074`).
+const DESCENDANT_POLL_ACTIVE: Duration = Duration::from_millis(1000);
+const DESCENDANT_POLL_IDLE: Duration = Duration::from_millis(2000);
+
+pub(crate) fn should_poll_descendants(
+    last_poll: Option<Instant>,
+    last_pid: i64,
+    runner_pid: i64,
+    active: bool,
+    now: Instant,
+) -> bool {
+    if runner_pid <= 1 {
+        return false;
+    }
+    let Some(prev) = last_poll else {
+        return true;
+    };
+    if last_pid != runner_pid {
+        return true;
+    }
+    let interval = if active {
+        DESCENDANT_POLL_ACTIVE
+    } else {
+        DESCENDANT_POLL_IDLE
+    };
+    now.saturating_duration_since(prev) >= interval
+}
 
 /// Observation a queued `unstuck:*` interactive item was derived from.
 #[derive(Clone)]
@@ -268,7 +361,9 @@ pub(crate) struct Host {
     pub wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     unstuck: Mutex<Engine>,
+    input_guard: Mutex<unstuck::InputGuardEngine>,
     startup_log: Mutex<StartupLog>,
+    host_log: Mutex<()>,
     quarantine_io: tokio::sync::Mutex<()>,
     self_token: Option<Zeroizing<String>>,
     self_ref: std::sync::Weak<Host>,
@@ -895,6 +990,7 @@ impl Host {
             }
         }
         let unstuck = Engine::new(cfg.unstuck_config.as_deref());
+        let input_guard = unstuck::InputGuardEngine::new(cfg.unstuck_config.as_deref());
         let (shutdown_tx, _) = watch::channel(false);
         let (interactive_gen_tx, _) = watch::channel(0u64);
         Ok(Arc::new_cyclic(|self_ref| Self {
@@ -913,12 +1009,63 @@ impl Host {
             wake: Notify::new(),
             shutdown_tx,
             unstuck: Mutex::new(unstuck),
+            input_guard: Mutex::new(input_guard),
             startup_log: Mutex::new(startup_log),
+            host_log: Mutex::new(()),
             quarantine_io: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
             cfg,
         }))
+    }
+
+    pub(crate) fn host_log_path(&self) -> PathBuf {
+        if !self.cfg.state_dir.as_os_str().is_empty() {
+            self.cfg.state_dir.join("host.log")
+        } else {
+            self.cfg.seat_dir().join("host.log")
+        }
+    }
+
+    /// Appends one single-line structured RFC 3339 record to `host.log` with
+    /// `0600` permissions, `O_NOFOLLOW`, and bounded 1 MiB rotation/trim.
+    pub(crate) fn append_host_log(&self, line: &str) {
+        let _guard = lock(&self.host_log);
+        let _ = append_bounded_log(&self.host_log_path(), line, MAX_HOST_LOG_BYTES);
+    }
+
+    /// Evaluates the hot-reloadable pre-submit `input_guard` before forwarding
+    /// `text` into the harness (`enqueue`/`send`, `WakeHooks`, `reminders`).
+    /// `block` rules refuse cleanly with a soft actionable notice; `warn` rules
+    /// log a structured warning to `host.log` and allow delivery.
+    pub(crate) fn check_input_guard(
+        &self,
+        source: &str,
+        text: &str,
+    ) -> Result<Option<unstuck::InputGuardMatch>, TransportError> {
+        let harness = self.harness();
+        let matched = lock(&self.input_guard).evaluate(&harness, text);
+        let Some(m) = matched else {
+            return Ok(None);
+        };
+        if m.action == unstuck::INPUT_GUARD_ACTION_BLOCK {
+            self.append_host_log(&format!(
+                "input_guard event=blocked source={source} rule={} message={}",
+                m.rule_id, m.message
+            ));
+            return Err(TransportError::coded(
+                "input_guard_blocked",
+                format!(
+                    "input_guard_blocked: {} ({source}): {}",
+                    m.rule_id, m.message
+                ),
+            ));
+        }
+        self.append_host_log(&format!(
+            "input_guard event=warn source={source} rule={} message={}",
+            m.rule_id, m.message
+        ));
+        Ok(Some(m))
     }
 
     pub(crate) fn refresh_startup_attachments(&self) {
@@ -2072,6 +2219,12 @@ impl Host {
         let state = self.snapshot();
         self.check_external(&state, features(&state).external_prompt)?;
         validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
+        let guard_text = if notice.prompt.is_empty() {
+            notice.reference.as_str()
+        } else {
+            notice.prompt.as_str()
+        };
+        self.check_input_guard("enqueue", guard_text)?;
         let waiters = self.has_waiters();
         if let Some(interactive) = self.interactive().filter(|_| !waiters)
             && notice.interrupt && !state.frozen {
@@ -2733,29 +2886,33 @@ impl Host {
         let mut last_error = String::new();
         let mut shutdown = self.shutdown_rx();
         let mut delivered = false;
-        for delay in std::iter::once(0).chain(HOOK_BACKOFF_MS) {
-            if delay > 0 {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(delay)) => {}
-                    () = util::until_true(&mut shutdown) => break,
+        if let Err(err) = self.check_input_guard(&format!("wake_hook:{}", hook.id), &message) {
+            last_error = err.to_string();
+        } else {
+            for delay in std::iter::once(0).chain(HOOK_BACKOFF_MS) {
+                if delay > 0 {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        () = util::until_true(&mut shutdown) => break,
+                    }
                 }
-            }
-            if self.lock().state.frozen {
-                last_error = "session_frozen".to_owned();
-                break;
-            }
-            attempts += 1;
-            match self.try_deliver_hook(&hook, event, &message).await {
-                Ok(()) => {
-                    delivered = true;
+                if self.lock().state.frozen {
+                    last_error = "session_frozen".to_owned();
                     break;
                 }
-                Err(code) => {
-                    let transient = HOOK_TRANSIENT.iter().any(|t| code.starts_with(t))
-                        || code.contains("EOF");
-                    last_error = code;
-                    if !transient {
+                attempts += 1;
+                match self.try_deliver_hook(&hook, event, &message).await {
+                    Ok(()) => {
+                        delivered = true;
                         break;
+                    }
+                    Err(code) => {
+                        let transient = HOOK_TRANSIENT.iter().any(|t| code.starts_with(t))
+                            || code.contains("EOF");
+                        last_error = code;
+                        if !transient {
+                            break;
+                        }
                     }
                 }
             }
@@ -2872,7 +3029,11 @@ impl Host {
             return;
         }
         let now = util::now_ms();
-        let routed = if self.interactive_active() || self.has_waiters() {
+        let routed = if let Err(err) =
+            self.check_input_guard(&format!("reminder:{}", r.id), &r.prompt)
+        {
+            Err(err)
+        } else if self.interactive_active() || self.has_waiters() {
             self.enqueue_interactive(&format!("reminder:{}", r.id), &r.prompt, false)
         } else {
             self.enqueue_reminder_record(r, now)
@@ -3301,11 +3462,43 @@ impl Host {
         }
         // Background descendant work (HS-SUP-001). Never inspect descendants of
         // the host's own PID (in-process nop runner sets runner_pid == self).
+        // Decoupled from the 50ms ticker: poll at >=1000ms active, >=2000ms idle.
         let runner_pid = self.workload_pid();
         let me = i64::from(std::process::id());
         let background = if runner_pid > 1 && runner_pid != me {
-            i64::try_from(util::descendant_pids(runner_pid).await.len()).unwrap_or(0)
+            let now = Instant::now();
+            let (should_poll, cached) = {
+                let inner = self.lock();
+                let s = &inner.state;
+                let active = inner.background > 0
+                    || s.input_state != Some(WireInputState::Idle)
+                    || !s.pending_interactive.is_empty()
+                    || s.records.iter().any(|r| r.state != WireRecordState::Applied);
+                (
+                    should_poll_descendants(
+                        inner.last_descendant_poll,
+                        inner.last_descendant_pid,
+                        runner_pid,
+                        active,
+                        now,
+                    ),
+                    inner.background,
+                )
+            };
+            if should_poll {
+                let count = i64::try_from(util::descendant_pids(runner_pid).await.len()).unwrap_or(0);
+                let mut inner = self.lock();
+                inner.last_descendant_poll = Some(Instant::now());
+                inner.last_descendant_pid = runner_pid;
+                inner.background = count;
+                count
+            } else {
+                cached
+            }
         } else {
+            let mut inner = self.lock();
+            inner.last_descendant_poll = None;
+            inner.last_descendant_pid = 0;
             0
         };
         if background == 0 && !self.interactive_active() {
@@ -4788,5 +4981,61 @@ mod tests {
             assert!(!resume_stopped_state(&mut s), "{name}");
             assert_eq!(s, before, "{name} must leave the state untouched");
         }
+    }
+
+    #[test]
+    fn descendant_poll_throttle_respects_active_and_idle_intervals() {
+        let t0 = Instant::now();
+        assert!(!should_poll_descendants(None, 0, 1, true, t0));
+        assert!(should_poll_descendants(None, 0, 42, false, t0));
+        // PID change forces immediate refresh.
+        assert!(should_poll_descendants(Some(t0), 42, 43, false, t0));
+        // Active interval >= 1000ms.
+        assert!(!should_poll_descendants(
+            Some(t0),
+            42,
+            42,
+            true,
+            t0 + Duration::from_millis(999)
+        ));
+        assert!(should_poll_descendants(
+            Some(t0),
+            42,
+            42,
+            true,
+            t0 + Duration::from_millis(1000)
+        ));
+        // Idle interval >= 2000ms.
+        assert!(!should_poll_descendants(
+            Some(t0),
+            42,
+            42,
+            false,
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(should_poll_descendants(
+            Some(t0),
+            42,
+            42,
+            false,
+            t0 + Duration::from_millis(2000)
+        ));
+    }
+
+    #[test]
+    fn append_bounded_log_enforces_0600_and_caps_size() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("host.log");
+        for i in 0..40 {
+            append_bounded_log(&path, &format!("attach event=test idx={i}\ninjected"), 512)?;
+        }
+        let meta = std::fs::metadata(&path)?;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(meta.len() <= 512, "log exceeded cap: {}", meta.len());
+        let text = std::fs::read_to_string(&path)?;
+        assert!(text.contains("idx=39 injected"));
+        assert!(!text.contains("\ninjected"));
+        Ok(())
     }
 }

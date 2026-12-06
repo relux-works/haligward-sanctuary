@@ -14,63 +14,67 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    Ground,
+    Start,
+    Inter,
+    Csi,
+    Osc,
+    String,
+    StringEsc {
+        osc: bool,
+    },
+}
+
 #[derive(Default, Debug)]
 struct EscapeScanner {
-    state: u8,
+    state: EscapeState,
     csi: Vec<u8>,
 }
 impl EscapeScanner {
     // Recognize CSI only outside OSC/DCS/APC/PM/SOS strings. The payload of a
     // terminal title must never be interpreted as a DEC mode change.
     fn feed(&mut self, b: u8) -> Option<Vec<u8>> {
-        match self.state {
-            0 => {
-                if b == 0x1b {
-                    self.state = 1;
-                }
-            }
-            1 => match b {
-                b'[' => {
-                    self.state = 2;
-                    self.csi = b"\x1b[".to_vec();
-                }
-                b']' | b'P' | b'_' | b'^' | b'X' => self.state = 3,
-                0x1b => (),
-                _ => self.state = 0,
+        use EscapeState::*;
+
+        self.state = match (self.state, b) {
+            (_, 0x18 | 0x1a) => Ground,
+            (Osc | StringEsc { osc: true }, 0x07) | (StringEsc { .. }, b'\\') => Ground,
+            (Osc | String, 0x1b) => StringEsc {
+                osc: self.state == Osc,
             },
-            2 => {
-                if self.csi.len() < 1024 {
+            (StringEsc { osc }, 0x1b) => StringEsc { osc },
+            (StringEsc { osc: true }, _) => Osc,
+            (StringEsc { osc: false }, _) => String,
+            (Osc | String, _) => self.state,
+            (_, 0x1b) => Start,
+            (Start, b'[') => {
+                self.csi = b"\x1b[".to_vec();
+                Csi
+            }
+            (Start, b']') => Osc,
+            (Start, b'P' | b'_' | b'^' | b'X') => String,
+            (Start | Inter, 0x20..=0x2f) => Inter,
+            (Csi, _) => {
+                let fits = self.csi.len() < 1024;
+                if fits {
                     self.csi.push(b);
-                } else {
-                    self.state = 0;
-                    self.csi.clear();
-                    return None;
                 }
                 if (0x40..=0x7e).contains(&b) {
-                    self.state = 0;
-                    return Some(std::mem::take(&mut self.csi));
-                }
-                if b == 0x1b {
-                    self.state = 1;
-                    self.csi.clear();
-                }
-            }
-            3 => match b {
-                7 => self.state = 0,
-                0x1b => self.state = 4,
-                _ => (),
-            },
-            4 => {
-                self.state = if b == b'\\' {
-                    0
-                } else if b == 0x1b {
-                    4
+                    self.state = Ground;
+                    if fits {
+                        return Some(std::mem::take(&mut self.csi));
+                    }
+                    Ground
                 } else {
-                    3
+                    Csi
                 }
             }
-            _ => self.state = 0,
-        }
+            (_, 0x00..=0x1f | 0x7f) => self.state,
+            _ => Ground,
+        };
         None
     }
 }
@@ -109,7 +113,7 @@ impl ScrollModeFilter {
         for &b in input {
             let previous = self.scanner.state;
             let csi = self.scanner.feed(b);
-            if previous == 0 && b == 0x1b || !self.pending.is_empty() {
+            if previous == EscapeState::Ground && b == 0x1b || !self.pending.is_empty() {
                 self.pending.push(b);
             } else {
                 out.push(b);
@@ -150,7 +154,7 @@ impl ScrollModeFilter {
                 } else {
                     out.append(&mut self.pending);
                 }
-            } else if (self.scanner.state != 1 && self.scanner.state != 2)
+            } else if !matches!(self.scanner.state, EscapeState::Start | EscapeState::Csi)
                 || self.pending.len() > 1024
             {
                 out.append(&mut self.pending);
@@ -162,7 +166,7 @@ impl ScrollModeFilter {
         std::mem::take(&mut self.pending)
     }
     pub fn is_at_ground(&self) -> bool {
-        self.scanner.state == 0 && self.pending.is_empty()
+        self.scanner.state == EscapeState::Ground && self.pending.is_empty()
     }
 }
 
@@ -243,6 +247,229 @@ impl DetachFilter {
     }
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const MAX_PASTE_BYTES: usize = 256 * 1024;
+const MAX_SHADOW_LINE_BYTES: usize = 8 * 1024;
+const ESC_FLUSH_DELAY: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GuardState {
+    #[default]
+    Ground,
+    MatchingPasteStart,
+    SkippingCsi,
+    InPaste,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct GuardFilterOutput {
+    pub forward: Vec<u8>,
+    pub warnings: Vec<String>,
+}
+
+/// Interactive `attach` pre-submit `input_guard` (`DIR-074`):
+/// - Intercepts bracketed pastes (`\x1b[200~...\x1b[201~`) before forwarding
+///   to the harness (`block` drops + soft warning; `warn` warns + forwards).
+/// - Maintains a shadow line buffer with zero keystroke mutation; resets
+///   cleanly on nav/CSI/ctrl keys; when `double_enter_hold = true`, holds the
+///   first matching Enter with a 1-line warning and lets the second Enter
+///   within the hold window (default 5s) pass through unmodified.
+pub(crate) struct AttachInputGuard {
+    engine: sanctuary_transport::InputGuardEngine,
+    harness: String,
+    state: GuardState,
+    esc_buf: Vec<u8>,
+    esc_since: Option<Instant>,
+    paste_buf: Vec<u8>,
+    shadow: Vec<u8>,
+    held: Option<(String, Instant)>,
+}
+
+impl AttachInputGuard {
+    pub(crate) fn new(config_path: Option<&std::path::Path>, harness: impl Into<String>) -> Self {
+        Self {
+            engine: sanctuary_transport::InputGuardEngine::new(config_path),
+            harness: harness.into(),
+            state: GuardState::Ground,
+            esc_buf: Vec::new(),
+            esc_since: None,
+            paste_buf: Vec::new(),
+            shadow: Vec::new(),
+            held: None,
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.esc_since.map(|since| since + ESC_FLUSH_DELAY)
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<u8> {
+        if self
+            .next_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.flush_esc()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn flush_esc(&mut self) -> Vec<u8> {
+        self.esc_since = None;
+        if self.state == GuardState::MatchingPasteStart && !self.esc_buf.is_empty() {
+            self.state = GuardState::Ground;
+            self.shadow.clear();
+            self.held = None;
+            std::mem::take(&mut self.esc_buf)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.shadow.clear();
+        self.held = None;
+    }
+
+    fn pop_utf8_char(&mut self) {
+        while let Some(b) = self.shadow.pop() {
+            if (b & 0xc0) != 0x80 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn filter(&mut self, input: &[u8], now: Instant) -> GuardFilterOutput {
+        let mut out = GuardFilterOutput::default();
+        for &b in input {
+            match self.state {
+                GuardState::InPaste => {
+                    self.paste_buf.push(b);
+                    if self.paste_buf.ends_with(PASTE_END) {
+                        let body_len = self.paste_buf.len().saturating_sub(PASTE_END.len());
+                        let body = self.paste_buf[..body_len].to_vec();
+                        self.paste_buf.clear();
+                        self.state = GuardState::Ground;
+                        let text = String::from_utf8_lossy(&body);
+                        match self.engine.evaluate(&self.harness, &text) {
+                            Some(m) if m.action == sanctuary_transport::INPUT_GUARD_ACTION_BLOCK => {
+                                self.reset_line();
+                                out.warnings.push(format!(
+                                    "[haligward-sanctuary] input_guard blocked paste ({}): {}",
+                                    m.rule_id, m.message
+                                ));
+                            }
+                            matched => {
+                                if let Some(m) = matched {
+                                    out.warnings.push(format!(
+                                        "[haligward-sanctuary] input_guard warning on paste ({}): {}",
+                                        m.rule_id, m.message
+                                    ));
+                                }
+                                out.forward.extend_from_slice(PASTE_START);
+                                out.forward.extend_from_slice(&body);
+                                out.forward.extend_from_slice(PASTE_END);
+                                self.held = None;
+                                if !body.contains(&b'\r')
+                                    && !body.contains(&b'\n')
+                                    && self.shadow.len() + body.len() <= MAX_SHADOW_LINE_BYTES
+                                {
+                                    self.shadow.extend_from_slice(&body);
+                                } else {
+                                    self.shadow.clear();
+                                }
+                            }
+                        }
+                    } else if self.paste_buf.len() >= MAX_PASTE_BYTES {
+                        out.forward.extend_from_slice(PASTE_START);
+                        out.forward.append(&mut self.paste_buf);
+                        self.state = GuardState::Ground;
+                        self.reset_line();
+                    }
+                }
+                GuardState::MatchingPasteStart => {
+                    self.esc_buf.push(b);
+                    if PASTE_START.starts_with(&self.esc_buf) {
+                        if self.esc_buf == PASTE_START {
+                            self.esc_buf.clear();
+                            self.esc_since = None;
+                            self.paste_buf.clear();
+                            self.state = GuardState::InPaste;
+                        }
+                    } else {
+                        let is_incomplete_csi = self.esc_buf.starts_with(b"\x1b[")
+                            && !(0x40..=0x7e).contains(&b)
+                            && !matches!(b, 0x18 | 0x1a | 0x1b);
+                        out.forward.append(&mut self.esc_buf);
+                        self.esc_since = None;
+                        self.reset_line();
+                        self.state = if is_incomplete_csi {
+                            GuardState::SkippingCsi
+                        } else {
+                            GuardState::Ground
+                        };
+                    }
+                }
+                GuardState::SkippingCsi => {
+                    out.forward.push(b);
+                    self.reset_line();
+                    if (0x40..=0x7e).contains(&b) || matches!(b, 0x18 | 0x1a | 0x1b) {
+                        self.state = GuardState::Ground;
+                    }
+                }
+                GuardState::Ground => {
+                    if b == 0x1b {
+                        self.esc_buf.clear();
+                        self.esc_buf.push(b);
+                        self.esc_since = Some(now);
+                        self.state = GuardState::MatchingPasteStart;
+                    } else if matches!(b, b'\r' | b'\n') {
+                        let line = String::from_utf8_lossy(&self.shadow).into_owned();
+                        let (hold_enabled, hold_window) = self.engine.double_enter_hold();
+                        if hold_enabled
+                            && !line.trim().is_empty()
+                            && let Some(m) = self.engine.evaluate(&self.harness, &line)
+                        {
+                            let confirmed = self.held.as_ref().is_some_and(|(prev, at)| {
+                                *prev == line && now.saturating_duration_since(*at) <= hold_window
+                            });
+                            if confirmed {
+                                self.reset_line();
+                                out.forward.push(b);
+                            } else {
+                                self.held = Some((line, now));
+                                let secs = hold_window.as_secs().max(1);
+                                out.warnings.push(format!(
+                                    "[haligward-sanctuary] input_guard hold ({}): {} — press Enter again within {secs}s to submit, or edit/Ctrl-C to cancel.",
+                                    m.rule_id, m.message
+                                ));
+                            }
+                        } else {
+                            self.reset_line();
+                            out.forward.push(b);
+                        }
+                    } else if matches!(b, 0x7f | 0x08) {
+                        out.forward.push(b);
+                        self.pop_utf8_char();
+                        self.held = None;
+                    } else if b < 0x20 {
+                        out.forward.push(b);
+                        self.reset_line();
+                    } else {
+                        out.forward.push(b);
+                        self.held = None;
+                        if self.shadow.len() < MAX_SHADOW_LINE_BYTES {
+                            self.shadow.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Time is supplied by the caller, making frame/hold deadlines deterministic
 /// in tests. A timer flush is required even when the remote sends no more data.
 #[derive(Default)]
@@ -252,30 +479,82 @@ pub struct OutputCoalescer {
     in_sync: bool,
     since: Option<Instant>,
     last_flush: Option<Instant>,
+    attach_burst: bool,
+    attach_quiet_deadline: Option<Instant>,
+    wrap_sync_burst: bool,
+    batch_chunks: usize,
+    batch_saw_sync: bool,
+    batch_started_at_ground: bool,
+    utf8_remaining: u8,
 }
+
+const ATTACH_BATCH_BYTES: usize = 256 * 1024;
+const FRAME_WINDOW: Duration = Duration::from_millis(16);
+const ATTACH_HOLD_MAX: Duration = Duration::from_millis(32);
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
 impl OutputCoalescer {
+    pub fn for_attach(wrap_sync_burst: bool) -> Self {
+        Self {
+            attach_burst: true,
+            wrap_sync_burst,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, input: &[u8], now: Instant) -> Vec<u8> {
+        self.push_batch(input, 1, now)
+    }
+
+    fn push_batch(&mut self, input: &[u8], chunks: usize, now: Instant) -> Vec<u8> {
         if input.is_empty() {
             return Vec::new();
         }
+        if self.pending.is_empty() {
+            self.batch_started_at_ground = self.is_at_ground();
+        }
         self.since.get_or_insert(now);
         self.pending.extend_from_slice(input);
+        self.batch_chunks += chunks;
+        self.batch_saw_sync |= self.in_sync;
+        let mut sync_closed = false;
         for &b in input {
+            if self.wrap_sync_burst {
+                self.utf8_remaining = match b {
+                    0x80..=0xbf => self.utf8_remaining.saturating_sub(1),
+                    0xc2..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf4 => 3,
+                    _ => 0,
+                };
+            }
             if let Some(csi) = self.scanner.feed(b)
                 && let Some((params, last)) = private_modes(&csi)
                 && params
                     .split(|b| *b == b';')
                     .any(|p| mode_number(p) == Some(2026))
             {
+                self.batch_saw_sync = true;
                 self.in_sync = last == b'h';
+                sync_closed |= !self.in_sync;
             }
         }
-        let cap = if self.in_sync { 256 * 1024 } else { 64 * 1024 };
-        let leading = !self.in_sync
-            && self.scanner.state == 0
-            && self.last_flush.is_none_or(|last| {
-                now.saturating_duration_since(last) >= Duration::from_millis(16)
-            });
+        if self.attach_burst {
+            self.attach_quiet_deadline = Some(now + FRAME_WINDOW);
+        }
+        let cap = if self.attach_burst || self.in_sync {
+            ATTACH_BATCH_BYTES
+        } else {
+            64 * 1024
+        };
+        let leading = self.is_at_ground()
+            && if self.attach_burst {
+                sync_closed
+            } else {
+                self.last_flush
+                    .is_none_or(|last| now.saturating_duration_since(last) >= FRAME_WINDOW)
+            };
         if leading || self.pending.len() >= cap {
             self.flush(now)
         } else {
@@ -283,11 +562,7 @@ impl OutputCoalescer {
         }
     }
     pub fn tick(&mut self, now: Instant) -> Vec<u8> {
-        let delay = Duration::from_millis(if self.in_sync { 48 } else { 16 });
-        if self
-            .since
-            .is_some_and(|since| now.saturating_duration_since(since) >= delay)
-        {
+        if self.next_deadline().is_some_and(|deadline| now >= deadline) {
             self.flush(now)
         } else {
             Vec::new()
@@ -295,19 +570,51 @@ impl OutputCoalescer {
     }
     pub fn next_deadline(&self) -> Option<Instant> {
         let since = self.since?;
-        let delay = Duration::from_millis(if self.in_sync { 48 } else { 16 });
-        Some(since + delay)
+        if self.attach_burst {
+            let max = since + ATTACH_HOLD_MAX;
+            return Some(if self.in_sync {
+                max
+            } else {
+                self.attach_quiet_deadline.unwrap_or(max).min(max)
+            });
+        }
+        Some(
+            since
+                + if self.in_sync {
+                    Duration::from_millis(48)
+                } else {
+                    FRAME_WINDOW
+                },
+        )
     }
     pub fn flush(&mut self, now: Instant) -> Vec<u8> {
         if self.pending.is_empty() {
             return Vec::new();
         }
+        let wrap = self.wrap_sync_burst
+            && self.batch_started_at_ground
+            && self.is_at_ground()
+            && self.pending.len() >= 64
+            && (self.attach_burst || self.batch_chunks > 1)
+            && !self.batch_saw_sync;
         self.since = None;
-        self.last_flush = Some(now);
-        std::mem::take(&mut self.pending)
+        self.last_flush = (!std::mem::take(&mut self.attach_burst)).then_some(now);
+        self.attach_quiet_deadline = None;
+        self.batch_chunks = 0;
+        self.batch_saw_sync = false;
+        let data = std::mem::take(&mut self.pending);
+        if wrap {
+            [SYNC_BEGIN, &data, SYNC_END].concat()
+        } else {
+            data
+        }
     }
     pub fn is_at_ground(&self) -> bool {
-        self.scanner.state == 0 && !self.in_sync
+        self.scanner.state == EscapeState::Ground && !self.in_sync && self.utf8_remaining == 0
+    }
+
+    fn can_emit_status(&self) -> bool {
+        self.is_at_ground() && (!self.attach_burst || self.pending.is_empty())
     }
 }
 
@@ -348,10 +655,10 @@ impl RawTerminal {
 }
 impl Drop for RawTerminal {
     fn drop(&mut self) {
-        if self.raw.is_some() {
-            let _ = std::io::stdout().write_all(b"\x1b[?2026l");
+        if self.raw.is_some() && std::io::stdout().is_terminal() {
+            let _ = output(b"\x1b[?2026l\x1b[r\x1b[?25h");
             if self.passthrough {
-                let _ = std::io::stdout().write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1007l\x1b[?1015l\x1b[?1016l\x1b[?1049l");
+                let _ = output(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1007l\x1b[?1015l\x1b[?1016l\x1b[?1049l");
             }
         }
         // raw's Drop restores the exact saved attributes, also on error paths.
@@ -823,24 +1130,75 @@ impl Drop for Osc7501Emitter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachExitReason {
+    Detached,
+    RemoteExit,
+    RemoteDetach,
+    RemoteEof,
+    Signal(&'static str),
+}
+
+pub(crate) fn format_attach_disconnect(
+    execution: &str,
+    outcome: &Result<AttachExitReason>,
+) -> String {
+    match outcome {
+        Ok(AttachExitReason::Detached) => {
+            format!("[haligward-sanctuary] Detached from {execution} (session still running).")
+        }
+        Ok(AttachExitReason::RemoteExit) => format!(
+            "[haligward-sanctuary] Attach disconnected from {execution}: session exited or host shut down (exit)."
+        ),
+        Ok(AttachExitReason::RemoteDetach) => format!(
+            "[haligward-sanctuary] Attach disconnected from {execution}: host detached session (detach)."
+        ),
+        Ok(AttachExitReason::RemoteEof) => format!(
+            "[haligward-sanctuary] Attach disconnected from {execution}: host closed attach stream (eof)."
+        ),
+        Ok(AttachExitReason::Signal(sig)) => format!(
+            "[haligward-sanctuary] Attach disconnected from {execution}: terminated by {sig}."
+        ),
+        Err(err) => {
+            format!("[haligward-sanctuary] Attach disconnected from {execution}: {err}")
+        }
+    }
+}
+
+fn attach_harness(state: &sanctuary_wire::State) -> String {
+    let vendor = state.selection.vendor.trim();
+    if !vendor.is_empty() && !vendor.eq_ignore_ascii_case("default") {
+        vendor.to_owned()
+    } else if !state.adapter.trim().is_empty() {
+        state.adapter.trim().to_owned()
+    } else {
+        "*".to_owned()
+    }
+}
+
 pub async fn attach(
     client: &ControlClient,
     execution: &str,
     mode: WireScrollMode,
     chord: &str,
     osc_mode: Osc7501Mode,
+    unstuck_config: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut detach = DetachFilter::new(chord)?;
     let (rows, cols) = size();
+    let mut last_size = (rows, cols);
     let (response, stream) = client.attach_stream(execution, rows, cols).await?;
     if response.code != "ok" {
         return Err(CliError::runtime(response.code));
     }
+    let mut input_guard = AttachInputGuard::new(unstuck_config, attach_harness(&response.state));
     let mut winch = signal(SignalKind::window_change())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let _raw = RawTerminal::enter(mode == WireScrollMode::Passthrough)?;
+    eprintln!("[haligward-sanctuary] Attached to {execution} (backend=native, detach={chord})");
+    let raw = RawTerminal::enter(mode == WireScrollMode::Passthrough)?;
+    let stdout_is_tty = std::io::stdout().is_terminal();
     let mut osc = Osc7501Emitter::for_stdout(osc_mode);
     osc.emit_state(&response.state)?;
     // Poll a private file handle in a cancellable reader thread. Tokio's
@@ -848,7 +1206,7 @@ pub async fn attach(
     // cannot cancel its blocking read on remote EOF.
     let (mut input, _reader) = InputReader::start()?;
     let (mut stream, mut reader) = stream.into_split();
-    let (frames_tx, mut frames) = tokio::sync::mpsc::channel(16);
+    let (frames_tx, mut frames) = tokio::sync::mpsc::channel(256);
     let reader_task = tokio::spawn(async move {
         loop {
             let frame = reader.recv_frame().await;
@@ -858,18 +1216,15 @@ pub async fn attach(
             }
         }
     });
-    eprintln!("[haligward-sanctuary] Attached to {execution} (backend=native, detach={chord})");
     let mut osc_strip = sanctuary_wire::Osc7501StripFilter::new();
     let mut scroll = ScrollModeFilter::new(mode);
-    let mut coalescer = OutputCoalescer::default();
-    let mut status_interval = tokio::time::interval(Duration::from_secs(1));
-    status_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip the immediate T=0 tick (initial state was just emitted).
-    status_interval.tick().await;
+    let mut coalescer = OutputCoalescer::for_attach(stdout_is_tty);
+    let mut pending_frame = None;
     let mut status_task: Option<tokio::task::JoinHandle<Option<sanctuary_wire::State>>> = None;
-    let mut last_refresh_spawn: Option<Instant> = None;
     let mut pending_osc_state: Option<sanctuary_wire::State> = None;
-    const OSC_MIN_REFRESH: Duration = Duration::from_millis(100);
+    const OSC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    const OSC_REFRESH_DELAY: Duration = Duration::from_millis(100);
+    let mut refresh_at = Instant::now() + OSC_POLL_INTERVAL;
     let spawn_status_refresh = |client: &ControlClient| {
         let c = client.clone();
         tokio::spawn(async move {
@@ -883,7 +1238,7 @@ pub async fn attach(
             }
         })
     };
-    let result: Result<()> = async {
+    let outcome: Result<AttachExitReason> = async {
         loop {
             let flush_deadline = coalescer.next_deadline();
             let flush_sleep = async {
@@ -895,10 +1250,10 @@ pub async fn attach(
                     None => std::future::pending().await,
                 }
             };
-            let osc_enabled = osc.enabled();
+            let can_refresh = osc.enabled() && status_task.is_none();
             let osc_tick = async {
-                if osc_enabled {
-                    status_interval.tick().await;
+                if can_refresh {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(refresh_at)).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -909,32 +1264,61 @@ pub async fn attach(
                     None => std::future::pending().await,
                 }
             };
+            let guard_deadline = input_guard.next_deadline();
+            let guard_sleep = async {
+                match guard_deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        deadline
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
-                frame = frames.recv() => match frame.transpose()?.flatten() {
-                    None => break,
+                frame = async {
+                    match pending_frame.take() {
+                        Some(frame) => Some(frame),
+                        None => frames.recv().await,
+                    }
+                } => match frame.transpose()?.flatten() {
+                    None => break Ok(AttachExitReason::RemoteEof),
                     Some(frame) => match frame.kind.as_str() {
-                        "exit" => break,
+                        "exit" => break Ok(AttachExitReason::RemoteExit),
+                        "detach" => break Ok(AttachExitReason::RemoteDetach),
                         "output" => {
+                            let mut data = frame.data.0.unwrap_or_default();
+                            let mut chunks = 1;
+                            while data.len() < ATTACH_BATCH_BYTES {
+                                match frames.try_recv() {
+                                    Ok(Ok(Some(next))) if next.kind == "output"
+                                        && next.data.len() <= ATTACH_BATCH_BYTES - data.len() =>
+                                    {
+                                        chunks += usize::from(!next.data.is_empty());
+                                        data.extend_from_slice(&next.data);
+                                    }
+                                    Ok(next) => {
+                                        pending_frame = Some(next);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                             // Sanctuary is the child's terminal: ALWAYS strip child
                             // OSC 7501 frames in all modes (`auto`, `on`, `off`) so
                             // non-TTY/off never leak escapes, scrollback replay never
                             // triggers duplicate capability replies, and child badges
                             // never overwrite `app=sanctuary`.
-                            let (filtered, stripped) = osc_strip.filter(&frame.data);
-                            if stripped > 0
-                                && osc.enabled()
-                                && status_task.is_none()
-                                && last_refresh_spawn.is_none_or(|t| t.elapsed() >= OSC_MIN_REFRESH)
-                            {
-                                last_refresh_spawn = Some(Instant::now());
-                                status_task = Some(spawn_status_refresh(client));
+                            let (filtered, stripped) = osc_strip.filter(&data);
+                            if stripped > 0 && osc.enabled() {
+                                // The host can forward output before applying its OSC report.
+                                refresh_at = refresh_at.min(Instant::now() + OSC_REFRESH_DELAY);
                             }
                             if !filtered.is_empty() {
-                                output(&coalescer.push(&scroll.filter(&filtered), Instant::now()))?;
+                                output(&coalescer.push_batch(&scroll.filter(&filtered), chunks, Instant::now()))?;
                             }
                             if osc_strip.is_at_ground()
                                 && scroll.is_at_ground()
-                                && coalescer.is_at_ground()
+                                && coalescer.can_emit_status()
                                 && let Some(st) = pending_osc_state.take()
                             {
                                 output(&coalescer.flush(Instant::now()))?;
@@ -950,38 +1334,69 @@ pub async fn attach(
                         Some(Err(error)) => return Err(error.into()),
                         Some(Ok(bytes)) => detach.filter(&bytes),
                     };
-                    if !data.is_empty() { stream.send_frame(&AttachFrame { kind: "input".into(), data: data.into(), ..Default::default() }).await?; }
-                    if done { stream.send_frame(&AttachFrame { kind: "detach".into(), ..Default::default() }).await?; eprintln!("[haligward-sanctuary] Detached from {execution} (session still running)."); break; }
+                    let mut guarded = input_guard.filter(&data, Instant::now());
+                    if done {
+                        guarded.forward.extend(input_guard.flush_esc());
+                    }
+                    for warning in &guarded.warnings {
+                        let _ = std::io::stderr().write_all(format!("\r\n{warning}\r\n").as_bytes());
+                        let _ = std::io::stderr().flush();
+                    }
+                    if !guarded.forward.is_empty() {
+                        stream.send_frame(&AttachFrame { kind: "input".into(), data: guarded.forward.into(), ..Default::default() }).await?;
+                    }
+                    if done {
+                        let _ = stream.send_frame(&AttachFrame { kind: "detach".into(), ..Default::default() }).await;
+                        // Briefly wait for the host's detach ACK so a subsequent immediate
+                        // re-attach never races with server-side AttachGuard teardown.
+                        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                            while let Some(Ok(Some(f))) = frames.recv().await {
+                                if f.kind == "detach" || f.kind == "exit" {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                        break Ok(AttachExitReason::Detached);
+                    }
+                },
+                deadline = guard_sleep => {
+                    let esc = input_guard.tick(Instant::now().max(deadline));
+                    if !esc.is_empty() {
+                        stream.send_frame(&AttachFrame { kind: "input".into(), data: esc.into(), ..Default::default() }).await?;
+                    }
                 },
                 _ = winch.recv() => {
-                    let (rows,cols) = size();
-                    stream.send_frame(&AttachFrame { kind: "resize".into(), rows, cols, ..Default::default() }).await?;
+                    let next = size();
+                    if next != last_size {
+                        let (rows, cols) = next;
+                        stream.send_frame(&AttachFrame { kind: "resize".into(), rows, cols, ..Default::default() }).await?;
+                        last_size = next;
+                    }
                 },
-                _ = term.recv() => break,
-                _ = hup.recv() => break,
-                _ = interrupt.recv() => break,
+                _ = term.recv() => break Ok(AttachExitReason::Signal("SIGTERM")),
+                _ = hup.recv() => break Ok(AttachExitReason::Signal("SIGHUP")),
+                _ = interrupt.recv() => break Ok(AttachExitReason::Signal("SIGINT")),
                 deadline = flush_sleep => {
                     output(&coalescer.tick(Instant::now().max(deadline)))?;
                     if osc_strip.is_at_ground()
                         && scroll.is_at_ground()
-                        && coalescer.is_at_ground()
+                        && coalescer.can_emit_status()
                         && let Some(st) = pending_osc_state.take()
                     {
                         osc.emit_state(&st)?;
                     }
                 },
                 () = osc_tick => {
-                    if status_task.is_none() {
-                        last_refresh_spawn = Some(Instant::now());
-                        status_task = Some(spawn_status_refresh(client));
-                    }
+                    refresh_at = Instant::now() + OSC_POLL_INTERVAL;
+                    status_task = Some(spawn_status_refresh(client));
                 },
                 refreshed = status_done => {
                     status_task = None;
                     if let Some(st) = refreshed {
                         if osc_strip.is_at_ground()
                             && scroll.is_at_ground()
-                            && coalescer.is_at_ground()
+                            && coalescer.can_emit_status()
                         {
                             output(&coalescer.flush(Instant::now()))?;
                             osc.emit_state(&st)?;
@@ -994,7 +1409,6 @@ pub async fn attach(
                 },
             }
         }
-        Ok(())
     }.await;
     reader_task.abort();
     if let Some(handle) = status_task.take() {
@@ -1004,17 +1418,21 @@ pub async fn attach(
     // before restoring raw terminal state (`Drop` also guarantees clear).
     let tail = osc_strip.flush();
     if !tail.is_empty() {
-        output(&coalescer.push(&scroll.filter(&tail), Instant::now()))?;
+        let _ = output(&coalescer.push(&scroll.filter(&tail), Instant::now()));
     }
-    output(&coalescer.push(&scroll.flush(), Instant::now()))?;
-    output(&coalescer.flush(Instant::now()))?;
+    let _ = output(&coalescer.push(&scroll.flush(), Instant::now()));
+    let _ = output(&coalescer.flush(Instant::now()));
     // If child output ended mid-escape/DCS/DEC-2026, cancel the unterminated
     // sequence with CAN (0x18) so the outer terminal cannot swallow state=clear.
-    if osc.enabled() && (!coalescer.is_at_ground() || !scroll.is_at_ground()) {
+    if (stdout_is_tty || osc.enabled()) && (!coalescer.is_at_ground() || !scroll.is_at_ground()) {
         let _ = output(b"\x18");
     }
     osc.clear_now();
-    result
+    // Restore cooked terminal mode BEFORE printing disconnect diagnostics so
+    // stderr starts cleanly at column 0 without raw-mode staircase rendering.
+    drop(raw);
+    eprintln!("{}", format_attach_disconnect(execution, &outcome));
+    outcome.map(|_| ())
 }
 
 #[cfg(test)]
@@ -1338,5 +1756,131 @@ mod tests {
         assert!(!c.is_at_ground(), "active DEC 2026 sync must not report ground");
         let _ = c.push(b"\x1b[?2026l", t0 + Duration::from_millis(3));
         assert!(c.is_at_ground(), "ended DEC 2026 sync must restore ground");
+    }
+
+    #[test]
+    fn format_attach_disconnect_explains_every_exit_reason() {
+        assert!(
+            format_attach_disconnect("seat-a", &Ok(AttachExitReason::Detached))
+                .contains("Detached from seat-a")
+        );
+        assert!(
+            format_attach_disconnect("seat-a", &Ok(AttachExitReason::RemoteEof))
+                .contains("(eof)")
+        );
+        assert!(
+            format_attach_disconnect("seat-a", &Ok(AttachExitReason::RemoteExit))
+                .contains("(exit)")
+        );
+        assert!(
+            format_attach_disconnect("seat-a", &Ok(AttachExitReason::RemoteDetach))
+                .contains("(detach)")
+        );
+        assert!(
+            format_attach_disconnect("seat-a", &Ok(AttachExitReason::Signal("SIGTERM")))
+                .contains("SIGTERM")
+        );
+        assert!(
+            format_attach_disconnect("seat-a", &Err(CliError::runtime("broken_pipe")))
+                .contains("broken_pipe")
+        );
+    }
+
+    #[test]
+    fn attach_input_guard_blocks_or_warns_bracketed_pastes_and_holds_double_enter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = dir.path().join("unstuck.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[input_guard]
+enabled = true
+double_enter_hold = true
+hold_window_ms = 5000
+
+[[input_guard.rules]]
+id = "block-toxic"
+harness = "*"
+match = "(?i)toxic-phrase"
+action = "block"
+message = "Rephrase before submitting."
+
+[[input_guard.rules]]
+id = "warn-caution"
+harness = "*"
+match = "(?i)caution-phrase"
+action = "warn"
+message = "Verify wording."
+"#,
+        )?;
+        let mut guard = AttachInputGuard::new(Some(&cfg), "codex");
+        let t0 = Instant::now();
+
+        // 1. Blocked bracketed paste split byte-by-byte is dropped completely.
+        let blocked_paste = b"\x1b[200~please check toxic-phrase here\x1b[201~";
+        let mut forwarded = Vec::new();
+        let mut warnings = Vec::new();
+        for &byte in blocked_paste {
+            let out = guard.filter(&[byte], t0);
+            forwarded.extend(out.forward);
+            warnings.extend(out.warnings);
+        }
+        assert!(forwarded.is_empty(), "blocked paste must not forward: {forwarded:?}");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("block-toxic"));
+        assert!(warnings[0].contains("Rephrase before submitting."));
+
+        // 2. Warn bracketed paste emits warning and forwards exact unmodified bytes.
+        let warn_paste = b"\x1b[200~check caution-phrase now\x1b[201~";
+        let out = guard.filter(warn_paste, t0);
+        assert_eq!(out.forward, warn_paste);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("warn-caution"));
+
+        // 3. Clean bracketed paste passes unmodified with no warnings.
+        let clean_paste = b"\x1b[200~safe prompt text\x1b[201~";
+        let out = guard.filter(clean_paste, t0);
+        assert_eq!(out.forward, clean_paste);
+        assert!(out.warnings.is_empty());
+
+        // 4. Interactive shadow line: zero keystroke mutation, first Enter holds CR,
+        //    second Enter within 5s passes CR through.
+        let _ = guard.filter(b"\x03", t0); // Ctrl-C resets shadow
+        let typed = guard.filter(b"run toxic-phrase", t0);
+        assert_eq!(typed.forward, b"run toxic-phrase");
+        assert!(typed.warnings.is_empty());
+
+        let first_enter = guard.filter(b"\r", t0 + Duration::from_millis(10));
+        assert!(first_enter.forward.is_empty(), "first Enter must be held");
+        assert_eq!(first_enter.warnings.len(), 1);
+        assert!(first_enter.warnings[0].contains("input_guard hold (block-toxic)"));
+
+        let second_enter = guard.filter(b"\r", t0 + Duration::from_secs(4));
+        assert_eq!(second_enter.forward, b"\r", "second Enter within 5s must pass through");
+        assert!(second_enter.warnings.is_empty());
+
+        // 5. Expired (>5s) second Enter re-holds CR; Ctrl-C / CSI nav resets cleanly.
+        let _ = guard.filter(b"run toxic-phrase", t0 + Duration::from_secs(10));
+        assert!(guard.filter(b"\r", t0 + Duration::from_secs(10)).forward.is_empty());
+        let expired = guard.filter(b"\r", t0 + Duration::from_secs(16));
+        assert!(expired.forward.is_empty(), "Enter after 5s window must re-hold");
+
+        // CSI navigation (\x1b[1;5D) resets shadow + hold with zero keystroke mutation.
+        let nav = guard.filter(b"\x1b[1;5D", t0 + Duration::from_secs(17));
+        assert_eq!(nav.forward, b"\x1b[1;5D");
+        let after_nav = guard.filter(b"\r", t0 + Duration::from_secs(17));
+        assert_eq!(after_nav.forward, b"\r", "nav key must clear shadow line and hold");
+
+        // Lone Esc flushes unmodified after ESC_FLUSH_DELAY (20ms) and resets shadow.
+        let _ = guard.filter(b"run toxic-phrase", t0 + Duration::from_secs(18));
+        let esc = guard.filter(b"\x1b", t0 + Duration::from_secs(18));
+        assert!(esc.forward.is_empty());
+        let flushed = guard.tick(t0 + Duration::from_secs(18) + ESC_FLUSH_DELAY);
+        assert_eq!(flushed, b"\x1b");
+        assert_eq!(
+            guard.filter(b"\r", t0 + Duration::from_secs(19)).forward,
+            b"\r"
+        );
+        Ok(())
     }
 }
