@@ -505,8 +505,10 @@ with open({argv_file:?}, "w") as f:
     json.dump(argv, f)
 
 # Enforce real haligward CLI contract: global --home before `attachment` must
-# be operator user home (never ending in .haligward/.archon), and subcommand
+# be operator user home (never ending in .haligward/.archon), ambient
+# HALIGWARD_HOME must not override `<op>/.haligward/sanctuary`, and subcommand
 # `attachment resolve` must receive `--home <sanctuary_home>`.
+assert "HALIGWARD_HOME" not in os.environ, f"HALIGWARD_HOME leaked: {{os.environ.get('HALIGWARD_HOME')}}"
 cmd_idx = argv.index("attachment")
 global_args = argv[:cmd_idx]
 sub_args = argv[cmd_idx:]

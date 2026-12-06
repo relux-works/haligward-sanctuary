@@ -37,7 +37,7 @@ pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub(crate) const HEALTHY_RESET_UPTIME: Duration = Duration::from_secs(30);
 
 const BASE_BRIDGE_ENV: [&str; 5] = ["PATH", "HOME", "USER", "TMPDIR", "LANG"];
-const RESOLVE_BASE_ENV: [&str; 8] = [
+const RESOLVE_BASE_ENV: [&str; 7] = [
     "PATH",
     "HOME",
     "USER",
@@ -45,7 +45,6 @@ const RESOLVE_BASE_ENV: [&str; 8] = [
     "TMPDIR",
     "LANG",
     "LC_ALL",
-    "HALIGWARD_HOME",
 ];
 
 pub(crate) fn next_backoff(
@@ -71,6 +70,19 @@ fn is_config_tier_dir(path: &Path) -> bool {
     )
 }
 
+fn sanctuary_operator_home(sanctuary_home: &Path) -> Option<PathBuf> {
+    if sanctuary_home.file_name() == Some(OsStr::new("sanctuary")) {
+        sanctuary_home
+            .parent()
+            .filter(|tier| is_config_tier_dir(tier))
+            .and_then(Path::parent)
+            .filter(|op| op.is_absolute())
+            .map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 /// Derives the operator user home for `haligward`'s global `--home <DIR>`
 /// (which expects `<DIR>/.haligward/config.json`, NEVER `<DIR>/.haligward`
 /// itself!).
@@ -88,16 +100,7 @@ pub(crate) fn operator_user_home(
     haligward_home_env: Option<&OsStr>,
     user_home_env: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let from_sanctuary = if sanctuary_home.file_name() == Some(OsStr::new("sanctuary")) {
-        sanctuary_home
-            .parent()
-            .filter(|tier| is_config_tier_dir(tier))
-            .and_then(Path::parent)
-            .filter(|op| op.is_absolute())
-            .map(Path::to_path_buf)
-    } else {
-        None
-    };
+    let from_sanctuary = sanctuary_operator_home(sanctuary_home);
 
     let candidate = from_sanctuary.or_else(|| {
         let raw = haligward_home_env?;
@@ -265,6 +268,15 @@ pub(crate) async fn resolve_seat_attachments(
     }
     let hw_env = std::env::var_os("HALIGWARD_HOME");
     let user_home_env = std::env::var_os("HOME");
+    // Only forward ambient HALIGWARD_HOME when `cfg.home_dir` does not itself
+    // specify `<operator_home>/.haligward/sanctuary` (or `.archon/sanctuary`),
+    // because real `haligward` lets `HALIGWARD_HOME` override global `--home`
+    // when locating `config.json`.
+    if sanctuary_operator_home(&cfg.home_dir).is_none()
+        && let Some(val) = hw_env.as_deref()
+    {
+        command.env("HALIGWARD_HOME", val);
+    }
     command.args(build_resolve_args(
         &cfg.home_dir,
         &cfg.execution,
