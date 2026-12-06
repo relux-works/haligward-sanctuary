@@ -100,6 +100,12 @@ pub struct State {
     pub interactive_scroll_mode: Option<WireScrollMode>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interactive_detach_key: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::empty_enum::deserialize"
+    )]
+    pub interactive_delivery: Option<WireInteractiveDelivery>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tmux_session: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -203,6 +209,11 @@ pub struct Features {
     pub interactive_scroll_mode: Option<WireScrollMode>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub interactive_detach_key: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::codec::empty_enum::deserialize"
+    )]
+    pub interactive_delivery: Option<WireInteractiveDelivery>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -652,6 +663,9 @@ pub struct LaunchSpec {
     pub extra_args: GoSlice<String>,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
     pub attachments: GoSlice<SeatAttachment>,
+    /// `""` (`auto`), `"auto"`, or `"wait_only"`; omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interactive_delivery: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -246,6 +246,12 @@ pub(crate) fn features(sub: &str, f: &Flags) -> Result<Value> {
                 "interactive_detach_key" => {
                     terminal::DetachFilter::new(&normalized)?;
                 }
+                "interactive_delivery" => {
+                    enum_flag::<WireInteractiveDelivery>(
+                        &normalized,
+                        "unsupported_interactive_delivery",
+                    )?;
+                }
                 _ => return Err(CliError::args("unknown_feature")),
             }
             json!(normalized)
@@ -377,9 +383,15 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     };
     let access = s.access_mode.unwrap_or_default();
     let backend = s.interactive_backend.unwrap_or_default();
+    let delivery = s.interactive_delivery.unwrap_or_default();
     let mode = s.mode.unwrap_or_default();
+    let tier2_line = if delivery == WireInteractiveDelivery::WaitOnly {
+        "Tier 2: disabled (interactive_delivery=wait_only; notices stay queued until a Tier 1 wait subscriber claims them, with zero PTY writes)."
+    } else {
+        "Tier 2: when no wait subscriber is connected, interactive delivery uses an atomic paste after the empty-input draft guard (deferred for 15s after attached human input)."
+    };
     let mut text = format!(
-        "Sanctuary session: {execution}\nMode: {mode}; interactive backend: {backend}; access: {access}\n\nhaligward-sanctuary guide --execution {execution}\nhaligward-sanctuary status --execution {execution}\nhaligward-sanctuary inspect --execution {execution}\n\nTier 1: haligward-sanctuary wait --execution {execution} --timeout 30m --format json\nWait delivers and ACKs notices out of band. Exit 0: delivery; 124: timeout; 1: host error; 2: invalid arguments.\nTier 2: when no wait subscriber is connected, interactive delivery uses an atomic paste after the empty-input draft guard.\nUse enqueue/send --prompt TEXT; --urgent prioritizes the notice, and --interrupt implies urgent and preempts the active turn.\n"
+        "Sanctuary session: {execution}\nMode: {mode}; interactive backend: {backend}; interactive delivery: {delivery}; access: {access}\n\nhaligward-sanctuary guide --execution {execution}\nhaligward-sanctuary status --execution {execution}\nhaligward-sanctuary inspect --execution {execution}\n\nTier 1: haligward-sanctuary wait --execution {execution} --timeout 30m --format json\nWait delivers and ACKs notices out of band. Exit 0: delivery; 124: timeout; 1: host error; 2: invalid arguments.\n{tier2_line}\nUse enqueue/send --prompt TEXT; --urgent prioritizes the notice, and --interrupt implies urgent and preempts the active turn.\n"
     );
     if let Some(summary) = &s.startup_attachments
         && validate_startup_attachments(summary).is_ok()
@@ -1107,6 +1119,7 @@ pub(crate) fn inspection(response: &Response, features: &Features) -> Value {
         "interactive_scrollback_lines":if s.interactive_scrollback_lines > 0 { s.interactive_scrollback_lines } else { features.interactive_scrollback_lines },
         "interactive_scroll_mode":s.interactive_scroll_mode.or(features.interactive_scroll_mode).unwrap_or_default(),
         "interactive_detach_key":if s.interactive_detach_key.is_empty() { &features.interactive_detach_key } else { &s.interactive_detach_key },
+        "interactive_delivery":s.interactive_delivery.or(features.interactive_delivery).unwrap_or_default(),
         "tmux_session":s.tmux_session,"native_session":s.native_session,"access_mode":s.access_mode,"runner_pid":s.runner_pid,"wait_subscribers":s.wait_subscribers,
         "pending_interactive_count":s.pending_interactive.len(),"frozen":s.frozen,"features":s.features,"state":s});
     if let Some(summary) = &s.startup_attachments {

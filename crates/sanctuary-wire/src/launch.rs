@@ -122,6 +122,7 @@ impl LaunchSpec {
             mode: self.mode.trim().to_ascii_lowercase(),
             extra_args: self.extra_args.clone(),
             attachments: self.attachments.clone(),
+            interactive_delivery: self.interactive_delivery.trim().to_ascii_lowercase(),
         }
     }
 
@@ -151,6 +152,7 @@ impl LaunchSpec {
             ("supervisor", &self.supervisor),
             ("backend", &self.backend),
             ("mode", &self.mode),
+            ("interactive_delivery", &self.interactive_delivery),
         ];
         for (name, value) in raw_scalars {
             if has_ascii_control(value) {
@@ -224,6 +226,17 @@ impl LaunchSpec {
         if n.mode == LAUNCH_MODE_HEADLESS && !n.backend.is_empty() {
             return Err(invalid(
                 "backend applies only to interactive seats (mode is headless)",
+            ));
+        }
+        if !matches!(n.interactive_delivery.as_str(), "" | "auto" | "wait_only") {
+            return Err(invalid(format!(
+                "invalid interactive_delivery {:?} (want auto or wait_only)",
+                n.interactive_delivery
+            )));
+        }
+        if n.mode == LAUNCH_MODE_HEADLESS && !n.interactive_delivery.is_empty() {
+            return Err(invalid(
+                "interactive_delivery applies only to interactive seats (mode is headless)",
             ));
         }
         if !n.supervisor.is_empty() && !valid_seat_name(&n.supervisor) {

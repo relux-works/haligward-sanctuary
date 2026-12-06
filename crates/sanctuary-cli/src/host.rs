@@ -17,7 +17,7 @@ use std::{
 pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
-        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider haligward-bin startup-attachments",
+        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend interactive-delivery scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider haligward-bin startup-attachments",
         "auto-supervisor-hook detach fresh resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;
@@ -121,6 +121,12 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         .value("detach-key", &global.features.interactive_detach_key)
         .to_owned();
     DetachFilter::new(&detach_key)?;
+    let interactive_delivery = f
+        .optional("interactive-delivery")
+        .map(|s| enum_flag::<WireInteractiveDelivery>(&s, "unsupported_interactive_delivery"))
+        .transpose()?
+        .or(global.features.interactive_delivery)
+        .unwrap_or_default();
     let access_mode = f
         .optional("access")
         .map(|s| enum_flag(&s, "unsupported_access_mode"))
@@ -202,6 +208,8 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         scrollback_lines,
         scroll_mode,
         detach_key,
+        interactive_delivery,
+        attach_input_cooldown: transport::DEFAULT_ATTACH_INPUT_COOLDOWN,
         cmd: f.optional("cmd"),
         tmux_session: f.optional("tmux-session"),
         runner_pid: (runner_pid > 0).then_some(runner_pid),
@@ -396,6 +404,39 @@ mod tests {
         let mut resumed = base.clone();
         resumed.push("--resume-stopped=true".to_owned());
         assert!(config("start", &flags(&resumed)?, None)?.resume_stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_delivery_flag_parses_defaults_and_rejects_invalid() -> Result<()> {
+        let home = tempfile::Builder::new()
+            .prefix("scli-")
+            .tempdir_in("/tmp")?;
+        let base = vec![
+            "--home".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+            "--execution=seat".to_owned(),
+            "--mode=interactive".to_owned(),
+            "--cmd=/bin/cat".to_owned(),
+        ];
+        let default_cfg = config("start", &flags(&base)?, None)?;
+        assert_eq!(default_cfg.interactive_delivery, WireInteractiveDelivery::Auto);
+        assert_eq!(
+            default_cfg.attach_input_cooldown,
+            transport::DEFAULT_ATTACH_INPUT_COOLDOWN
+        );
+        let mut wait_only = base.clone();
+        wait_only.push("--interactive-delivery=wait_only".to_owned());
+        assert_eq!(
+            config("start", &flags(&wait_only)?, None)?.interactive_delivery,
+            WireInteractiveDelivery::WaitOnly
+        );
+        let mut invalid = base;
+        invalid.push("--interactive-delivery=invalid".to_owned());
+        let err = config("start", &flags(&invalid)?, None)
+            .err()
+            .ok_or_else(|| CliError::runtime("expected invalid interactive-delivery error"))?;
+        assert!(err.to_string().contains("unsupported_interactive_delivery"), "{err}");
         Ok(())
     }
 }

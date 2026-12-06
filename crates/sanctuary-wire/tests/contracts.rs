@@ -80,6 +80,16 @@ fn constants_and_closed_enums() -> TestResult {
         "\"security-stop\""
     );
     assert_eq!(
+        to_go_json(&WireInteractiveDelivery::Auto)?,
+        "\"auto\""
+    );
+    assert_eq!(
+        to_go_json(&WireInteractiveDelivery::WaitOnly)?,
+        "\"wait_only\""
+    );
+    assert_eq!("wait_only".parse::<WireInteractiveDelivery>()?, WireInteractiveDelivery::WaitOnly);
+    assert!(serde_json::from_str::<WireInteractiveDelivery>("\"pty_only\"").is_err());
+    assert_eq!(
         "supervisor_required".parse::<WakeEvent>()?,
         WakeEvent::InterventionNeeded
     );
@@ -305,6 +315,17 @@ fn launch_spec_keeps_13_field_shape() -> TestResult {
     assert!(full.ends_with(r#""tags":["tag"],"mode":"headless","extra_args":["--x"]}"#), "{full}");
     round_trip::<LaunchSpec>(&full)?;
     assert!(serde_json::from_str::<LaunchSpec>(r#"{"version":"launch-spec/v1","cmd":"rm -rf /"}"#).is_err());
+    let wait_only = launch(serde_json::json!({"interactive_delivery": " WAIT_ONLY "}))?.validate()?;
+    assert_eq!(wait_only.interactive_delivery, "wait_only");
+    assert!(to_go_json(&wait_only)?.contains(r#""interactive_delivery":"wait_only""#));
+    assert!(launch(serde_json::json!({"interactive_delivery": "auto"})).and_then(|s| Ok(s.validate()?)).is_ok());
+    assert!(launch(serde_json::json!({"interactive_delivery": "direct"}))?.validate().is_err());
+    assert!(launch(serde_json::json!({"interactive_delivery": "auto\n"}))?.validate().is_err());
+    assert!(
+        launch(serde_json::json!({"mode": "headless", "interactive_delivery": "wait_only"}))?
+            .validate()
+            .is_err()
+    );
     Ok(())
 }
 

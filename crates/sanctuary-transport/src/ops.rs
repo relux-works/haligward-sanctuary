@@ -897,10 +897,22 @@ pub fn build_up_launch(
         );
         args.push(tmux_name);
         push_seat_flags(&mut args, spec);
+        if !spec.interactive_delivery.is_empty() {
+            args.extend([
+                "--interactive-delivery".to_owned(),
+                spec.interactive_delivery.clone(),
+            ]);
+        }
         "tmux".to_owned()
     } else {
         args.extend(["--mode", "interactive", "--interactive-backend", "native"].map(str::to_owned));
         push_seat_flags(&mut args, spec);
+        if !spec.interactive_delivery.is_empty() {
+            args.extend([
+                "--interactive-delivery".to_owned(),
+                spec.interactive_delivery.clone(),
+            ]);
+        }
         args.extend(["--cmd".to_owned(), shell_join(&harness_argv)]);
         "native".to_owned()
     };

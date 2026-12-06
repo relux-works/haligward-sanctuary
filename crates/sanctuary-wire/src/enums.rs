@@ -56,6 +56,7 @@ wire_enum!(WireGoalStepState, Pending, { Pending => "pending", Active => "active
 wire_enum!(WireMode, Headless, { Headless => "headless", Interactive => "interactive" });
 wire_enum!(WireInteractiveBackend, Native, { Native => "native", Tmux => "tmux" });
 wire_enum!(WireScrollMode, Native, { Native => "native", Passthrough => "passthrough" });
+wire_enum!(WireInteractiveDelivery, Auto, { Auto => "auto", WaitOnly => "wait_only" });
 wire_enum!(WakeEvent, Quiescent, {
     Wildcard => "*", Quiescent => "quiescent", GoalStep => "goal_step", GoalCompleted => "goal_completed",
     GoalStalled => "goal_stalled", Unstuck => "unstuck",

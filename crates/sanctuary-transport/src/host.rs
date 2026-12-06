@@ -27,7 +27,8 @@ use sanctuary_wire::{
     IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
     Record, Reminder, Request, RunnerRequest, RunnerResponse, Selection, StartupAttachments, State,
     UnstuckEvent, WaitDelivery, WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState,
-    WireGoalStepState, WireInputState, WireInteractiveBackend, WireMode, WireRecordState,
+    WireGoalStepState, WireInputState, WireInteractiveBackend, WireInteractiveDelivery, WireMode,
+    WireRecordState,
     digest_notice_mode, is_scalar, validate_notice, validate_selection,
 };
 use sha2::{Digest, Sha256};
@@ -170,6 +171,10 @@ pub(crate) struct Inner {
     workload_epoch: u64,
     /// Bumped on every attached-user input frame.
     attach_input_seq: u64,
+    /// Monotonic timestamp of the most recent attached client->PTY input write.
+    /// Used in `auto` mode to defer Tier-2 `flush_interactive()` while an
+    /// attached human is actively typing (`DIR-078` P0 addendum).
+    last_attach_input_at: Option<Instant>,
     /// Observation each queued `unstuck:*` interactive item was derived
     /// from, by item id (memory only: after a restart such an item has no
     /// binding and is discarded instead of pasted).
@@ -268,6 +273,22 @@ pub(crate) fn append_bounded_log(
         }
     }
     Ok(())
+}
+
+/// Minimum quiet window after the last attached client->PTY input write
+/// before Tier-2 `flush_interactive()` (or PTY keystroke injection) may write
+/// to the PTY in `auto` mode (`DIR-078` P0 wait-only addendum).
+pub const DEFAULT_ATTACH_INPUT_COOLDOWN: Duration = Duration::from_secs(15);
+
+pub(crate) fn attach_input_cooling_down(
+    last_attach_input_at: Option<Instant>,
+    cooldown: Duration,
+    now: Instant,
+) -> bool {
+    if cooldown.is_zero() {
+        return false;
+    }
+    last_attach_input_at.is_some_and(|at| now.saturating_duration_since(at) < cooldown)
 }
 
 /// Decouples descendant process-table scans in `supervise_tick` from the 50ms
@@ -953,6 +974,7 @@ impl Host {
             state.interactive_scrollback_lines = cfg.scrollback_lines;
             state.interactive_scroll_mode = Some(cfg.scroll_mode);
             state.interactive_detach_key = cfg.detach_key.clone();
+            state.interactive_delivery = Some(cfg.interactive_delivery);
             if cfg.interactive_backend == WireInteractiveBackend::Tmux {
                 state.tmux_session = cfg
                     .tmux_session
@@ -961,6 +983,7 @@ impl Host {
             }
         } else {
             state.interactive_backend = None;
+            state.interactive_delivery = None;
             state.tmux_session = String::new();
         }
         state.epoch = state
@@ -2191,8 +2214,61 @@ impl Host {
         self.notify_waiters();
     }
 
+    fn effective_interactive_delivery(&self, state: &State) -> WireInteractiveDelivery {
+        state
+            .interactive_delivery
+            .unwrap_or(self.cfg.interactive_delivery)
+    }
+
+    fn pty_delivery_allowed(&self, inner: &Inner, now: Instant) -> bool {
+        self.effective_interactive_delivery(&inner.state) != WireInteractiveDelivery::WaitOnly
+            && !attach_input_cooling_down(
+                inner.last_attach_input_at,
+                self.cfg.attach_input_cooldown,
+                now,
+            )
+    }
+
+    /// Drops `unstuck:*` items whose observation binding is already stale
+    /// (e.g. invalidated by attach input or a workload switch) without reading
+    /// or writing the PTY. Non-unstuck queued notices are never touched.
+    fn drop_unbound_stale_unstuck_items(&self, items: &[InteractiveQueueItem]) {
+        if !items.iter().any(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX)) {
+            return;
+        }
+        let stale: HashSet<String> = {
+            let inner = self.lock();
+            items
+                .iter()
+                .filter(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+                .filter(|i| inner.unstuck_binding_current(&i.id).is_none())
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if stale.is_empty() {
+            return;
+        }
+        let _ = self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                s.pending_interactive
+                    .make_mut()
+                    .retain(|i| !stale.contains(&i.id));
+                Ok(())
+            },
+            |inner, _| {
+                inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
+            },
+        );
+    }
+
     /// Tier-2: paste the coalesced queue when the input box is ready and the
     /// core admits delivery. Tier-1 waiters always take precedence.
+    ///
+    /// When `interactive_delivery == wait_only`, Tier-2 PTY paste is strictly
+    /// forbidden even when `wait_subscribers == 0`. In `auto` mode, Tier-2
+    /// paste is deferred while an attached human typed within
+    /// `attach_input_cooldown` (default 15s).
     pub(crate) async fn flush_interactive(&self) -> Result<bool, TransportError> {
         if self.has_waiters() {
             self.notify_waiters();
@@ -2201,15 +2277,29 @@ impl Host {
         let Some(interactive) = self.interactive() else {
             return Ok(false);
         };
-        let items = {
+        let (items, cooling_down) = {
             let inner = self.lock();
+            if self.effective_interactive_delivery(&inner.state)
+                == WireInteractiveDelivery::WaitOnly
+            {
+                return Ok(false);
+            }
             if inner.state.pending_interactive.is_empty()
                 || core::admit_delivery(guard_of(&inner.state)).is_err()
             {
                 return Ok(false);
             }
-            inner.state.pending_interactive.as_slice().to_vec()
+            let cooling = attach_input_cooling_down(
+                inner.last_attach_input_at,
+                self.cfg.attach_input_cooldown,
+                Instant::now(),
+            );
+            (inner.state.pending_interactive.as_slice().to_vec(), cooling)
         };
+        if cooling_down {
+            self.drop_unbound_stale_unstuck_items(&items);
+            return Ok(false);
+        }
         let screen = self.capture(&interactive).await;
         let ready = unstuck::is_input_ready(&screen).0;
         let items = self.drop_stale_unstuck_items(items, &screen, ready);
@@ -2217,12 +2307,16 @@ impl Host {
             return Ok(false);
         }
         {
-            // Recheck the delivery guards and every unstuck binding under the
-            // host lock right before the paste (`HS-WAKE-009`).
+            // Recheck waiters, delivery policy, attach-input cooldown, core
+            // guards, and every unstuck binding under the host lock right
+            // before writing to the PTY (`HS-WAKE-009` + `DIR-078` P0).
             let inner = self.lock();
-            if core::admit_delivery(guard_of(&inner.state)).is_err()
+            if !inner.waiters.is_empty()
+                || !self.pty_delivery_allowed(&inner, Instant::now())
+                || core::admit_delivery(guard_of(&inner.state)).is_err()
                 || items.iter().any(|i| {
-                    i.source.starts_with(UNSTUCK_SOURCE_PREFIX) && inner.unstuck_binding_current(&i.id).is_none()
+                    i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                        && inner.unstuck_binding_current(&i.id).is_none()
                 })
             {
                 return Ok(false);
@@ -2290,7 +2384,11 @@ impl Host {
         };
         self.check_input_guard("enqueue", guard_text)?;
         let waiters = self.has_waiters();
-        if let Some(interactive) = self.interactive().filter(|_| !waiters)
+        let allow_pty_interrupt = {
+            let inner = self.lock();
+            self.pty_delivery_allowed(&inner, Instant::now())
+        };
+        if let Some(interactive) = self.interactive().filter(|_| !waiters && allow_pty_interrupt)
             && notice.interrupt && !state.frozen {
                 match &interactive {
                     Interactive::Native(s) => {
@@ -2672,11 +2770,13 @@ impl Host {
             s.mode = Some(mode);
             if mode == WireMode::Interactive {
                 s.interactive_backend = Some(backend);
+                s.interactive_delivery = Some(self.cfg.interactive_delivery);
                 if backend == WireInteractiveBackend::Tmux && s.tmux_session.is_empty() {
                     s.tmux_session = format!("sanctuary-{execution}");
                 }
             } else {
                 s.interactive_backend = None;
+                s.interactive_delivery = None;
             }
             Ok(s.epoch)
         })?;
@@ -3457,6 +3557,7 @@ impl Host {
     pub(crate) fn on_attach_input(&self) {
         let mut inner = self.lock();
         inner.attach_input_seq = inner.attach_input_seq.wrapping_add(1);
+        inner.last_attach_input_at = Some(Instant::now());
         inner.last_unstuck = None;
         if !inner.program_status_from_child
             && inner
@@ -3923,17 +4024,19 @@ impl Host {
         let window = unstuck_window(screen, reason);
         let (text, only_modal) = window.as_ref().map_or(("", true), |(text, modal)| (text.as_str(), *modal));
         let harness = self.harness();
-        let (found, notify_visible) = {
+        let (found, notify_visible, effective_allow_inject) = {
             // Lock order: host state, then engine (as in `flush_interactive`).
             let mut inner = self.lock();
             if !inner.unstuck_admitted(counters) {
                 return;
             }
+            let effective_allow_inject =
+                allow_inject && self.pty_delivery_allowed(&inner, Instant::now());
             let scan = unstuck::Scan {
                 window: text,
                 screen: Some(screen),
                 only_modal,
-                allow_inject: allow_inject && !inner.safety_poisoned,
+                allow_inject: effective_allow_inject && !inner.safety_poisoned,
             };
             let mut engine = lock(&self.unstuck);
             if window.is_none() && !engine.safety_visible(&harness, screen) {
@@ -3948,7 +4051,7 @@ impl Host {
                 inner.safety_poisoned = true;
                 inner.quarantine_pending = true;
             }
-            (found, visible)
+            (found, visible, effective_allow_inject)
         };
         let Some(m) = found else {
             // A notify-only prompt that is merely rate-limited (cooldown) or
@@ -3968,21 +4071,26 @@ impl Host {
             }
             return;
         };
-        if allow_inject && !m.exhausted && unstuck::is_input_injecting(&m.action) {
+        if effective_allow_inject && !m.exhausted && unstuck::is_input_injecting(&m.action) {
             let dispatched = match m.action.as_str() {
                 unstuck::ACTION_KEYS => match interactive {
                     Interactive::Native(s) => {
                         // Recheck and write under the host lock: the write
                         // only queues bytes for the PTY writer thread.
                         let inner = self.lock();
-                        let admitted = inner.unstuck_injection_admitted(counters);
+                        let admitted = inner.unstuck_injection_admitted(counters)
+                            && self.pty_delivery_allowed(&inner, Instant::now());
                         if admitted {
                             let _ = s.send_keys(&m.payload);
                         }
                         admitted
                     }
                     Interactive::Tmux(t) => {
-                        let admitted = self.lock().unstuck_injection_admitted(counters);
+                        let admitted = {
+                            let inner = self.lock();
+                            inner.unstuck_injection_admitted(counters)
+                                && self.pty_delivery_allowed(&inner, Instant::now())
+                        };
                         if admitted {
                             let _ = t.send_keys(&m.payload).await;
                         }
@@ -4737,6 +4845,9 @@ mod tests {
             assert!(host.snapshot().unstuck_events.is_empty(), "{name}: charged while guarded");
             set_state(&host, |s| guard(s, false))?;
         }
+        // Positive control (simulate attach-input cooldown elapsed after the
+        // earlier `on_attach_input` staleness check).
+        host.lock().last_attach_input_at = None;
         host.run_unstuck(&interactive, &screen, "modal_menu", true, counters()).await;
         assert_eq!(typed(&log).await?, b"2\r", "positive control");
         let events = host.snapshot().unstuck_events;
@@ -4815,6 +4926,9 @@ mod tests {
             assert_eq!(pending(), 0, "{name}: stale paste kept");
             assert!(host.lock().unstuck_bindings.is_empty(), "{name}: binding leaked");
         }
+        // Clear attach-input cooldown so the subsequent screen-mismatch,
+        // unbound, and blank-capture checks exercise screen capture.
+        host.lock().last_attach_input_at = None;
         host.enqueue_unstuck_interactive("security-review-refusal-reframe", "reframe", counters())?;
         assert!(!host.flush_interactive().await?, "unmatched rule flushed");
         assert_eq!(pending(), 0, "unmatched rule kept");
@@ -4829,6 +4943,7 @@ mod tests {
 
         // Blank capture: a fresh binding is still discarded, another source's
         // item survives.
+        host.lock().last_attach_input_at = None;
         let blank = start_recording_child(dir.path(), "blank", "").await?;
         *lock(&host.interactive) = Some(Interactive::Native(blank.clone()));
         assert_eq!(unstuck::is_input_ready(&blank.capture_screen()), (false, "empty_pane"));
@@ -4841,7 +4956,9 @@ mod tests {
         blank.stop(Duration::from_secs(2)).await?;
         set_state(&host, |s| s.pending_interactive = Default::default())?;
 
-        // Positive control.
+        // Positive control (simulate attach-input cooldown elapsed after the
+        // earlier `on_attach_input` staleness check).
+        host.lock().last_attach_input_at = None;
         *lock(&host.interactive) = Some(Interactive::Native(session.clone()));
         host.enqueue_unstuck_interactive(rule, "continue", counters())?;
         assert!(host.flush_interactive().await?, "fresh paste not flushed");
@@ -5173,5 +5290,24 @@ mod tests {
         assert!(text.contains("idx=39 injected"));
         assert!(!text.contains("\ninjected"));
         Ok(())
+    }
+
+    #[test]
+    fn attach_input_cooldown_enforces_exact_15s_default_window() {
+        assert_eq!(DEFAULT_ATTACH_INPUT_COOLDOWN, Duration::from_secs(15));
+        let t0 = Instant::now();
+        assert!(!attach_input_cooling_down(None, DEFAULT_ATTACH_INPUT_COOLDOWN, t0));
+        assert!(attach_input_cooling_down(Some(t0), DEFAULT_ATTACH_INPUT_COOLDOWN, t0));
+        assert!(attach_input_cooling_down(
+            Some(t0),
+            DEFAULT_ATTACH_INPUT_COOLDOWN,
+            t0 + Duration::from_millis(14_999)
+        ));
+        assert!(!attach_input_cooling_down(
+            Some(t0),
+            DEFAULT_ATTACH_INPUT_COOLDOWN,
+            t0 + Duration::from_secs(15)
+        ));
+        assert!(!attach_input_cooling_down(Some(t0), Duration::ZERO, t0));
     }
 }

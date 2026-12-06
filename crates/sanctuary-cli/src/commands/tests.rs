@@ -205,6 +205,15 @@ fn features_round_trip_and_private_config() -> Result<()> {
         features("set", &flags(&["wake_hooks", "false"])?)?["value"],
         false
     );
+    assert_eq!(
+        features("get", &flags(&["interactive_delivery"])?)?["value"],
+        "auto"
+    );
+    assert_eq!(
+        features("set", &flags(&["interactive_delivery", "wait_only"])?)?["value"],
+        "wait_only"
+    );
+    assert!(features("set", &flags(&["interactive_delivery", "bogus"])?).is_err());
     assert!(features("set", &flags(&["interactive_backend", "bogus"])?).is_err());
     assert!(
         flags(&["interactive_scrollback_lines", "-1"])
@@ -316,6 +325,7 @@ fn guide_and_inspect_include_delivery_and_backend_contracts() {
         "interactive_scrollback_lines",
         "interactive_scroll_mode",
         "interactive_detach_key",
+        "interactive_delivery",
         "tmux_session",
         "native_session",
         "access_mode",

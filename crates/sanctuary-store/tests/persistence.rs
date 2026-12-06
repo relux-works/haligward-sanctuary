@@ -691,7 +691,7 @@ fn reject_inconsistent_protocol_and_metadata() -> TestResult {
 fn home_permissions_and_config_normalization() -> TestResult {
     let home = tempfile::tempdir()?;
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755))?;
-    put(&home.path().join("config.json"), br#"{"default_access":" LoCaL ","max_access":" REMOTE ","features":{"interactive_backend":" TMUX ","interactive_scroll_mode":" Passthrough ","interactive_detach_key":" CTRL-B  CTRL-Q "}}"#, 0o644)?;
+    put(&home.path().join("config.json"), br#"{"default_access":" LoCaL ","max_access":" REMOTE ","features":{"interactive_backend":" TMUX ","interactive_scroll_mode":" Passthrough ","interactive_detach_key":" CTRL-B  CTRL-Q ","interactive_delivery":" WAIT_ONLY "}}"#, 0o644)?;
     let config = load_global_config(home.path())?;
     assert_eq!(
         config.features.interactive_backend,
@@ -702,6 +702,10 @@ fn home_permissions_and_config_normalization() -> TestResult {
         Some(WireScrollMode::Passthrough)
     );
     assert_eq!(config.features.interactive_detach_key, "ctrl-b ctrl-q");
+    assert_eq!(
+        config.features.interactive_delivery,
+        Some(sanctuary_wire::WireInteractiveDelivery::WaitOnly)
+    );
     save_global_config(home.path(), &config)?;
     let mut invalid = config;
     invalid.features.interactive_detach_key = "ctrl-?".into();

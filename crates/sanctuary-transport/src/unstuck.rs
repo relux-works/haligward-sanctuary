@@ -1123,6 +1123,156 @@ fn strip_right_sidebar(line: &str) -> &str {
     }
 }
 
+fn has_vertical_box_border(line: &str) -> bool {
+    line.trim().starts_with(['│', '┃', '▎', '▌', '║'])
+}
+
+/// Strips optional right sidebar and one enclosing Unicode vertical box border
+/// pair (`│ ... │`, `┃ ... ┃`, `▎ ...`, `▌ ...`, `║ ... ║`). Never strips
+/// ASCII markdown table pipes (`|`).
+fn strip_box_chrome(line: &str) -> &str {
+    let base = strip_right_sidebar(line);
+    let mut chars = base.chars();
+    let Some(first) = chars.next() else {
+        return "";
+    };
+    if !matches!(first, '│' | '┃' | '▎' | '▌' | '║') {
+        return base;
+    }
+    let rest = chars.as_str();
+    let inner = rest
+        .strip_suffix(['│', '┃', '║'])
+        .unwrap_or(rest);
+    inner.trim()
+}
+
+fn is_box_border_line(line: &str) -> bool {
+    let t = strip_right_sidebar(line);
+    if t.is_empty() {
+        return false;
+    }
+    let mut unicode_rules = 0usize;
+    let mut all_unicode_box = true;
+    let mut ascii_dashes = 0usize;
+    let mut all_ascii_dash = true;
+    for ch in t.chars() {
+        if matches!(ch, '─' | '━' | '═') {
+            unicode_rules += 1;
+        } else if !matches!(
+            ch,
+            '╭' | '╮'
+                | '╰'
+                | '╯'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '┬'
+                | '┴'
+                | '┼'
+                | '╔'
+                | '╗'
+                | '╚'
+                | '╝'
+                | '┏'
+                | '┓'
+                | '┗'
+                | '┛'
+                | ' '
+        ) {
+            all_unicode_box = false;
+        }
+        if ch == '-' {
+            ascii_dashes += 1;
+        } else if ch != ' ' {
+            all_ascii_dash = false;
+        }
+    }
+    (all_unicode_box && unicode_rules >= 3) || (all_ascii_dash && ascii_dashes >= 10)
+}
+
+fn is_box_top_corner(line: &str) -> bool {
+    is_box_border_line(line)
+        && strip_right_sidebar(line).starts_with(['╭', '┌', '╔', '┏'])
+}
+
+fn is_box_bottom_corner(line: &str) -> bool {
+    is_box_border_line(line)
+        && strip_right_sidebar(line).starts_with(['╰', '└', '╚', '┗'])
+}
+
+fn primary_rule_char(line: &str) -> Option<char> {
+    strip_right_sidebar(line)
+        .chars()
+        .find(|ch| matches!(ch, '─' | '━' | '═' | '-'))
+}
+
+fn is_paired_box_borders(top: &str, bottom: &str) -> bool {
+    if is_box_top_corner(top) && is_box_bottom_corner(bottom) {
+        return true;
+    }
+    if !is_box_border_line(top) || !is_box_border_line(bottom) {
+        return false;
+    }
+    let top_t = strip_right_sidebar(top);
+    let bot_t = strip_right_sidebar(bottom);
+    let top_len = top_t.chars().count();
+    let bot_len = bot_t.chars().count();
+    top_len >= 20 && top_len == bot_len && primary_rule_char(top) == primary_rule_char(bottom)
+}
+
+const PASTE_INDICATOR_MARKERS: [&str; 5] = [
+    "[pasted text",
+    "[pasted content",
+    "[pasted #",
+    "[image #",
+    "[attached ",
+];
+
+fn has_paste_indicator(line: &str) -> bool {
+    let lower = strip_box_chrome(line).to_lowercase();
+    PASTE_INDICATOR_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn prompt_content(line: &str) -> Option<(char, &str)> {
+    let t = strip_box_chrome(line);
+    if let Some(rest) = t.strip_prefix('>') {
+        Some(('>', rest.trim()))
+    } else if let Some(rest) = t.strip_prefix('❯') {
+        let rest = rest.trim();
+        Some(('❯', if is_claude_placeholder(rest) { "" } else { rest }))
+    } else if let Some(rest) = t.strip_prefix('›') {
+        let rest = rest.trim();
+        Some(('›', if is_codex_placeholder(rest) { "" } else { rest }))
+    } else {
+        None
+    }
+}
+
+/// True when a closed corner-bordered box (`╭..╰`, `┌..└`, `╔..╚`, `┏..┗`)
+/// exists strictly below `prompt_idx` with non-empty interior content (for
+/// example a scrolled multiline paste inside an `agy` TUI input box whose
+/// prompt glyph scrolled out of view while an earlier `>` exists above).
+fn has_nonempty_corner_box_below(tail: &[&str], prompt_idx: usize) -> bool {
+    let mut top = None;
+    for (offset, raw) in tail[prompt_idx + 1..].iter().enumerate() {
+        let idx = prompt_idx + 1 + offset;
+        if is_box_top_corner(raw) {
+            top = Some(idx);
+        } else if is_box_bottom_corner(raw)
+            && let Some(start) = top.take()
+            && tail[start + 1..idx]
+                .iter()
+                .any(|line| !strip_box_chrome(line).is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_claude_placeholder(s: &str) -> bool {
     let t = s.trim();
     t.starts_with("Try \"") && t.ends_with('"') && t.len() >= 6
@@ -1209,47 +1359,70 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
             return (false, "agent_generating");
         }
     }
-    let mut prompt_idx = None;
-    let mut codex = false;
+    let mut prompt_match = None;
     for i in (0..tail.len()).rev() {
-        let t = strip_right_sidebar(tail[i]);
-        if t.starts_with('>') || t.starts_with('❯') {
-            prompt_idx = Some(i);
-            break;
-        }
-        if t.starts_with('›') {
-            prompt_idx = Some(i);
-            codex = true;
+        if let Some((marker, after)) = prompt_content(tail[i]) {
+            prompt_match = Some((i, marker, after));
             break;
         }
     }
-    let Some(idx) = prompt_idx else {
+    let Some((idx, marker, after)) = prompt_match else {
         return (false, "no_prompt_found");
     };
-    let line = strip_right_sidebar(tail[idx]);
-    let after = if let Some(rest) = line.strip_prefix('>') {
-        rest.trim()
-    } else if let Some(rest) = line.strip_prefix('❯') {
-        let rest = rest.trim();
-        if is_claude_placeholder(rest) { "" } else { rest }
-    } else if let Some(rest) = line.strip_prefix('›') {
-        let rest = rest.trim();
-        if is_codex_placeholder(rest) { "" } else { rest }
-    } else {
-        ""
-    };
+    let codex = marker == '›';
+    if has_nonempty_corner_box_below(tail, idx) {
+        return (false, "user_typing_multiline");
+    }
     if is_modal_cursor_option(after) {
         return (false, "modal_menu");
     }
     if !after.is_empty() {
         return (false, "user_typing");
     }
-    for raw in &tail[idx + 1..] {
-        let t = strip_right_sidebar(raw);
-        if t.starts_with("───") || t.starts_with("---") {
-            break;
+    let bottom_border = (idx + 1..tail.len()).find(|&j| is_box_border_line(tail[j]));
+    let top_border = (0..idx).rev().find(|&k| is_box_border_line(tail[k]));
+    if let (Some(top), Some(bottom)) = (top_border, bottom_border)
+        && is_paired_box_borders(tail[top], tail[bottom])
+        && tail[top + 1..idx]
+            .iter()
+            .any(|raw| !strip_box_chrome(raw).is_empty())
+    {
+        return (false, "user_typing_multiline");
+    }
+    if has_vertical_box_border(tail[idx]) {
+        for k in (0..idx).rev() {
+            if !has_vertical_box_border(tail[k]) {
+                break;
+            }
+            if !strip_box_chrome(tail[k]).is_empty() {
+                return (false, "user_typing_multiline");
+            }
         }
-        if codex && (t.is_empty() || is_codex_footer(t)) {
+    } else if marker == '>' {
+        for k in (0..idx).rev().take(16) {
+            let line = strip_box_chrome(tail[k]);
+            if line.is_empty() || is_box_border_line(tail[k]) {
+                break;
+            }
+            if line.starts_with('⏺') || line.starts_with('•') {
+                break;
+            }
+            if prompt_content(tail[k]).is_some_and(|(_, rest)| !rest.is_empty()) {
+                return (false, "user_typing_multiline");
+            }
+        }
+    }
+    let paste_start = top_border.map_or_else(|| idx.saturating_sub(4), |t| t + 1);
+    let paste_end = bottom_border.unwrap_or(tail.len());
+    if tail[paste_start..paste_end]
+        .iter()
+        .any(|raw| has_paste_indicator(raw))
+    {
+        return (false, "user_typing_multiline");
+    }
+    for raw in &tail[idx + 1..paste_end] {
+        let t = strip_box_chrome(raw);
+        if codex && is_codex_footer(t) {
             break;
         }
         if !t.is_empty() {
@@ -1876,5 +2049,57 @@ message = "Updated soft notice."
             .ok_or("expected invalid_input_guard_action")?;
         assert_eq!(bad_act.code(), "invalid_input_guard_action");
         Ok(())
+    }
+
+    // Claim (DIR-078 P0): `is_input_ready` never misclassifies active drafts
+    // or multiline pastes in `agy`/Claude/Codex TUIs as `input_empty`, while
+    // still recognizing genuine empty prompts (bare, ruled, and corner-boxed).
+    #[test]
+    fn is_input_ready_rejects_agy_multiline_pastes_and_active_drafts() {
+        // Positive controls: genuine empty prompts.
+        assert_eq!(is_input_ready("done\n❯ "), (true, "input_empty"));
+        assert_eq!(
+            is_input_ready(
+                "Assistant response\n──────────────────────────\n❯ \n──────────────────────────\n? for shortcuts"
+            ),
+            (true, "input_empty")
+        );
+        assert_eq!(
+            is_input_ready("╭────────────────────────╮\n│ >                      │\n╰────────────────────────╯"),
+            (true, "input_empty")
+        );
+        assert_eq!(
+            is_input_ready("› Ask Codex to do anything\n\n· Ready ·"),
+            (true, "input_empty")
+        );
+        assert_eq!(
+            is_input_ready("Section 1\n───\nAssistant says: all tests pass!\n\n❯ \n──────────────────────────"),
+            (true, "input_empty")
+        );
+
+        // Negative cases: active user drafts & multiline pastes MUST NOT be `input_empty`.
+        let bordered_draft = "╭────────────────────────╮\n│ > fix the cooldown     │\n╰────────────────────────╯";
+        assert_eq!(is_input_ready(bordered_draft), (false, "user_typing"));
+
+        let bordered_multiline = "╭────────────────────────╮\n│ >                      │\n│   continuation line    │\n╰────────────────────────╯";
+        assert_eq!(is_input_ready(bordered_multiline), (false, "user_typing_multiline"));
+
+        let paste_pill_above = "──────────────────────────\n[Pasted text #1 +12 lines]\n❯ \n──────────────────────────";
+        assert_eq!(is_input_ready(paste_pill_above), (false, "user_typing_multiline"));
+
+        let ruled_paste_with_bare_quote = "──────────────────────────\n> First line of paste\nsecond line\n>\n──────────────────────────";
+        assert_eq!(is_input_ready(ruled_paste_with_bare_quote), (false, "user_typing_multiline"));
+
+        let unframed_paste_with_bare_quote = "❯ First line of paste\nsecond line\n>";
+        assert_eq!(is_input_ready(unframed_paste_with_bare_quote), (false, "user_typing_multiline"));
+
+        let yaml_frontmatter_paste = "❯ \n---\ntitle: RFC\n---";
+        assert_eq!(is_input_ready(yaml_frontmatter_paste), (false, "user_typing_multiline"));
+
+        let codex_blank_line_paste = "› \n\nsecond paragraph of paste\n· Ready ·";
+        assert_eq!(is_input_ready(codex_blank_line_paste), (false, "user_typing_multiline"));
+
+        let scrolled_bordered_paste = "Transcript line\n> \nAssistant replied.\n╭────────────────────────╮\n│ line 15 of huge paste  │\n│ line 16 of huge paste  │\n╰────────────────────────╯";
+        assert_eq!(is_input_ready(scrolled_bordered_paste), (false, "user_typing_multiline"));
     }
 }

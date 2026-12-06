@@ -5,7 +5,8 @@ use crate::{
 pub use sanctuary_wire::GlobalConfig;
 use sanctuary_wire::{
     Features, GoSlice, MAX_FRAME_BYTES, Selection, StandaloneTmuxFreezeRecord, WireAccessMode,
-    WireInteractiveBackend, WireScrollMode, to_go_json_pretty, validate_selection,
+    WireInteractiveBackend, WireInteractiveDelivery, WireScrollMode, to_go_json_pretty,
+    validate_selection,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -32,6 +33,7 @@ pub fn default_features_for_access(access: WireAccessMode) -> Features {
         interactive_scrollback_lines: 50_000,
         interactive_scroll_mode: Some(WireScrollMode::Native),
         interactive_detach_key: "ctrl-] d".to_owned(),
+        interactive_delivery: Some(WireInteractiveDelivery::Auto),
     }
 }
 
@@ -51,6 +53,9 @@ fn normalize_config(mut config: GlobalConfig) -> Result<GlobalConfig, StoreError
     features
         .interactive_scroll_mode
         .get_or_insert(WireScrollMode::Native);
+    features
+        .interactive_delivery
+        .get_or_insert(WireInteractiveDelivery::Auto);
     if features.interactive_scrollback_lines == 0 {
         features.interactive_scrollback_lines = 50_000;
     }
@@ -180,13 +185,17 @@ pub fn load_global_config(home_dir: impl AsRef<Path>) -> Result<GlobalConfig, St
             }
         }
     }
-    for key in ["interactive_backend", "interactive_scroll_mode"] {
+    for (key, fallback) in [
+        ("interactive_backend", "native"),
+        ("interactive_scroll_mode", "native"),
+        ("interactive_delivery", "auto"),
+    ] {
         if let Some(value) = supplied.get_mut("features").and_then(|f| f.get_mut(key))
             && let Some(raw) = value.as_str()
         {
             let normalized = raw.trim().to_lowercase();
             *value = if normalized.is_empty() {
-                "native".into()
+                fallback.into()
             } else {
                 normalized.into()
             };

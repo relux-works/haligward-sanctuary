@@ -20,6 +20,7 @@ mod util;
 mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
+pub use host::DEFAULT_ATTACH_INPUT_COOLDOWN;
 pub use startup_attachments::parse_startup_attachments;
 pub use ops::{
     HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION, UpLaunch,
@@ -39,7 +40,8 @@ pub use unstuck::{
 use sanctuary_store::StoreError;
 use sanctuary_wire::{
     AttachFrame, DoctorReport, Request, Response, RunnerPlan, Selection, SessionSummary, StartupAttachments, State,
-    WaitDelivery, WireAccessMode, WireInputState, WireInteractiveBackend, WireMode, WireScrollMode,
+    WaitDelivery, WireAccessMode, WireInputState, WireInteractiveBackend, WireInteractiveDelivery,
+    WireMode, WireScrollMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -294,6 +296,10 @@ pub struct HostConfig {
     pub scrollback_lines: i64,
     pub scroll_mode: WireScrollMode,
     pub detach_key: String,
+    pub interactive_delivery: WireInteractiveDelivery,
+    /// Minimum quiet window after the last attached client->PTY input write
+    /// before Tier-2 `flush_interactive()` may paste in `auto` mode.
+    pub attach_input_cooldown: Duration,
     pub cmd: Option<String>,
     pub tmux_session: Option<String>,
     pub runner_pid: Option<i64>,
@@ -354,6 +360,8 @@ impl HostConfig {
             scrollback_lines: 50_000,
             scroll_mode: WireScrollMode::Native,
             detach_key: "ctrl-] d".to_owned(),
+            interactive_delivery: WireInteractiveDelivery::Auto,
+            attach_input_cooldown: DEFAULT_ATTACH_INPUT_COOLDOWN,
             cmd: None,
             tmux_session: None,
             runner_pid: None,
