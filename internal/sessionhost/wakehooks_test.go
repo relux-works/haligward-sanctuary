@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/goal"
 	"github.com/relux-works/haligward-sanctuary/internal/localipc"
+	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/sessionhost"
 )
 
@@ -477,14 +477,6 @@ func TestWakeHookTransientHostUnavailableRecoversWithBackoff(t *testing.T) {
 	}
 	peerSock := filepath.Join(peerDir, "host.sock")
 
-	// Start with a stale socket file (connection refused) to simulate post-reboot race.
-	staleLn, err := localipc.Listen(peerSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	staleLn.SetUnlinkOnClose(false)
-	_ = staleLn.Close()
-
 	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
 	cfg.StateDir = filepath.Join(homeDir, "sessions", "source-retry")
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
@@ -501,22 +493,13 @@ func TestWakeHookTransientHostUnavailableRecoversWithBackoff(t *testing.T) {
 
 	var mu sync.Mutex
 	var received []sessionhost.Notice
-	serverStarted := make(chan struct{})
+	var statusAttempts int
 	serverDone := make(chan struct{})
-	var liveLn *net.UnixListener
+	ln, err := localipc.Listen(peerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
 	go func() {
-		time.Sleep(60 * time.Millisecond)
-		_ = os.Remove(peerSock)
-		ln, lerr := localipc.Listen(peerSock)
-		if lerr != nil {
-			close(serverStarted)
-			close(serverDone)
-			return
-		}
-		mu.Lock()
-		liveLn = ln
-		mu.Unlock()
-		close(serverStarted)
 		defer close(serverDone)
 		for {
 			conn, aerr := ln.AcceptUnix()
@@ -529,13 +512,20 @@ func TestWakeHookTransientHostUnavailableRecoversWithBackoff(t *testing.T) {
 				if rerr := localipc.Read(bufio.NewReaderSize(c, localipc.MaxFrame), &req); rerr != nil {
 					return
 				}
-				if req.Op == "enqueue" {
-					mu.Lock()
+				code := "ok"
+				mu.Lock()
+				if req.Op == "status" {
+					statusAttempts++
+					// Make the first failure independent of scheduler timing.
+					if statusAttempts == 1 {
+						code = "host_unavailable"
+					}
+				} else if req.Op == "enqueue" {
 					received = append(received, req.Notice)
-					mu.Unlock()
 				}
+				mu.Unlock()
 				_ = localipc.Write(c, sessionhost.Response{
-					Code: "ok",
+					Code: code,
 					State: sessionhost.State{
 						Version:    1,
 						Execution:  "late-peer",
@@ -548,12 +538,7 @@ func TestWakeHookTransientHostUnavailableRecoversWithBackoff(t *testing.T) {
 		}
 	}()
 	t.Cleanup(func() {
-		<-serverStarted
-		mu.Lock()
-		if liveLn != nil {
-			_ = liveLn.Close()
-		}
-		mu.Unlock()
+		_ = ln.Close()
 		<-serverDone
 	})
 
@@ -564,10 +549,10 @@ func TestWakeHookTransientHostUnavailableRecoversWithBackoff(t *testing.T) {
 	}
 
 	mu.Lock()
-	gotCount := len(received)
+	gotCount, gotAttempts := len(received), statusAttempts
 	mu.Unlock()
-	if gotCount != 1 {
-		t.Fatalf("expected 1 enqueued notice after transient recovery, got %d (log=%s)", gotCount, logBuf.String())
+	if gotCount != 1 || gotAttempts != 2 {
+		t.Fatalf("expected one notice after two status attempts, got %d notices and %d attempts (log=%s)", gotCount, gotAttempts, logBuf.String())
 	}
 	for _, wh := range h.ListWakeHooks() {
 		if wh.ID == "wh-reboot-recovery" && wh.LastDeliveryError != "" {
@@ -625,7 +610,7 @@ func TestWakeHookNonTransientDoesNotRetry(t *testing.T) {
 					code = "access_locked"
 				}
 				_ = localipc.Write(c, sessionhost.Response{
-					Code: code,
+					Code:  code,
 					State: sessionhost.State{Version: 1, Execution: "locked-only", Epoch: 1, Fence: "open", InputState: sessionhost.InputIdle},
 				})
 			}(conn)

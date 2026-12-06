@@ -461,7 +461,7 @@ fn runtime_snapshot_validate_for_is_strict() {
     };
     assert_eq!(rt(&|_| {}).validate_for("s"), Ok(()));
     assert_eq!(rt(&|r| r.last_conversation_id.clear()).validate_for("s"), Ok(()));
-    let cases: [(&str, &RuntimePatch); 9] = [
+    let cases: [(&str, &RuntimePatch); 13] = [
         ("version", &|r| r.version = " seat-runtime/v1".into()),
         ("version", &|r| r.version = "seat-runtime/v2".into()),
         ("seat", &|r| r.seat = "other".into()),
@@ -471,6 +471,10 @@ fn runtime_snapshot_validate_for_is_strict() {
         ("last_conversation_id", &|r| r.last_conversation_id = "c\u{1b}1".into()),
         ("profile_rev", &|r| r.profile_rev = "r\n".into()),
         ("started_at", &|r| r.started_at = "t\u{7f}".into()),
+        ("quarantined_conversation_id", &|r| r.quarantined_conversation_id = "  --bad".into()),
+        ("quarantined_conversation_id", &|r| r.quarantined_conversation_id = "id\u{7f}".into()),
+        ("quarantined_reason", &|r| r.quarantined_reason = "reason\n".into()),
+        ("quarantined_at", &|r| r.quarantined_at = "time\t".into()),
     ];
     for (needle, patch) in cases {
         let snapshot = rt(patch);
@@ -478,4 +482,210 @@ fn runtime_snapshot_validate_for_is_strict() {
         assert!(err.as_ref().is_some_and(|e| e.0.contains(needle)), "{snapshot:?} -> {err:?}");
         assert!(!snapshot.is_valid_for("s"));
     }
+}
+
+#[test]
+fn quarantined_runtime_suppresses_only_poisoned_resume() -> TestResult {
+    let mut rt: RuntimeSnapshot = serde_json::from_str(
+        r#"{"version":"seat-runtime/v1","seat":"s","quarantined_conversation_id":" conv-1 ","quarantined_reason":"content_safety_poisoned","quarantined_at":"2026-01-01T00:00:00Z"}"#,
+    )?;
+    rt.validate_for("s")?;
+    assert!(rt.is_quarantined());
+    let spec = |resume: &str| LaunchSpec { resume: resume.into(), ..LaunchSpec::default() };
+    for resume in ["last", "continue", "conv-1"] {
+        assert!(resume_args(&spec(resume), Some(&rt)).is_empty());
+    }
+    assert_eq!(resume_args(&spec("conv-2"), Some(&rt)), ["--resume", "conv-2"]);
+    rt.last_conversation_id = "conv-1  ".into();
+    for resume in ["last", "continue", "conv-1", "conv-2"] {
+        assert!(resume_args(&spec(resume), Some(&rt)).is_empty());
+    }
+    rt.last_conversation_id = "conv-2".into();
+    for resume in ["last", "continue", "conv-2"] {
+        assert_eq!(resume_args(&spec(resume), Some(&rt)), ["--resume", "conv-2"]);
+    }
+    rt.last_conversation_id.clear();
+    rt.quarantined_conversation_id.clear();
+    assert!(resume_args(&spec("continue"), Some(&rt)).is_empty());
+    rt.last_conversation_id = "conv-2".into();
+    assert_eq!(resume_args(&spec("last"), Some(&rt)), ["--resume", "conv-2"]);
+    rt.last_conversation_id.clear();
+    rt.quarantined_reason = "   ".into();
+    assert!(!rt.is_quarantined());
+    assert_eq!(resume_args(&spec("last"), Some(&rt)), ["--continue"]);
+    Ok(())
+}
+
+#[test]
+fn launch_attachment_contract_is_bounded_and_strict() -> TestResult {
+    use serde_json::json;
+    let spec = |attachments| {
+        serde_json::from_value::<LaunchSpec>(json!({
+            "version": "launch-spec/v1", "seat": "s", "harness": "codex",
+            "attachments": attachments,
+        }))
+    };
+    let attachments = json!([
+        {"slot":"comms", "required":true, "params":{"region":"local"}},
+        {"slot":"board"},
+    ]);
+    let valid = spec(attachments.clone())?.validate()?;
+    assert_eq!(serde_json::to_value(valid)?["attachments"], attachments);
+    for bad in [
+        json!([{"required": true}]),
+        json!([{"slot":"metrics","unknown":"value"}]),
+        json!([{"slot":"metrics","params":{"region":5}}]),
+    ] {
+        assert!(spec(bad).is_err());
+    }
+    for bad in [
+        json!([{"slot":" comms"}]),
+        json!([{"slot":"Comms"}]),
+        json!([{"slot":"1comms"}]),
+        json!([{"slot":"comms"}, {"slot":"comms"}]),
+        json!([{"slot":"metrics","params":{"bad key":"value"}}]),
+        json!([{"slot":"metrics","params":{"key":"abc\u{7f}"}}]),
+        json!([{"slot":"metrics","params":{"key":"é".repeat(257)}}]),
+        json!([{"slot":"a".repeat(33)}]),
+        json!((0..17).map(|i| json!({"slot": format!("slot-{i}")})).collect::<Vec<_>>()),
+        json!([{"slot":"metrics","params": (0..17)
+            .map(|i| (format!("key-{i}"), "value"))
+            .collect::<std::collections::BTreeMap<_, _>>() }]),
+    ] {
+        assert!(spec(bad)?.validate().is_err());
+    }
+    assert!(serde_json::to_value(spec(json!([]))?)?.get("attachments").is_none());
+    assert!(spec(json!(null))?.attachments.is_empty());
+    for raw in [
+        r#"["metrics", false, {}]"#,
+        r#"{"Slot":"metrics"}"#,
+        r#"{"slot":null}"#,
+        r#"{"slot":"metrics","slot":"board"}"#,
+        r#"{"slot":"metrics","required":false,"required":true}"#,
+        r#"{"slot":"metrics","params":{},"params":{}}"#,
+        r#"{"slot":"metrics","params":{"region":"one","regio\u006e":"two"}}"#,
+        r#"{"slot":"metrics","params":null}"#,
+        r#"{"slot":"metrics","required":null}"#,
+    ] {
+        assert!(serde_json::from_str::<SeatAttachment>(raw).is_err(), "{raw}");
+        assert!(serde_json::from_str::<LaunchSpec>(&format!(r#"{{"attachments":[{raw}]}}"#)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_attachment_validation_and_banner() -> TestResult {
+    use serde_json::json;
+    let raw = json!({
+        "overall_status": "ok",
+        "attachments": [
+            {"slot":"metrics", "status":"ok"},
+            {"slot":"comms", "status":"unavailable", "provider":"fixture\u{1b}[31m",
+                "env_keys":["SLOT_TOKEN"], "warnings":[
+                    {"code":"auth", "message":"Access\nexpired", "hint":"Refresh credentials\u{7f}"}
+                ]
+            },
+        ],
+    });
+    let mut summary: StartupAttachments = serde_json::from_value(raw.clone())?;
+    assert!(validate_startup_attachments(&summary).is_err());
+    let banner = format_degraded_attachments_banner("s\u{1b}", &summary).ok_or("no banner")?;
+    assert!(banner.starts_with("[WARN] DEGRADED attachments on seat `s` (overall=ok):"));
+    assert!(banner.contains("comms") && !banner.contains("metrics"));
+    assert!(banner.contains("auth: Accessexpired") && banner.contains("Refresh credentials"));
+    assert!(!banner.chars().any(|c| c.is_control() && c != '\n'));
+    sanitize_startup_attachments(&mut summary);
+    validate_startup_attachments(&summary)?;
+    let state = State { startup_attachments: Some(summary.clone()), ..State::default() };
+    let decoded: State = serde_json::from_str(&to_go_json(&state)?)?;
+    assert_eq!(decoded.startup_attachments, Some(summary));
+    for (key, value) in [
+        ("slot", json!("slot\n")),
+        ("status", json!("unknown")),
+        ("env_keys", json!([""])),
+        ("env_keys", json!(["KEY=value"])),
+        ("env_keys", json!(["KEY\t"])),
+        ("env_keys", json!(["A".repeat(129)])),
+        ("env_keys", json!(vec!["KEY"; 17])),
+        ("warnings", json!(vec![json!({"message":"warning"}); 9])),
+        ("warnings", json!([{"message":"x".repeat(513)}])),
+    ] {
+        let mut bad = raw.clone();
+        bad["attachments"][1]["provider"] = json!("fixture");
+        bad["attachments"][1]["warnings"] = json!([]);
+        bad["attachments"][1][key] = value;
+        let summary = serde_json::from_value(bad)?;
+        assert!(validate_startup_attachments(&summary).is_err(), "{key}");
+    }
+    let mut ok: StartupAttachments = serde_json::from_value(json!({
+        "overall_status":"ok", "attachments":[{"slot":"comms","status":"ok"}],
+    }))?;
+    assert!(!is_degraded_attachments(&ok));
+    assert_eq!(format_degraded_attachments_banner("s", &ok), None);
+    ok.overall_status = "failed".into();
+    assert!(validate_startup_attachments(&ok).is_err());
+    Ok(())
+}
+
+#[test]
+fn startup_attachment_fields_and_json_size_boundaries() -> TestResult {
+    use serde_json::json;
+    let blank: StartupAttachments = serde_json::from_value(json!({"overall_status":"ok"}))?;
+    assert_eq!(serde_json::to_value(&blank)?, json!({"overall_status":"ok"}));
+    let mut raw = json!({
+        "ts": "é".repeat(32),
+        "overall_status": "degraded",
+        "attachments": [{
+            "slot": "metrics", "status": "degraded", "required": true, "duration_ms": 12,
+            "provider": "p".repeat(64),
+            "error": {"code": "c".repeat(64), "message": "m".repeat(256), "hint": "h".repeat(256)}
+        }],
+    });
+    let summary = serde_json::from_value(raw.clone())?;
+    validate_startup_attachments(&summary)?;
+    assert_eq!(serde_json::to_value(&summary)?, raw);
+    for (path, value) in [
+        ("/ts", json!("é".repeat(33))),
+        ("/ts", json!("time\n")),
+        ("/attachments/0/provider", json!("p".repeat(65))),
+        ("/attachments/0/error/code", json!("c".repeat(65))),
+        ("/attachments/0/error/message", json!("m".repeat(257))),
+        ("/attachments/0/error/hint", json!("h".repeat(257))),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).ok_or("missing field")? = value;
+        assert!(validate_startup_attachments(&serde_json::from_value(bad)?).is_err(), "{path}");
+    }
+    raw["attachments"] = json!([{"slot":"metrics","status":"ok","required":false,"duration_ms":0}]);
+    assert_eq!(serde_json::to_value(serde_json::from_value::<StartupAttachments>(raw)?)?["attachments"],
+        json!([{"slot":"metrics","status":"ok"}]));
+
+    let warning = AttachmentDiagnostic { code: "c".repeat(64), message: "m".repeat(256), hint: "h".into() };
+    let slot = StartupAttachmentResult {
+        slot: "metrics".into(),
+        status: "degraded".into(),
+        warnings: vec![warning; 8].into(),
+        ..StartupAttachmentResult::default()
+    };
+    let mut report = StartupAttachments {
+        overall_status: "degraded".into(),
+        attachments: vec![slot; 4].into(),
+        ..StartupAttachments::default()
+    };
+    let mut remaining = MAX_STARTUP_ATTACHMENTS_BYTES - to_go_json(&report)?.len();
+    for warning in report.attachments.make_mut().iter_mut().flat_map(|slot| slot.warnings.make_mut()) {
+        let increase = remaining.min(254);
+        warning.hint.push_str(&"h".repeat(increase));
+        remaining -= increase;
+    }
+    assert_eq!(to_go_json(&report)?.len(), MAX_STARTUP_ATTACHMENTS_BYTES);
+    validate_startup_attachments(&report)?;
+    let hint = &mut report.attachments.make_mut()[0].warnings.make_mut()[0].hint;
+    hint.push('h');
+    assert!(validate_startup_attachments(&report).is_err());
+    let hint = &mut report.attachments.make_mut()[0].warnings.make_mut()[0].hint;
+    hint.pop();
+    hint.replace_range(..1, "<");
+    assert!(validate_startup_attachments(&report).is_err());
+    Ok(())
 }

@@ -15,6 +15,13 @@ pub(crate) const ACTION_KEYS: &str = "keys";
 pub(crate) const ACTION_CONTINUE: &str = "continue";
 pub(crate) const ACTION_NOTIFY: &str = "notify_supervisor";
 
+pub(crate) const CONTENT_SAFETY_RULE_ID: &str = "content-safety-session-poisoned";
+const CONTENT_SAFETY_MATCH: &str = r"(?i)(the prompt could not be submitted|prohibited use|content safety filter|prompt contains sensitive words|blocked by.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)";
+
+fn is_notify_only_safety(rule: &UnstuckRule) -> bool {
+    rule.id == CONTENT_SAFETY_RULE_ID && rule.action == ACTION_NOTIFY && rule.payload.is_empty()
+}
+
 /// Supervisor guidance for the built-in workspace-trust rules. Workspace trust
 /// is a security decision: the built-ins only notify; approving it requires an
 /// explicit operator action or an explicit opt-in rule in `unstuck.json`.
@@ -174,10 +181,31 @@ pub(crate) fn builtin_rules() -> Vec<UnstuckRule> {
                 3,
             )
         },
+        UnstuckRule {
+            notify_supervisor: true,
+            match_when_modal: true,
+            suggested_action: "Deterministic content-safety / Prohibited Use block detected (0 retries sent; poisoned last_conversation_id quarantined). Start a fresh conversation with: haligward up <seat> --fresh --attach".into(),
+            ..rule(
+                CONTENT_SAFETY_RULE_ID,
+                "*",
+                CONTENT_SAFETY_MATCH,
+                ACTION_NOTIFY,
+                "",
+                30_000,
+                1,
+            )
+        },
     ]
 }
 
 pub(crate) fn validate_rule(rule: &UnstuckRule) -> Result<Regex, TransportError> {
+    if rule.id == CONTENT_SAFETY_RULE_ID {
+        return Err(coded("invalid_unstuck_action"));
+    }
+    validate_rule_fields(rule)
+}
+
+fn validate_rule_fields(rule: &UnstuckRule) -> Result<Regex, TransportError> {
     if rule.id.trim().is_empty() || rule.harness.trim().is_empty() || rule.match_regex.trim().is_empty()
     {
         return Err(coded("invalid_unstuck_rule"));
@@ -352,9 +380,12 @@ pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>,
             Err(e) => return Err(e.into()),
         }
     }
+    for r in custom.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
+        validate_rule(r)?;
+    }
     let merged = merge(builtin_rules(), custom);
     for r in &merged {
-        validate_rule(r)?;
+        validate_rule_fields(r)?;
     }
     Ok(merged)
 }
@@ -395,6 +426,9 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
+    for r in existing.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
+        validate_rule(r)?;
+    }
     if let Some(slot) = existing.iter_mut().find(|r| r.id == rule.id) {
         *slot = rule;
     } else {
@@ -580,20 +614,19 @@ impl Engine {
     ) -> Option<EngineMatch> {
         let Scan { window, screen, only_modal, allow_inject } = scan;
         let _ = self.reload(false);
-        let screen_trust = screen.filter(|s| self.trust_visible(harness, s));
-        let text = screen_trust.unwrap_or(window);
+        let screen_safety = screen.filter(|s| self.safety_visible(harness, s));
+        let safety_gate = screen_safety.is_some() || self.safety_visible(harness, window);
+        let screen_trust = screen.filter(|s| !safety_gate && self.trust_visible(harness, s));
+        let text = screen_safety.or(screen_trust).unwrap_or(window);
         // A visible workspace-trust prompt gates the whole evaluation: only
         // the notify-only trust rules may answer, and when they are cooling
         // down or exhausted the result is `None`, never a competing rule.
-        let trust_gate = screen_trust.is_some()
-            || self.compiled.iter().any(|(rule, re)| {
-                is_notify_only_trust(rule) && eligible(rule, harness, only_modal) && re.is_match(text)
-            });
+        let trust_gate = !safety_gate && (screen_trust.is_some() || self.trust_visible(harness, window));
         for (rule, re) in &self.compiled {
-            if !eligible(rule, harness, only_modal) {
-                continue;
-            }
-            if trust_gate && !is_notify_only_trust(rule) {
+            if !eligible(rule, harness, only_modal)
+                || (safety_gate && !is_notify_only_safety(rule))
+                || (trust_gate && !is_notify_only_trust(rule))
+            {
                 continue;
             }
             if !allow_inject && is_input_injecting(&rule.action) {
@@ -663,9 +696,11 @@ impl Engine {
     /// Side-effect-free (`HS-WAKE-007`): whether a notify-only
     /// workspace-trust rule for `harness` matches anywhere in `screen`.
     pub(crate) fn trust_visible(&self, harness: &str, screen: &str) -> bool {
-        self.compiled.iter().any(|(rule, re)| {
-            is_notify_only_trust(rule) && harness_matches(&rule.harness, harness) && re.is_match(screen)
-        })
+        visible(&self.compiled, harness, screen, is_notify_only_trust)
+    }
+
+    pub(crate) fn safety_visible(&self, harness: &str, screen: &str) -> bool {
+        visible(&self.compiled, harness, screen, is_notify_only_safety)
     }
 
     /// Side-effect-free (`HS-WAKE-009`): whether the rule `rule_id` is still
@@ -693,23 +728,31 @@ fn compile(rules: Vec<UnstuckRule>) -> Vec<(UnstuckRule, Regex)> {
         .collect()
 }
 
+fn visible(
+    compiled: &[(UnstuckRule, Regex)],
+    harness: &str,
+    text: &str,
+    filter: fn(&UnstuckRule) -> bool,
+) -> bool {
+    compiled.iter().any(|(rule, re)| {
+        filter(rule) && harness_matches(&rule.harness, harness) && re.is_match(text)
+    })
+}
+
 /// Stateless rule test (ignores cooldown/retry counters) for `rules test`.
 pub(crate) fn test_text(
     config_path: Option<&Path>,
     harness: &str,
     text: &str,
 ) -> Result<Option<UnstuckMatch>, TransportError> {
-    let mut compiled = Vec::new();
-    for r in load_rules(config_path)? {
-        let re = validate_rule(&r)?;
-        compiled.push((r, re));
-    }
-    // Same workspace-trust precedence as the live engine.
-    let trust_gate = compiled.iter().any(|(r, re)| {
-        is_notify_only_trust(r) && harness_matches(&r.harness, harness) && re.is_match(text)
-    });
+    let compiled = compile(load_rules(config_path)?);
+    let safety_gate = visible(&compiled, harness, text, is_notify_only_safety);
+    let trust_gate = !safety_gate && visible(&compiled, harness, text, is_notify_only_trust);
     for (r, re) in compiled {
-        if !harness_matches(&r.harness, harness) || (trust_gate && !is_notify_only_trust(&r)) {
+        if !harness_matches(&r.harness, harness)
+            || (safety_gate && !is_notify_only_safety(&r))
+            || (trust_gate && !is_notify_only_trust(&r))
+        {
             continue;
         }
         if re.is_match(text) {
@@ -981,6 +1024,36 @@ mod tests {
         assert_eq!(m.suggested_action, WORKSPACE_TRUST_SUGGESTED_ACTION, "{context}");
     }
 
+    #[test]
+    fn unstuck_safety_gate_covers_full_screen_cooldown_and_exhaustion() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut engine = engine_with(dir.path(), "absent.json", None)?;
+        let transient = "stream disconnected\nError ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let window = format!("{transient}\n{}", GENERIC_TRUST_MODALS[0]);
+        let screen = format!("Safety policy violation\n{window}");
+        let scan = Scan {
+            window: &window,
+            screen: Some(&screen),
+            only_modal: false,
+            allow_inject: true,
+        };
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        let hit = engine.evaluate_screen("codex", scan, true, now).ok_or("missing safety match")?;
+        assert_eq!((hit.rule_id.as_str(), hit.action.as_str(), hit.payload.as_str()), (CONTENT_SAFETY_RULE_ID, ACTION_NOTIFY, ""));
+        assert!(!hit.exhausted && hit.notify_supervisor);
+        assert!(engine.evaluate_screen("codex", scan, true, at(29)).is_none());
+        let exhausted = engine.evaluate_screen("codex", scan, true, at(30)).ok_or("missing exhaustion notice")?;
+        assert_eq!((exhausted.rule_id.as_str(), exhausted.action.as_str()), (CONTENT_SAFETY_RULE_ID, ACTION_NOTIFY));
+        assert!(exhausted.exhausted && exhausted.payload.is_empty());
+        assert!(engine.evaluate_screen("codex", scan, true, at(61)).is_none());
+        assert!(engine.safety_visible("codex", &screen));
+        let control = Scan { window: transient, screen: None, ..scan };
+        let hit = engine.evaluate_screen("codex", control, true, at(62)).ok_or("missing transient control")?;
+        assert_eq!((hit.rule_id.as_str(), hit.action.as_str(), hit.attempt), ("transient-stream-drop-retry", ACTION_CONTINUE, 1));
+        Ok(())
+    }
+
     // Claim: both built-in workspace-trust rules are declared notify-only
     // (`notify_supervisor` action, empty payload, supervisor flag, modal-eligible,
     // explicit-approval guidance) and still validate.
@@ -1006,7 +1079,7 @@ mod tests {
     #[test]
     fn unstuck_no_builtin_auto_approves_trust_modal() -> TestResult {
         for r in builtin_rules() {
-            let re = validate_rule(&r)?;
+            let re = validate_rule_fields(&r)?;
             for (harness, text, _) in trust_cases() {
                 if harness_matches(&r.harness, harness) && re.is_match(text) {
                     assert_eq!(r.action, ACTION_NOTIFY, "rule {} matched {text:?} for {harness}", r.id);

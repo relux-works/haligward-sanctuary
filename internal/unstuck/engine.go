@@ -51,6 +51,31 @@ func isNotifyOnlyTrust(r Rule) bool {
 	return false
 }
 
+func isNotifyOnlySafety(r Rule) bool {
+	return r.ID == ContentSafetyRuleID && r.Action == ActionNotifySupervisor && r.Payload == ""
+}
+
+// SafetyVisible reports whether the notify-only content-safety rule matches
+// anywhere in screen, independently of cooldown and retry limits.
+func (e *Engine) SafetyVisible(harness, screen string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.reloadLocked(false)
+	return e.safetyVisibleLocked(harness, screen)
+}
+
+func (e *Engine) safetyVisibleLocked(harness, screen string) bool {
+	if screen == "" {
+		return false
+	}
+	for _, c := range e.compiled {
+		if isNotifyOnlySafety(c.rule) && harnessMatches(c.rule.Harness, harness) && c.re.MatchString(screen) {
+			return true
+		}
+	}
+	return false
+}
+
 func eligible(r Rule, harness string, onlyModal bool) bool {
 	if !harnessMatches(r.Harness, harness) {
 		return false
@@ -75,9 +100,10 @@ func (e *Engine) Test(harness, text string) (MatchResult, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	_ = e.reloadLocked(false)
-	gate := e.trustGateLocked(harness, text, false)
+	safetyGate := e.safetyVisibleLocked(harness, text)
+	trustGate := !safetyGate && e.trustGateLocked(harness, text, false)
 	for _, c := range e.compiled {
-		if !harnessMatches(c.rule.Harness, harness) || (gate && !isNotifyOnlyTrust(c.rule)) {
+		if !harnessMatches(c.rule.Harness, harness) || (safetyGate && !isNotifyOnlySafety(c.rule)) || (trustGate && !isNotifyOnlyTrust(c.rule)) {
 			continue
 		}
 		if loc := c.re.FindString(text); loc != "" {
@@ -123,10 +149,8 @@ func (e *Engine) EvaluateSupervisionGated(harness, text string, onlyModal, allow
 }
 
 // EvaluateScreen is EvaluateSupervisionGated for a window cut from the full
-// visible screen. When a notify-only workspace-trust rule matches anywhere on
-// screen (HS-WAKE-007), only those trust rules are evaluated, against the
-// full screen, and every competing rule is suppressed, even when the prompt
-// sits above the clipped window. An empty screen skips that full-screen scan.
+// visible screen. A content-safety block takes precedence over workspace
+// trust, and each suppresses competing rules when visible above the window.
 func (e *Engine) EvaluateScreen(harness, window, screen string, onlyModal, allowInject bool, now time.Time) (MatchResult, bool) {
 	return e.evaluateInternal(harness, window, screen, onlyModal, allowInject, true, now)
 }
@@ -173,14 +197,22 @@ func (e *Engine) evaluateInternal(harness, window, screen string, onlyModal, all
 		now = time.Now()
 	}
 	text := window
-	gate := e.trustVisibleLocked(harness, screen)
-	if gate {
+	safetyGate := e.safetyVisibleLocked(harness, screen)
+	if safetyGate {
 		text = screen
 	} else {
-		gate = e.trustGateLocked(harness, text, onlyModal)
+		safetyGate = e.safetyVisibleLocked(harness, window)
+	}
+	trustGate := false
+	if !safetyGate {
+		if e.trustVisibleLocked(harness, screen) {
+			text, trustGate = screen, true
+		} else {
+			trustGate = e.trustGateLocked(harness, text, onlyModal)
+		}
 	}
 	for _, c := range e.compiled {
-		if !eligible(c.rule, harness, onlyModal) || (gate && !isNotifyOnlyTrust(c.rule)) {
+		if !eligible(c.rule, harness, onlyModal) || (safetyGate && !isNotifyOnlySafety(c.rule)) || (trustGate && !isNotifyOnlyTrust(c.rule)) {
 			continue
 		}
 		if !allowInject && IsInputInjecting(c.rule.Action) {

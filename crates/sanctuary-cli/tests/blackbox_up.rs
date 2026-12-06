@@ -501,6 +501,24 @@ fn assert_no_legacy(s: &str) {
     }
 }
 
+fn assert_up_error(sb: &Sandbox, output: &Output, exit: i32, code: &str, dry_run: bool) -> Res<Value> {
+    assert_eq!(output.status.code(), Some(exit), "{}", text(output));
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["home_dir"], json!(sb.dir.path()));
+    assert_eq!(report["dry_run"], dry_run);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error"], code);
+    assert!(report["message"].as_str().is_some_and(|message| !message.is_empty()));
+    let seats = report["seats"].as_array().ok_or("seats array")?;
+    if exit == 2 || code == "sessions_unreadable" {
+        assert!(seats.is_empty(), "expected empty seats for {code}: {seats:?}");
+    } else {
+        assert!(!seats.is_empty(), "expected preserved seat outcomes for {code}: {report}");
+    }
+    assert_eq!(report.as_object().map(serde_json::Map::len), Some(6));
+    Ok(report)
+}
+
 /// Runs `up cto --dry-run` with `chunks` written to a piped stdin, `gap`
 /// apart, then closes it; returns the output.
 fn up_with_stdin(sb: &Sandbox, fake: &str, chunks: &[&str], gap: Duration) -> Res<Output> {
@@ -822,30 +840,19 @@ fn up_rejects_invalid_specs_and_bins() -> Res<()> {
     let started = Instant::now();
     let out = sb.up(&["--all", "--dry-run", "--json", "--haligward-bin", &fake])?;
     assert!(started.elapsed() < Duration::from_secs(10), "FIFO blocked up");
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    let report: Value = serde_json::from_slice(&out.stdout)?;
-    assert_eq!(seat_report(&report, "good")?["ok"], json!(true));
+    assert_up_error(&sb, &out, 1, "invalid_seat_launch_spec", true)?;
     let refused = bad
         .iter()
         .map(|(dir, _)| *dir)
         .chain(["rtcorrupt", "rtoption", "fifo", "linked"]);
     for dir in refused {
-        let r = seat_report(&report, dir)?;
-        assert_eq!(
-            (r["ok"].as_bool(), r["code"].as_str()),
-            (Some(false), Some("invalid_seat_launch_spec")),
-            "{dir}: {r}"
-        );
+        let out = sb.up(&[dir, "--dry-run", "--json", "--haligward-bin", &fake])?;
+        assert_up_error(&sb, &out, 1, "invalid_seat_launch_spec", true)?;
     }
     // An explicitly selected symlinked seat directory is refused too.
     std::os::unix::fs::symlink(sb.path("sessions").join("good"), sb.path("sessions").join("alias"))?;
     let out = sb.up(&["alias", "--dry-run", "--json", "--haligward-bin", &fake])?;
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    let report: Value = serde_json::from_slice(&out.stdout)?;
-    assert_eq!(
-        seat_report(&report, "alias")?["code"].as_str(),
-        Some("invalid_seat_launch_spec")
-    );
+    assert_up_error(&sb, &out, 1, "invalid_seat_launch_spec", true)?;
     let out = sb.up(&["cwd", "--dry-run", "--haligward-bin", &fake])?;
     assert_eq!(out.status.code(), Some(1));
     assert!(
@@ -922,6 +929,123 @@ fn up_rejects_invalid_specs_and_bins() -> Res<()> {
         text(&out)
     );
     assert!(sb.invocations()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn up_json_errors_keep_the_exit_code_and_have_one_envelope() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let fake = sb.fake_str()?;
+    for (code, args) in [
+        ("unknown_flag", vec!["--unknown", "--dry-run", "--json=true"]),
+        ("invalid_boolean", vec!["--fresh=maybe", "--json", "--dry-run"]),
+        ("invalid_seat_arguments", vec!["one", "two", "--json", "--dry-run"]),
+        ("invalid_seat_selection", vec!["one", "--all", "--json", "--dry-run"]),
+        ("invalid_request", vec!["one", "--tag", "group", "--json", "--dry-run"]),
+        ("invalid_request", vec!["--json", "--dry-run"]),
+        ("invalid_seat_name", vec!["../seat", "--json", "--dry-run"]),
+        ("unsupported_interactive_backend", vec!["one", "--backend", "other", "--json", "--dry-run"]),
+        ("invalid_duration", vec!["one", "--timeout", "soon", "--json", "--dry-run"]),
+        ("invalid_haligward_bin", vec!["one", "--haligward-bin=-bin", "--json", "--dry-run"]),
+    ] {
+        let out = sb.up(&args)?;
+        assert_up_error(&sb, &out, 2, code, true)?;
+    }
+    let mut child = sb.command()
+        .args(["up", "--unknown", "--dry-run", "--home"])
+        .arg(sb.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin")?.write_all(br#"{"launch_specs":[]}"#)?;
+    let output = wait_child(child, Duration::from_secs(5))?;
+    assert_up_error(&sb, &output, 2, "unknown_flag", true)?;
+
+    use std::os::unix::ffi::OsStringExt;
+    let out = sb.command()
+        .args(["up", "--seat"])
+        .arg(std::ffi::OsString::from_vec(vec![0xff]))
+        .args(["--dry-run", "--json", "--home"])
+        .arg(sb.dir.path())
+        .output()?;
+    assert_up_error(&sb, &out, 2, "invalid_utf8_arg", true)?;
+
+    std::fs::write(sb.path("sessions"), b"not a directory")?;
+    let out = sb.up(&["--all", "--json", "--haligward-bin", &fake])?;
+    assert_up_error(&sb, &out, 1, "sessions_unreadable", false)?;
+    let out = sb.up(&["--unknown", "--json=false"])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("unknown_flag"));
+    assert!(sb.invocations()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()> {
+    use std::{io::{BufRead, BufReader}, os::unix::net::UnixListener};
+    let sb = Sandbox::new()?;
+    let seat = "late-quarantine";
+    let fake = sb.fake_str()?;
+    sb.write_seat(seat, &json!({
+        "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"last", "mode":"headless",
+    }), Some(&json!({
+        "version":"seat-runtime/v1", "seat":seat, "last_conversation_id":"late-id",
+    })))?;
+    let dir = sb.seat_dir(seat)?;
+    let before = sb.up(&[seat, "--dry-run", "--json", "--haligward-bin", &fake])?;
+    assert!(before.status.success(), "{}", text(&before));
+    let before: Value = serde_json::from_slice(&before.stdout)?;
+    let before_args = json_strings(&seat_report(&before, seat)?["haligward_args"]);
+    assert!(before_args.windows(2).any(|pair| pair == ["--resume", "late-id"]));
+
+    let socket = dir.join("host.sock");
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let old_host = std::thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for expected in ["status", "stop"] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut raw = String::new();
+            BufReader::new(&stream).read_line(&mut raw)?;
+            let request: Value = serde_json::from_str(&raw)?;
+            assert_eq!(request["op"], expected);
+            if expected == "stop" {
+                assert!(dir.join("up.lock").is_file());
+                let runtime = json!({
+                    "version":"seat-runtime/v1", "seat":seat, "quarantined_conversation_id":"late-id",
+                    "quarantined_reason":"content_safety_poisoned", "quarantined_at":"2026-01-01T00:00:00Z",
+                });
+                std::fs::write(dir.join("runtime.json"), runtime.to_string())?;
+                std::fs::remove_file(&socket)?;
+            }
+            writeln!(stream, "{}", json!({"code":"ok","state":{"execution":seat,"epoch":1}}))?;
+        }
+        Ok(())
+    });
+    sb.track(seat);
+    let out = sb.up(&[seat, "--restart", "--json", "--haligward-bin", &fake])?;
+    old_host.join().map_err(|_| "old host fixture failed")??;
+    assert!(out.status.success(), "{}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let row = seat_report(&report, seat)?;
+    assert_eq!(row["action"], "restarted");
+    let args = json_strings(&row["haligward_args"]);
+    assert!(args.iter().all(|arg| !matches!(arg.as_str(), "--resume" | "--continue" | "late-id")));
+    let calls = sb.wait_invocations(1)?;
+    assert_eq!(calls.first().map(|(_, argv, _)| argv), Some(&args));
+    assert!(sb.run(&["stop", "--execution", seat])?.status.success());
+    sb.wait_host_gone(seat)?;
     Ok(())
 }
 
@@ -1072,6 +1196,335 @@ fn up_live_restart_preserves_state() -> Res<()> {
     );
     sb.wait_dead(second_pid)?;
     sb.wait_host_gone("cto")?;
+    Ok(())
+}
+
+#[test]
+fn up_fresh_restarts_live_seat_and_keeps_durable_state() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let seat = "fresh-seat";
+    let runtime = json!({
+        "version": "seat-runtime/v1", "seat": seat, "last_conversation_id": "previous",
+        "quarantined_conversation_id": "older",
+        "quarantined_reason": "content_safety_poisoned",
+        "quarantined_at": "2026-01-01T00:00:00Z",
+        "profile_rev": "rev-1",
+    });
+    sb.write_seat(
+        seat,
+        &json!({
+            "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"last",
+        }),
+        Some(&runtime),
+    )?;
+    let fake = sb.fake_str()?;
+    sb.track(seat);
+    let initial = sb.up(&[seat, "--json", "--haligward-bin", &fake])?;
+    assert!(initial.status.success(), "{}", text(&initial));
+    let initial: Value = serde_json::from_slice(&initial.stdout)?;
+    assert!(initial.get("fresh").is_none());
+    assert!(
+        json_strings(&seat_report(&initial, seat)?["haligward_args"]).contains(&"previous".into())
+    );
+    let (pid, _, _) = sb
+        .wait_invocations(1)?
+        .into_iter()
+        .next()
+        .ok_or("missing invocation")?;
+    for args in [
+        vec![
+            "goal",
+            "set",
+            "--objective",
+            "Retain objective",
+            "--grace-ms",
+            "60000",
+        ],
+        vec![
+            "reminders",
+            "add",
+            "--id",
+            "retain-reminder",
+            "--prompt",
+            "Reminder",
+            "--after",
+            "1h",
+        ],
+        vec![
+            "hooks",
+            "add",
+            "--id",
+            "retain-hook",
+            "--on",
+            "goal_stalled",
+            "--notify-execution",
+            seat,
+        ],
+    ] {
+        let mut args = args;
+        args.extend(["--execution", seat]);
+        let out = sb.run(&args)?;
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    let epoch = sb.status(seat)?["state"]["epoch"]
+        .as_u64()
+        .ok_or("missing epoch")?;
+    let rt_path = sb.path(&format!("sessions/{seat}/runtime.json"));
+    let before = std::fs::read(&rt_path)?;
+    let plan = sb.up(&[
+        seat,
+        "--reset-resume",
+        "--dry-run",
+        "--json",
+        "--haligward-bin",
+        &fake,
+    ])?;
+    assert!(
+        plan.status.success() && plan.stderr.is_empty(),
+        "{}",
+        text(&plan)
+    );
+    let plan: Value = serde_json::from_slice(&plan.stdout)?;
+    assert_eq!(plan["fresh"], true);
+    assert_eq!(plan["dry_run"], true);
+    let planned = seat_report(&plan, seat)?;
+    assert_eq!(planned["action"], "dry_run");
+    assert!(
+        json_strings(&planned["haligward_args"])
+            .iter()
+            .all(|a| a != "--resume" && a != "--continue")
+    );
+    assert_eq!(std::fs::read(&rt_path)?, before);
+    assert_eq!(sb.status(seat)?["state"]["epoch"], epoch);
+
+    let fresh = sb.up(&[seat, "--fresh", "--json", "--haligward-bin", &fake])?;
+    assert!(
+        fresh.status.success() && fresh.stderr.is_empty(),
+        "{}",
+        text(&fresh)
+    );
+    let fresh: Value = serde_json::from_slice(&fresh.stdout)?;
+    assert_eq!(fresh["fresh"], true);
+    let row = seat_report(&fresh, seat)?;
+    assert_eq!(row["action"], "restarted");
+    let start = json_strings(&row["sanctuary_args"]);
+    assert!(start.contains(&"--resume-stopped=true".into()) && !start.contains(&"--fresh".into()));
+    sb.wait_dead(pid)?;
+    let calls = sb.wait_invocations(2)?;
+    let (new_pid, argv, _) = calls
+        .iter()
+        .find(|(p, _, _)| *p != pid)
+        .ok_or("no new workload")?;
+    assert_eq!(*argv, json_strings(&row["haligward_args"]));
+    assert!(argv.iter().all(|a| a != "--continue" && a != "--resume"));
+    let rt: Value = serde_json::from_slice(&std::fs::read(&rt_path)?)?;
+    let mut wanted = runtime;
+    wanted
+        .as_object_mut()
+        .ok_or("runtime object")?
+        .remove("last_conversation_id");
+    assert_eq!(rt, wanted);
+    assert_eq!(
+        std::fs::metadata(&rt_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let status = sb.status(seat)?;
+    let state = &status["state"];
+    assert!(state["epoch"].as_u64().is_some_and(|next| next > epoch));
+    assert_eq!(state["stop_requested"], false);
+    assert_eq!(state["goal"]["spec"]["objective"], "Retain objective");
+    assert_eq!(state["reminders"][0]["id"], "retain-reminder");
+    assert_eq!(state["wake_hooks"][0]["id"], "retain-hook");
+    assert!(sb.run(&["stop", "--execution", seat])?.status.success());
+    sb.wait_dead(*new_pid)?;
+    sb.wait_host_gone(seat)?;
+    Ok(())
+}
+
+#[test]
+fn startup_attachments_are_visible_on_all_six_surfaces() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let seat = "cto";
+    let fake = sb.fake_str()?;
+    sb.write_seat(
+        seat,
+        &json!({
+            "version":"launch-spec/v1", "seat":seat, "harness":"codex",
+            "attachments":[{"slot":"comms","required":true},{"slot":"metrics"}],
+        }),
+        None,
+    )?;
+    let dir = sb.seat_dir(seat)?;
+    let log = dir.join("startup.log");
+    let mut summary = json!({
+        "seat":seat, "overall_status":"degraded",
+        "attachments":[
+            {"slot":"comms","status":"degraded","provider":"fixture","env_keys":["SLOT_KEY"],
+             "warnings":[{"code":"unavailable","message":"Access expired\u{1b}",
+                             "hint":"Refresh credentials"}]},
+            {"slot":"metrics","status":"ok"},
+        ],
+        "env":{"SLOT_KEY":"private-value"},
+    });
+    std::fs::write(&log, format!("{summary}\n"))?;
+    let dry = sb.up(&[seat, "--dry-run", "--json", "--haligward-bin", &fake])?;
+    assert!(
+        dry.status.success() && dry.stderr.is_empty(),
+        "{}",
+        text(&dry)
+    );
+    let dry: Value = serde_json::from_slice(&dry.stdout)?;
+    assert_eq!(
+        seat_report(&dry, seat)?["startup_attachments"]["overall_status"],
+        "degraded"
+    );
+    assert!(!dir.join("state.json").exists() && !dir.join("up.lock").exists());
+    let request = json!({"launch_specs": [{"seat":seat}]}).to_string();
+    let piped = up_with_stdin(&sb, &fake, &[&request], Duration::from_millis(150))?;
+    assert!(
+        piped.status.success() && piped.stderr.is_empty(),
+        "{}",
+        text(&piped)
+    );
+    let piped: Value = serde_json::from_slice(&piped.stdout)?;
+    assert_eq!(
+        seat_report(&piped, seat)?["startup_attachments"]["overall_status"],
+        "degraded"
+    );
+    sb.track(seat);
+    let started = sb.up(&[seat, "--json", "--haligward-bin", &fake])?;
+    assert!(
+        started.status.success() && started.stderr.is_empty(),
+        "{}",
+        text(&started)
+    );
+    let started: Value = serde_json::from_slice(&started.stdout)?;
+    assert_eq!(
+        seat_report(&started, seat)?["startup_attachments"]["overall_status"],
+        "degraded"
+    );
+
+    for degraded in [true, false] {
+        if !degraded {
+            summary["overall_status"] = json!("ok");
+            summary["attachments"][0]["status"] = json!("ok");
+            summary["attachments"][0]
+                .as_object_mut()
+                .ok_or("attachment object")?
+                .remove("warnings");
+            std::fs::write(&log, serde_json::to_vec_pretty(&summary)?)?;
+        }
+        let expected = if degraded { "degraded" } else { "ok" };
+        let st = sb.status(seat)?;
+        let state_summary = &st["state"]["startup_attachments"];
+        assert_eq!(state_summary["overall_status"], expected);
+        assert!(state_summary.get("env").is_none());
+        assert_eq!(state_summary["attachments"][0]["env_keys"][0], "SLOT_KEY");
+        let inspect = sb.run(&["inspect", "--execution", seat])?;
+        assert!(inspect.status.success(), "{}", text(&inspect));
+        let inspect: Value = serde_json::from_slice(&inspect.stdout)?;
+        assert_eq!(&inspect["startup_attachments"], state_summary);
+        assert_eq!(&inspect["state"]["startup_attachments"], state_summary);
+        let guide = sb.run(&["guide", "--execution", seat])?;
+        assert!(guide.status.success(), "{}", text(&guide));
+        let guide = String::from_utf8(guide.stdout)?;
+        assert!(guide.contains("Attachments") && guide.contains(expected));
+        assert_eq!(guide.contains("[WARN] DEGRADED"), degraded);
+        assert_eq!(guide.contains("Refresh credentials"), degraded);
+        assert!(!guide.contains('\u{1b}'));
+        let report = sb.run(&[
+            "doctor",
+            "--execution",
+            seat,
+            "--json",
+            "--check-clis=false",
+        ])?;
+        assert!(report.status.success(), "{}", text(&report));
+        let report: Value = serde_json::from_slice(&report.stdout)?;
+        let findings = report["findings"].as_array().ok_or("missing findings")?;
+        let attachment = findings.iter().find(|f| f["code"] == "degraded_attachment");
+        if degraded {
+            let finding = attachment.ok_or("missing degraded attachment finding")?;
+            assert_eq!(finding["subject"], "comms");
+            assert_eq!(finding["hint"], "Refresh credentials");
+        } else {
+            assert!(attachment.is_none());
+        }
+        let up = sb.up(&[seat, "--haligward-bin", &fake])?;
+        assert!(up.status.success(), "{}", text(&up));
+        assert_eq!(
+            String::from_utf8_lossy(&up.stderr).contains("[WARN] DEGRADED"),
+            degraded
+        );
+        assert!(!String::from_utf8_lossy(&up.stdout).contains("[WARN]"));
+
+        let attach = sb
+            .command()
+            .args(["attach", "--execution", seat, "--home"])
+            .arg(sb.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let attach = wait_child(attach, Duration::from_secs(8))?;
+        assert!(attach.status.success(), "{}", text(&attach));
+        let stderr = String::from_utf8(attach.stderr)?;
+        assert_eq!(stderr.starts_with("[WARN] DEGRADED"), degraded, "{stderr}");
+        assert_eq!(stderr.contains("Refresh credentials"), degraded, "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn start_attachment_flag_overrides_env_and_serve_refuses_raw_env() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let report = |status| {
+        json!({
+            "overall_status":status, "attachments":[{"slot":"identity","status":status}],
+        })
+        .to_string()
+    };
+    let file = sb.path("startup-report.jsonl");
+    std::fs::write(&file, format!("{}\n{}\n", report("ok"), report("degraded")))?;
+    for (seat, from_flag) in [("from-env", false), ("from-flag", true)] {
+        sb.track(seat);
+        let mut cmd = sb.command();
+        cmd.env("HALIGWARD_STARTUP_ATTACHMENTS", report("ok"))
+            .args([
+                "start",
+                "--detach",
+                "--execution",
+                seat,
+                "--mode",
+                "interactive",
+                "--cmd",
+                "/bin/sleep 30",
+                "--home",
+            ])
+            .arg(sb.dir.path());
+        if from_flag {
+            cmd.arg("--startup-attachments").arg(&file);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            sb.status(seat)?["state"]["startup_attachments"]["overall_status"],
+            if from_flag { "degraded" } else { "ok" }
+        );
+    }
+    let error = sb.run(&[
+        "serve",
+        "--execution",
+        "invalid",
+        "--adapter",
+        "json-fixture",
+        "--startup-attachments",
+        r#"{"overall_status":"ok","env":{"SLOT_KEY":"private-value"}}"#,
+    ])?;
+    assert_eq!(error.status.code(), Some(2), "{}", text(&error));
+    let stderr = String::from_utf8(error.stderr)?;
+    assert!(stderr.contains("invalid_startup_attachments") && !stderr.contains("private-value"));
     Ok(())
 }
 

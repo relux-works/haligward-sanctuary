@@ -86,8 +86,11 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
     let mut runner = None;
     let mut interrupted = Vec::new();
     let result: Result<(), TransportError> = match op {
-        ControlOp::Status
-        | ControlOp::GoalStatus
+        ControlOp::Status => {
+            host.refresh_startup_attachments();
+            Ok(())
+        }
+        ControlOp::GoalStatus
         | ControlOp::HookList
         | ControlOp::ReminderList
         | ControlOp::ModelStatus => Ok(()),
@@ -677,7 +680,10 @@ async fn watch_workload(host: Arc<Host>) {
         }
     };
     tokio::select! {
-        () = wait_runner => host.trigger_shutdown(),
+        () = wait_runner => {
+            let _ = host.poll_runner_output(true).await;
+            host.trigger_shutdown();
+        }
         () = wait_native => {
             if let Some((session, expected_gen)) = native {
                 let mut reader_done = session.reader_done();

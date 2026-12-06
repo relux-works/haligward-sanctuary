@@ -51,6 +51,7 @@ func cloneState(s State) State {
 	}
 	s.Records = slices.Clone(s.Records)
 	s.UnstuckEvents = slices.Clone(s.UnstuckEvents)
+	s.StartupAttachments = cloneStartupAttachments(s.StartupAttachments)
 	s.WakeHooks = slices.Clone(s.WakeHooks)
 	for i := range s.WakeHooks {
 		s.WakeHooks[i].Events = slices.Clone(s.WakeHooks[i].Events)

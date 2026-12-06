@@ -26,6 +26,7 @@ type UpStatus string
 
 const (
 	UpStatusStarted        UpStatus = "started"
+	UpStatusRestarted      UpStatus = "restarted"
 	UpStatusAlreadyRunning UpStatus = "already_running"
 	UpStatusDryRun         UpStatus = "dry_run"
 	UpStatusError          UpStatus = "error"
@@ -49,36 +50,40 @@ type UpOptions struct {
 	HaligwardBin    string
 	HaligwardBinSet bool
 	Restart         bool
+	Fresh           bool
 	DryRun          bool
 	ProbeTimeout    time.Duration
 }
 
 // UpSeatPlan describes one discovered declarative seat ready for launch or skip.
 type UpSeatPlan struct {
-	Seat          string                      `json:"seat"`
-	Harness       string                      `json:"harness"`
-	Environment   string                      `json:"environment,omitempty"`
-	Mode          string                      `json:"mode,omitempty"`
-	Backend       string                      `json:"backend"`
-	Supervisor    string                      `json:"supervisor,omitempty"`
-	Cwd           string                      `json:"cwd,omitempty"`
-	Tags          []string                    `json:"tags,omitempty"`
-	HostAlive     bool                        `json:"host_alive"`
-	Banner        string                      `json:"banner"`
-	Status        UpStatus                    `json:"status"`
-	SanctuaryArg  []string                    `json:"sanctuary_args,omitempty"`
-	HaligwardArgs []string                    `json:"haligward_args,omitempty"`
-	TmuxCommand   []string                    `json:"tmux_command,omitempty"`
-	RunnerPlan    *runner.Plan                `json:"runner_plan,omitempty"`
-	Error         string                      `json:"error,omitempty"`
-	Spec          launchspec.LaunchSpec       `json:"-"`
-	Runtime       *launchspec.RuntimeSnapshot `json:"-"`
+	Seat               string                      `json:"seat"`
+	Harness            string                      `json:"harness"`
+	Environment        string                      `json:"environment,omitempty"`
+	Mode               string                      `json:"mode,omitempty"`
+	Backend            string                      `json:"backend"`
+	Supervisor         string                      `json:"supervisor,omitempty"`
+	Cwd                string                      `json:"cwd,omitempty"`
+	Tags               []string                    `json:"tags,omitempty"`
+	HostAlive          bool                        `json:"host_alive"`
+	Banner             string                      `json:"banner"`
+	Status             UpStatus                    `json:"status"`
+	SanctuaryArg       []string                    `json:"sanctuary_args,omitempty"`
+	HaligwardArgs      []string                    `json:"haligward_args,omitempty"`
+	TmuxCommand        []string                    `json:"tmux_command,omitempty"`
+	RunnerPlan         *runner.Plan                `json:"runner_plan,omitempty"`
+	Error              string                      `json:"error,omitempty"`
+	Spec               launchspec.LaunchSpec       `json:"-"`
+	Runtime            *launchspec.RuntimeSnapshot `json:"-"`
+	StartupAttachments *StartupAttachments         `json:"startup_attachments,omitempty"`
+	haligwardBin       string
 }
 
 // UpReport aggregates planned/executed seat launches for a Sanctuary `up` call.
 type UpReport struct {
 	HomeDir string       `json:"home_dir"`
 	DryRun  bool         `json:"dry_run"`
+	Fresh   bool         `json:"fresh,omitempty"`
 	Seats   []UpSeatPlan `json:"seats"`
 }
 
@@ -110,6 +115,7 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 	report := UpReport{
 		HomeDir: homeDir,
 		DryRun:  opts.DryRun,
+		Fresh:   opts.Fresh,
 		Seats:   []UpSeatPlan{},
 	}
 
@@ -151,6 +157,7 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 	}
 	explicit := seatArg != ""
 	planEnv := RunnerPlanEnv()
+	effectiveRestart := opts.Restart || opts.Fresh
 
 	for _, name := range seatNames {
 		paths := ResolveSessionPaths(homeDir, name, "", "", "")
@@ -191,9 +198,9 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 		if tagFilter != "" && !spec.HasTag(tagFilter) {
 			continue
 		}
-		rtPtr, rterr := loadRuntime(paths.SessionDir, name)
-		if rterr != nil {
-			seatError("invalid_seat_launch_spec", "runtime.json: "+rterr.Error())
+		rtPtr, err := loadRuntime(paths.SessionDir, name)
+		if err != nil {
+			seatError("invalid_seat_launch_spec", "runtime.json: "+err.Error())
 			continue
 		}
 
@@ -207,6 +214,10 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 		}
 		effectiveSpec := spec
 		effectiveSpec.Backend = backend
+		if opts.Fresh {
+			effectiveSpec.Resume = ""
+			rtPtr = nil
+		}
 
 		launch := BuildUpLaunch(homeDir, haligwardBin, effectiveSpec, backend, rtPtr, currentDir, planEnv)
 		plan := UpSeatPlan{
@@ -224,6 +235,7 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 			RunnerPlan:    launch.RunnerPlan,
 			Spec:          effectiveSpec,
 			Runtime:       rtPtr,
+			haligwardBin:  haligwardBin,
 		}
 		// Every planning check runs before anything is probed, stopped or
 		// spawned.
@@ -238,10 +250,11 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 		// Three-state probe: only a positively gone host (absent or refusing
 		// socket inode AND a free host.lock) may be cold-started; an
 		// indeterminate one fails this seat closed.
-		probe := ProbeHost(ctx, paths, timeout)
+		probe := probeHost(ctx, paths, timeout, opts.DryRun)
+		plan.StartupAttachments, _ = ValidateAndSanitizeStartupAttachments(probe.State.StartupAttachments)
 		if probe.Err != nil {
 			code := "host_unavailable"
-			if opts.Restart {
+			if effectiveRestart {
 				code = "restart_stop_failed"
 			}
 			plan.Status = UpStatusError
@@ -254,13 +267,13 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 
 		modeLabel := "saved"
 		status := UpStatusDryRun
-		if hostAlive && !opts.Restart {
+		if hostAlive && !effectiveRestart {
 			status = UpStatusAlreadyRunning
 			modeLabel = "running"
 		} else if opts.DryRun {
 			status = UpStatusDryRun
 			modeLabel = "dry-run"
-		} else if hostAlive && opts.Restart {
+		} else if hostAlive && effectiveRestart {
 			modeLabel = "restarted"
 		}
 		plan.HostAlive = hostAlive
@@ -269,6 +282,15 @@ func PlanUp(ctx context.Context, opts UpOptions) (UpReport, error) {
 		report.Seats = append(report.Seats, plan)
 	}
 
+	for i := range report.Seats {
+		plan := &report.Seats[i]
+		if plan.StartupAttachments == nil {
+			paths := ResolveSessionPaths(homeDir, plan.Seat, "", "", "")
+			if present, err := launchspec.SeatDirPresent(paths.SessionDir); err == nil && present {
+				plan.StartupAttachments = ReadUpStartupAttachments(paths, plan.Seat, State{})
+			}
+		}
+	}
 	return report, nil
 }
 
@@ -288,6 +310,10 @@ type HostProbe struct {
 // ProbeHost classifies the host of paths (Rust `probe_host` parity). Each
 // status call is bounded by timeout.
 func ProbeHost(ctx context.Context, paths SessionPaths, timeout time.Duration) HostProbe {
+	return probeHost(ctx, paths, timeout, false)
+}
+
+func probeHost(ctx context.Context, paths SessionPaths, timeout time.Duration, readOnly bool) HostProbe {
 	info, err := os.Lstat(paths.HostSocket)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -297,7 +323,12 @@ func ProbeHost(ctx context.Context, paths SessionPaths, timeout time.Duration) H
 		return HostProbe{Err: errors.New("host.sock is not a socket")}
 	default:
 		pctx, cancel := context.WithTimeout(ctx, timeout)
-		resp, cerr := Call(pctx, paths.HostSocket, Request{Op: "status"})
+		op := ControlOperation("status")
+		if readOnly {
+			// hook.list returns the snapshot without status side effects.
+			op = HookListOp
+		}
+		resp, cerr := Call(pctx, paths.HostSocket, Request{Op: op})
 		cancel()
 		if cerr == nil && resp.Code == "ok" {
 			return HostProbe{Live: true, State: resp.State}
@@ -448,6 +479,34 @@ func loadRuntime(sessionDir, seat string) (*launchspec.RuntimeSnapshot, error) {
 		return nil, err
 	}
 	return &rt, nil
+}
+
+// RefreshLaunch rereads runtime.json and rebuilds the launch after the old
+// host has exited. The caller holds the seat's up.lock.
+func (p *UpSeatPlan) RefreshLaunch(homeDir, sessionDir string, fresh bool) error {
+	rt, err := loadRuntime(sessionDir, p.Seat)
+	if err != nil {
+		return fmt.Errorf("invalid_seat_launch_spec: runtime.json: %w", err)
+	}
+	if fresh {
+		p.Spec.Resume = ""
+		rt = nil
+	}
+	var cwd string
+	var env []string
+	if p.RunnerPlan != nil {
+		cwd, env = p.RunnerPlan.Cwd, p.RunnerPlan.Env
+	}
+	launch := BuildUpLaunch(homeDir, p.haligwardBin, p.Spec, p.Backend, rt, cwd, env)
+	if refusal := checkRunnerPlan(launch.RunnerPlan); refusal != "" {
+		return errors.New(refusal)
+	}
+	p.Runtime = rt
+	p.SanctuaryArg = launch.SanctuaryArgs
+	p.HaligwardArgs = launch.HaligwardArgs
+	p.TmuxCommand = launch.TmuxCommand
+	p.RunnerPlan = launch.RunnerPlan
+	return nil
 }
 
 // discoverSeatNames returns the explicit seat, or every real directory under

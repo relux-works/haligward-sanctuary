@@ -629,6 +629,9 @@ func inspectCmd(args []string) {
 		"features":                     st.Features,
 		"state":                        st,
 	}
+	if st.StartupAttachments != nil {
+		out["startup_attachments"] = st.StartupAttachments
+	}
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 	if resp.Code != "ok" {
 		os.Exit(1)
@@ -723,6 +726,9 @@ func attachCmd(args []string) {
 		fail(err.Error(), 1)
 	}
 	st := statusResp.State
+	if banner := sessionhost.FormatDegradedAttachmentsBanner(st.Execution, st.StartupAttachments); banner != "" {
+		fmt.Fprintln(os.Stderr, banner)
+	}
 	if st.AccessMode == sessionhost.AccessLocked || (st.Features != nil && !st.Features.ExternalAttach) {
 		fail(sessionhost.ErrAccessLocked.Error(), 1)
 	}

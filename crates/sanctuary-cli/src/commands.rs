@@ -359,6 +359,14 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     let mut text = format!(
         "Sanctuary session: {execution}\nMode: {mode}; interactive backend: {backend}; access: {access}\n\nhaligward-sanctuary guide --execution {execution}\nhaligward-sanctuary status --execution {execution}\nhaligward-sanctuary inspect --execution {execution}\n\nTier 1: haligward-sanctuary wait --execution {execution} --timeout 30m --format json\nWait delivers and ACKs notices out of band. Exit 0: delivery; 124: timeout; 1: host error; 2: invalid arguments.\nTier 2: when no wait subscriber is connected, interactive delivery uses an atomic paste after the empty-input draft guard.\nUse enqueue/send --prompt TEXT; --urgent prioritizes the notice, and --interrupt implies urgent and preempts the active turn.\n"
     );
+    if let Some(summary) = &s.startup_attachments
+        && validate_startup_attachments(summary).is_ok()
+    {
+        text.push_str(&format!("\nAttachments: {}\n", summary.overall_status));
+        if let Some(banner) = format_degraded_attachments_banner(execution, summary) {
+            text.push_str(&format!("{banner}\n"));
+        }
+    }
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
     }
@@ -548,12 +556,101 @@ pub(crate) fn read_pipe_window(file: &std::fs::File, probe: Duration, complete: 
     raw
 }
 
-async fn up(args: &[String]) -> Result<u8> {
-    let f = Flags::parse(
-        args,
-        "home seat tag backend timeout runtime-provider haligward-bin",
-        "all restart dry-run json",
-    )?;
+const UP_VALUE_FLAGS: &[&str] = &[
+    "home",
+    "seat",
+    "tag",
+    "backend",
+    "timeout",
+    "runtime-provider",
+    "haligward-bin",
+];
+
+/// Reads the reporting flags even when the full argument list is invalid.
+fn up_reporting_flag<'a>(args: &'a [String], name: &str, boolean: bool) -> Option<&'a str> {
+    let mut value = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        if argument == "--" {
+            break;
+        }
+        let Some(flag) = argument.strip_prefix("--").or_else(|| argument.strip_prefix('-')) else {
+            index += 1;
+            continue;
+        };
+        let (flag, inline) = flag.split_once('=').map_or((flag, None), |(key, val)| (key, Some(val)));
+        if flag == name {
+            value = if boolean {
+                Some(inline.unwrap_or("true"))
+            } else {
+                inline.or_else(|| args.get(index + 1).map(String::as_str))
+            };
+        }
+        if inline.is_none() && UP_VALUE_FLAGS.contains(&flag) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    value
+}
+
+fn up_error_with_seats(
+    home_dir: &std::path::Path,
+    dry_run: bool,
+    seats: &[transport::UpSeatResult],
+    error: &CliError,
+) -> Result<u8> {
+    let (code, message) = error.message.split_once(": ").unwrap_or((&error.message, &error.message));
+    emit(&json!({
+        "home_dir": home_dir.to_string_lossy(),
+        "dry_run": dry_run,
+        "ok": false,
+        "error": code,
+        "message": message,
+        "seats": seats,
+    }))?;
+    Ok(error.exit)
+}
+
+fn up_error(home_dir: &std::path::Path, dry_run: bool, error: &CliError) -> Result<u8> {
+    up_error_with_seats(home_dir, dry_run, &[], error)
+}
+
+fn up_json_requested(args: &[String]) -> bool {
+    match up_reporting_flag(args, "json", true) {
+        Some(val) => parse_bool(val).unwrap_or(true),
+        None => piped_launch_specs_request(),
+    }
+}
+
+fn up_argument_error(args: &[String], error: &CliError) -> Result<u8> {
+    let home_dir = up_reporting_flag(args, "home", false)
+        .filter(|val| !val.is_empty())
+        .map_or_else(store::default_home_dir, PathBuf::from);
+    let dry_run = up_reporting_flag(args, "dry-run", true)
+        .and_then(|val| parse_bool(val).ok())
+        .unwrap_or(false);
+    up_error(&home_dir, dry_run, error)
+}
+
+/// Handles a process argument decoding failure before the command dispatcher.
+pub fn up_utf8_error(args: &[std::ffi::OsString], error: &CliError) -> Result<Option<u8>> {
+    let Some((command, args)) = args.split_first() else {
+        return Ok(None);
+    };
+    if command != "up" {
+        return Ok(None);
+    }
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    if up_json_requested(&args) {
+        return up_argument_error(&args, error).map(Some);
+    }
+    Ok(None)
+}
+
+async fn plan_up(f: &Flags, home_dir: &std::path::Path, dry_run: bool, fresh: bool) -> Result<Vec<transport::UpSeatResult>> {
     if f.positional.len() > 1 || !f.positional.is_empty() && f.has("seat") {
         return Err(CliError::args("invalid_seat_arguments"));
     }
@@ -567,15 +664,8 @@ async fn up(args: &[String]) -> Result<u8> {
     }
     // `--runtime-provider` is accepted as a compatibility no-op: seats always
     // launch `haligward run`, never a provider's `up --once`.
-    let json = if f.has("json") {
-        f.boolean("json", false)
-    } else {
-        piped_launch_specs_request()
-    };
-    let home_dir = home(&f);
-    let dry_run = f.boolean("dry-run", false);
-    let results = transport::run_up(UpOptions {
-        home_dir: home_dir.clone(),
+    transport::run_up(UpOptions {
+        home_dir: home_dir.to_path_buf(),
         seats,
         all: f.boolean("all", false),
         tag: f.optional("tag"),
@@ -584,8 +674,9 @@ async fn up(args: &[String]) -> Result<u8> {
             .map(|b| enum_flag(&b, "unsupported_interactive_backend"))
             .transpose()?,
         restart: f.boolean("restart", false),
+        fresh,
         dry_run,
-        timeout: timeout(&f, "500ms", false)?,
+        timeout: timeout(f, "500ms", false)?,
         haligward_bin: f.get("haligward-bin").map(str::to_owned),
     })
     .await
@@ -594,22 +685,57 @@ async fn up(args: &[String]) -> Result<u8> {
             CliError::args(e.to_string())
         }
         _ => e.into(),
-    })?;
+    })
+}
+
+async fn up(args: &[String]) -> Result<u8> {
+    let json = up_json_requested(args);
+    let f = match Flags::parse(
+        args,
+        "home seat tag backend timeout runtime-provider haligward-bin",
+        "all restart fresh reset-resume dry-run json",
+    ) {
+        Ok(flags) => flags,
+        Err(error) if json => return up_argument_error(args, &error),
+        Err(error) => return Err(error),
+    };
+    let json = f.boolean("json", json);
+    let home_dir = home(&f);
+    let dry_run = f.boolean("dry-run", false);
+    let fresh = f.boolean("fresh", false) || f.boolean("reset-resume", false);
+    let results = match plan_up(&f, &home_dir, dry_run, fresh).await {
+        Ok(results) => results,
+        Err(error) if json => return up_error(&home_dir, dry_run, &error),
+        Err(error) => return Err(error),
+    };
     if json {
+        if let Some(refused) = results.iter().find(|seat| !seat.ok && (seat.action == "error" || matches!(seat.code.as_str(),
+            "invalid_seat_launch_spec" | "seat_launch_spec_not_found" | "invalid_interactive_backend" | "invalid_haligward_bin"
+        ))) {
+            return up_error_with_seats(
+                &home_dir,
+                dry_run,
+                &results,
+                &CliError::runtime(format!("{}: {}", refused.code, refused.message)),
+            );
+        }
         #[derive(Serialize)]
         struct UpReport<'a> {
             home_dir: &'a std::path::Path,
             dry_run: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            fresh: bool,
             seats: &'a [transport::UpSeatResult],
         }
-        println!(
-            "{}",
-            to_go_json_pretty(&UpReport {
-                home_dir: &home_dir,
-                dry_run,
-                seats: &results
-            })?
-        );
+        match to_go_json_pretty(&UpReport {
+            home_dir: &home_dir,
+            dry_run,
+            fresh,
+            seats: &results,
+        }) {
+            Ok(report) => println!("{report}"),
+            Err(error) => return up_error(&home_dir, dry_run, &CliError::runtime(format!("invalid_frame: {error}"))),
+        }
     } else {
         if results.is_empty() {
             println!(
@@ -618,6 +744,7 @@ async fn up(args: &[String]) -> Result<u8> {
             );
         }
         for r in &results {
+            warn_startup_attachments(&r.seat, r.startup_attachments.as_ref());
             if !r.ok {
                 eprintln!(
                     "[ERROR] {}: {}{}",
@@ -953,13 +1080,17 @@ async fn rpc(command: &str, args: &[String]) -> Result<u8> {
 }
 pub(crate) fn inspection(response: &Response, features: &Features) -> Value {
     let s = &response.state;
-    json!({"code":response.code,"execution":s.execution,"mode":s.mode,
+    let mut view = json!({"code":response.code,"execution":s.execution,"mode":s.mode,
         "interactive_backend":s.interactive_backend.or(features.interactive_backend).unwrap_or_default(),
         "interactive_scrollback_lines":if s.interactive_scrollback_lines > 0 { s.interactive_scrollback_lines } else { features.interactive_scrollback_lines },
         "interactive_scroll_mode":s.interactive_scroll_mode.or(features.interactive_scroll_mode).unwrap_or_default(),
         "interactive_detach_key":if s.interactive_detach_key.is_empty() { &features.interactive_detach_key } else { &s.interactive_detach_key },
         "tmux_session":s.tmux_session,"native_session":s.native_session,"access_mode":s.access_mode,"runner_pid":s.runner_pid,"wait_subscribers":s.wait_subscribers,
-        "pending_interactive_count":s.pending_interactive.len(),"frozen":s.frozen,"features":s.features,"state":s})
+        "pending_interactive_count":s.pending_interactive.len(),"frozen":s.frozen,"features":s.features,"state":s});
+    if let Some(summary) = &s.startup_attachments {
+        view["startup_attachments"] = json!(summary);
+    }
+    view
 }
 async fn freeze(command: &str, args: &[String]) -> Result<u8> {
     let f = parse(args, &format!("{COMMON} except reason"), "all include-tmux")?;
@@ -1016,6 +1147,12 @@ async fn freeze(command: &str, args: &[String]) -> Result<u8> {
     )?;
     Ok(response_exit(&response))
 }
+fn warn_startup_attachments(seat: &str, summary: Option<&StartupAttachments>) {
+    if let Some(banner) = summary.and_then(|sa| format_degraded_attachments_banner(seat, sa)) {
+        eprintln!("{banner}");
+    }
+}
+
 async fn attach(args: &[String]) -> Result<u8> {
     let f = parse(
         args,
@@ -1029,6 +1166,7 @@ async fn attach(args: &[String]) -> Result<u8> {
         .unwrap_or_default();
     let client = client(&f, timeout(&f, "5s", false)?)?;
     let s = status(&client).await?.state;
+    warn_startup_attachments(&s.execution, s.startup_attachments.as_ref());
     if s.access_mode == Some(WireAccessMode::Locked)
         || s.features.as_ref().is_some_and(|f| !f.external_attach)
     {

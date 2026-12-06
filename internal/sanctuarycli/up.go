@@ -7,12 +7,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/relux-works/haligward-sanctuary/internal/launchspec"
 	"github.com/relux-works/haligward-sanctuary/internal/sessionhost"
@@ -40,9 +44,10 @@ const (
 )
 
 func upCmd(args []string) {
-	flags := flag.NewFlagSet("up", flag.ExitOnError)
+	flags := flag.NewFlagSet("up", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
 	var homeDir, seat, tag, backend, haligwardBin, runtimeProvider string
-	var all, restart, dryRun, jsonOut bool
+	var all, restart, fresh, resetResume, dryRun, jsonOut bool
 	var timeout time.Duration
 	flags.StringVar(&homeDir, "home", "", "sanctuary home directory")
 	flags.StringVar(&seat, "seat", "", "single seat name to launch (may also be passed positionally)")
@@ -52,25 +57,78 @@ func upCmd(args []string) {
 	flags.StringVar(&haligwardBin, "haligward-bin", "", "explicit path to the haligward executable (else HALIGWARD_BIN, PATH, ~/.local/bin)")
 	flags.StringVar(&runtimeProvider, "runtime-provider", "", "accepted for compatibility; up always launches `haligward run`")
 	flags.BoolVar(&restart, "restart", false, "stop and relaunch seats that are already running")
+	flags.BoolVar(&fresh, "fresh", false, "relaunch the seat with a fresh conversation")
+	flags.BoolVar(&resetResume, "reset-resume", false, "alias for --fresh")
 	flags.BoolVar(&dryRun, "dry-run", false, "print planned seat banners and launch commands without starting")
 	flags.BoolVar(&jsonOut, "json", false, "emit structured JSON report (automatic when a {\"launch_specs\":...} request is piped on stdin)")
 	flags.DurationVar(&timeout, "timeout", 500*time.Millisecond, "per-socket liveness probe timeout")
-	positional := parseInterspersed(flags, args)
+	reportFlags := scanUpReportFlags(flags, args)
+	positional, parseErr := parseInterspersed(flags, args)
+	invalidUTF8 := slices.ContainsFunc(args, func(arg string) bool { return !utf8.ValidString(arg) })
+	fresh = fresh || resetResume
 
 	set := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	if !set["json"] {
+	jsonSet := set["json"]
+	if parseErr != nil || invalidUTF8 {
+		homeDir, dryRun = reportFlags.homeDir, reportFlags.dryRun
+		jsonSet, jsonOut = reportFlags.jsonSet, reportFlags.jsonOut
+	}
+	if !jsonSet {
 		jsonOut = pipedLaunchSpecsRequest(os.Stdin, upStdinProbe, upStdinComplete)
 	}
+	failSeats := []sessionhost.UpSeatPlan{}
+	failUp := func(message string, code int) {
+		if jsonOut {
+			resolvedHome := strings.TrimSpace(homeDir)
+			if resolvedHome == "" {
+				resolvedHome = sessionhost.DefaultHomeDir()
+			}
+			errorCode, detail, found := strings.Cut(message, ": ")
+			if !found {
+				detail = message
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(struct {
+				HomeDir string                   `json:"home_dir"`
+				DryRun  bool                     `json:"dry_run"`
+				OK      bool                     `json:"ok"`
+				Error   string                   `json:"error"`
+				Message string                   `json:"message"`
+				Seats   []sessionhost.UpSeatPlan `json:"seats"`
+			}{HomeDir: resolvedHome, DryRun: dryRun, Error: errorCode, Message: detail, Seats: failSeats})
+			os.Exit(code)
+		}
+		fail(message, code)
+	}
 
+	if invalidUTF8 {
+		failUp("invalid_utf8_arg", 2)
+	}
+	if errors.Is(parseErr, flag.ErrHelp) {
+		flags.SetOutput(os.Stderr)
+		flags.Usage()
+		return
+	}
+	if parseErr != nil {
+		failUp(upFlagError(parseErr), 2)
+	}
 	if len(positional) > 1 {
-		fail("invalid_request: expected at most one positional seat name", 2)
+		failUp("invalid_seat_arguments: expected at most one positional seat name", 2)
 	}
 	if len(positional) == 1 {
-		if seat != "" {
-			fail("invalid_request: cannot specify both --seat and a positional seat name", 2)
+		if set["seat"] {
+			failUp("invalid_seat_arguments: cannot specify both --seat and a positional seat name", 2)
 		}
 		seat = strings.TrimSpace(positional[0])
+	}
+	if all && strings.TrimSpace(seat) != "" {
+		failUp("invalid_seat_selection: cannot combine a seat name with --all", 2)
+	}
+	if timeout < 0 {
+		failUp("negative_duration", 2)
+	}
+	if timeout == 0 {
+		failUp("invalid_timeout", 2)
 	}
 
 	ctx := context.Background()
@@ -83,24 +141,30 @@ func upCmd(args []string) {
 		HaligwardBin:    haligwardBin,
 		HaligwardBinSet: set["haligward-bin"],
 		Restart:         restart,
+		Fresh:           fresh,
 		DryRun:          dryRun,
 		ProbeTimeout:    timeout,
 	})
 	if err != nil {
-		// Request-level refusals; every selected-seat failure is a report
-		// entry instead (and so part of the --json report).
 		exit := 2
 		if strings.HasPrefix(err.Error(), "sessions_unreadable") {
 			exit = 1
 		}
-		fail(err.Error(), exit)
+		failUp(err.Error(), exit)
+	}
+	var planningError string
+	for _, s := range report.Seats {
+		if s.Status == sessionhost.UpStatusError {
+			planningError = s.Error
+			break
+		}
 	}
 
 	selfExe := os.Getenv("HALIGWARD_SANCTUARY_BIN")
 	if selfExe == "" {
 		exe, exeErr := os.Executable()
 		if exeErr != nil && !dryRun {
-			fail("executable_lookup_failed", 1)
+			failUp("executable_lookup_failed", 1)
 		}
 		selfExe = exe
 	}
@@ -110,7 +174,9 @@ func upCmd(args []string) {
 		if s.Status == sessionhost.UpStatusError || s.Status == sessionhost.UpStatusAlreadyRunning || dryRun {
 			continue
 		}
-		launchSeat(ctx, report.HomeDir, s, selfExe, restart, timeout)
+		if err := launchSeat(ctx, report.HomeDir, s, selfExe, restart, fresh, timeout); err != nil && planningError == "" {
+			planningError = err.Error()
+		}
 	}
 	hasErrors := false
 	for _, s := range report.Seats {
@@ -120,6 +186,10 @@ func upCmd(args []string) {
 	}
 
 	if jsonOut {
+		if planningError != "" {
+			failSeats = report.Seats
+			failUp(planningError, 1)
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
@@ -128,6 +198,9 @@ func upCmd(args []string) {
 			fmt.Fprintf(os.Stdout, "haligward-sanctuary up: no declarative seats found under %s/sessions/*/launch.json\n", report.HomeDir)
 		}
 		for _, s := range report.Seats {
+			if banner := sessionhost.FormatDegradedAttachmentsBanner(s.Seat, s.StartupAttachments); banner != "" {
+				fmt.Fprintln(os.Stderr, banner)
+			}
 			switch s.Status {
 			case sessionhost.UpStatusError:
 				fmt.Fprintf(os.Stderr, "[ERROR] %s: %s\n", s.Seat, s.Error)
@@ -138,11 +211,30 @@ func upCmd(args []string) {
 				fmt.Fprintf(os.Stdout, "  %s\n", describeUpLaunch(s))
 			case sessionhost.UpStatusStarted:
 				fmt.Fprintf(os.Stdout, "[STARTED] %s\n", s.Banner)
+			case sessionhost.UpStatusRestarted:
+				fmt.Fprintf(os.Stdout, "[RESTARTED] %s\n", s.Banner)
 			}
 		}
 	}
 	if hasErrors {
 		os.Exit(1)
+	}
+}
+
+// flag reports syntax errors as text. Preserve the CLI's wire error codes.
+func upFlagError(err error) string {
+	detail := err.Error()
+	switch {
+	case strings.HasPrefix(detail, "flag provided but not defined: -"):
+		return "unknown_flag: " + strings.TrimPrefix(detail, "flag provided but not defined: -")
+	case strings.HasPrefix(detail, "flag needs an argument: -"):
+		return "missing_flag_value: " + strings.TrimPrefix(detail, "flag needs an argument: -")
+	case strings.HasPrefix(detail, "invalid boolean value "):
+		return "invalid_boolean: " + detail
+	case strings.HasPrefix(detail, "invalid value ") && strings.Contains(detail, " for flag -timeout:"):
+		return "invalid_duration: " + detail
+	default:
+		return "invalid_request: " + detail
 	}
 }
 
@@ -157,8 +249,9 @@ func seatError(s *sessionhost.UpSeatPlan, code, message string) {
 // a tmux session this call is about to roll back nor roll back one it did
 // not create. Under the lock the host is probed again: a host that became
 // live is already_running (unless --restart), and an indeterminate one fails
-// the seat closed. Rust `run_up` parity.
-func launchSeat(ctx context.Context, homeDir string, s *sessionhost.UpSeatPlan, selfExe string, restart bool, timeout time.Duration) {
+// the seat closed. The returned error is a refusal to build the final plan.
+func launchSeat(ctx context.Context, homeDir string, s *sessionhost.UpSeatPlan, selfExe string, restart, fresh bool, timeout time.Duration) error {
+	effectiveRestart := restart || fresh
 	paths := sessionhost.ResolveSessionPaths(homeDir, s.Seat, "", "", "")
 	unlock, err := lockSeatForUp(paths.SessionDir, upLockTimeout)
 	if err != nil {
@@ -167,36 +260,48 @@ func launchSeat(ctx context.Context, homeDir string, s *sessionhost.UpSeatPlan, 
 			code = "up_in_progress"
 		}
 		seatError(s, code, err.Error())
-		return
+		return nil
 	}
 	defer unlock()
 	probe := sessionhost.ProbeHost(ctx, paths, timeout)
+	wasLive := probe.Live
+	s.HostAlive = wasLive
+	s.StartupAttachments = sessionhost.ReadUpStartupAttachments(paths, s.Seat, probe.State)
 	switch {
 	case probe.Err != nil:
 		code := "host_unavailable"
-		if restart {
+		if effectiveRestart {
 			code = "restart_stop_failed"
 		}
 		seatError(s, code, probe.Err.Error())
-		return
-	case probe.Live && !restart:
-		s.HostAlive = true
+		return nil
+	case probe.Live && !effectiveRestart:
 		s.Status = sessionhost.UpStatusAlreadyRunning
 		s.Banner = launchspec.FormatBanner(s.Spec, s.Runtime, "running")
-		return
+		return nil
 	case probe.Live:
-		s.HostAlive = true
 		if err := stopSeatForRestart(ctx, homeDir, s.Seat); err != nil {
 			seatError(s, "restart_stop_failed", err.Error())
-			return
+			return nil
 		}
+	}
+	if fresh {
+		if err := launchspec.ClearRuntimeConversationID(paths.SessionDir, s.Seat); err != nil {
+			seatError(s, "runtime_reset_failed", err.Error())
+			return nil
+		}
+	}
+	if err := s.RefreshLaunch(homeDir, paths.SessionDir, fresh); err != nil {
+		s.Status = sessionhost.UpStatusError
+		s.Error = err.Error()
+		return err
 	}
 	createdTmux := ""
 	if s.Backend == sessionhost.BackendTmux && len(s.TmuxCommand) > 0 {
-		created, code, err := ensureTmuxSession(homeDir, s.Seat, s.TmuxCommand, restart)
+		created, code, err := ensureTmuxSession(homeDir, s.Seat, s.TmuxCommand, effectiveRestart)
 		if err != nil {
 			seatError(s, code, err.Error())
-			return
+			return nil
 		}
 		createdTmux = created
 	}
@@ -205,7 +310,7 @@ func launchSeat(ctx context.Context, homeDir string, s *sessionhost.UpSeatPlan, 
 		planJSON, merr := json.Marshal(s.RunnerPlan)
 		if merr != nil {
 			seatError(s, "invalid_seat_launch_spec", merr.Error())
-			return
+			return errors.New(s.Error)
 		}
 		stdin = planJSON
 	}
@@ -221,9 +326,18 @@ func launchSeat(ctx context.Context, homeDir string, s *sessionhost.UpSeatPlan, 
 			killTmuxSession(createdTmux)
 		}
 		seatError(s, "daemon_start_failed", strings.TrimPrefix(err.Error(), "daemon_start_failed: "))
-		return
+		return nil
 	}
+	modeLabel := "saved"
 	s.Status = sessionhost.UpStatusStarted
+	if wasLive {
+		modeLabel = "restarted"
+		s.Status = sessionhost.UpStatusRestarted
+	}
+	s.Banner = launchspec.FormatBanner(s.Spec, s.Runtime, modeLabel)
+	probe = sessionhost.ProbeHost(ctx, paths, timeout)
+	s.StartupAttachments = sessionhost.ReadUpStartupAttachments(paths, s.Seat, probe.State)
+	return nil
 }
 
 // errUpInProgress reports that another `up` kept a seat's up.lock for the
@@ -279,20 +393,65 @@ func lockSeatForUp(sessionDir string, limit time.Duration) (func(), error) {
 // parseInterspersed parses flags that may follow positional arguments (as
 // the Rust CLI accepts, e.g. `up <seat> --dry-run`); everything after a
 // literal "--" stays positional.
-func parseInterspersed(flags *flag.FlagSet, args []string) []string {
+func parseInterspersed(flags *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string
 	for {
-		flags.Parse(args)
+		if err := flags.Parse(args); err != nil {
+			return nil, err
+		}
 		rest := flags.Args()
 		if len(rest) == 0 {
-			return positional
+			return positional, nil
 		}
 		if consumed := len(args) - len(rest); consumed > 0 && args[consumed-1] == "--" {
-			return append(positional, rest...)
+			return append(positional, rest...), nil
 		}
 		positional = append(positional, rest[0])
 		args = rest[1:]
 	}
+}
+
+type upReportFlags struct {
+	homeDir string
+	dryRun  bool
+	jsonOut bool
+	jsonSet bool
+}
+
+// Recover the output mode and context even when flag.Parse stops before
+// reaching them. Honor known flag values and the end-of-flags marker.
+func scanUpReportFlags(flags *flag.FlagSet, args []string) upReportFlags {
+	var report upReportFlags
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, value, hasValue := strings.Cut(arg, "=")
+		name = strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-")
+		f := flags.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !hasValue && (!ok || !b.IsBoolFlag()) && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		switch name {
+		case "home":
+			report.homeDir = value
+		case "dry-run":
+			parsed, _ := strconv.ParseBool(value)
+			report.dryRun = !hasValue || parsed
+		case "json":
+			parsed, err := strconv.ParseBool(value)
+			report.jsonOut, report.jsonSet = !hasValue || parsed || err != nil, true
+		}
+	}
+	return report
 }
 
 // describeUpLaunch renders one planned launch as a shell-quoted line.

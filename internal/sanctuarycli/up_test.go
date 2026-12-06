@@ -54,18 +54,24 @@ func TestParseInterspersed(t *testing.T) {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "")
 	bin := fs.String("haligward-bin", "", "")
-	pos := parseInterspersed(fs, []string{"cto", "--dry-run", "--haligward-bin", "/x/hw"})
+	pos, err := parseInterspersed(fs, []string{"cto", "--dry-run", "--haligward-bin", "/x/hw"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(pos, []string{"cto"}) || !*dry || *bin != "/x/hw" {
 		t.Fatalf("pos=%v dry=%v bin=%q", pos, *dry, *bin)
 	}
 	fs2 := flag.NewFlagSet("up", flag.ContinueOnError)
 	dry2 := fs2.Bool("dry-run", false, "")
-	pos = parseInterspersed(fs2, []string{"a", "--", "--dry-run", "b"})
+	pos, err = parseInterspersed(fs2, []string{"a", "--", "--dry-run", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(pos, []string{"a", "--dry-run", "b"}) || *dry2 {
 		t.Fatalf("after -- pos=%v dry=%v", pos, *dry2)
 	}
 	fs3 := flag.NewFlagSet("up", flag.ContinueOnError)
-	if pos := parseInterspersed(fs3, []string{"a", "b"}); len(pos) != 2 {
+	if pos, err := parseInterspersed(fs3, []string{"a", "b"}); err != nil || len(pos) != 2 {
 		t.Fatalf("two seats = %v", pos)
 	}
 }
@@ -516,6 +522,134 @@ func TestLockSeatForUpIsExclusive(t *testing.T) {
 	}
 }
 
+func TestLaunchSeatRebuildsPlanAfterHostStop(t *testing.T) {
+	const seat = "worker"
+	for _, scenario := range []string{"new conversation", "late quarantine", "late corrupt runtime", "late oversized argv"} {
+		t.Run(scenario, func(t *testing.T) {
+			home, err := os.MkdirTemp("/tmp", "up-final-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(home) })
+			paths := sessionhost.ResolveSessionPaths(home, seat, "", "", "")
+			if err := os.MkdirAll(paths.SessionDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runtimePath := filepath.Join(paths.SessionDir, launchspec.RuntimeFilename)
+			spec := launchspec.LaunchSpec{Seat: seat, Harness: "codex", Mode: launchspec.ModeHeadless, Resume: launchspec.ResumeLast}
+			initial := launchspec.RuntimeSnapshot{Seat: seat, LastConversationID: "old-id"}
+			if scenario == "late oversized argv" {
+				initial.LastConversationID = ""
+				for len(sessionhost.BuildHaligwardRunArgs(spec, &initial)) < 32 {
+					spec.ExtraArgs = append(spec.ExtraArgs, "arg")
+				}
+			}
+			if err := launchspec.SaveSpec(filepath.Join(paths.SessionDir, launchspec.SpecFilename), spec); err != nil {
+				t.Fatal(err)
+			}
+			if err := launchspec.SaveRuntime(runtimePath, initial); err != nil {
+				t.Fatal(err)
+			}
+			ln, err := localipc.Listen(paths.HostSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			oldHost := make(chan error, 1)
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						oldHost <- err
+						return
+					}
+					var req sessionhost.Request
+					if err := localipc.Read(bufio.NewReader(conn), &req); err != nil {
+						_ = conn.Close()
+						oldHost <- err
+						return
+					}
+					resp := sessionhost.Response{Code: "ok", State: sessionhost.State{Execution: seat, Epoch: 1}}
+					if req.Op != "stop" {
+						_ = localipc.Write(conn, resp)
+						_ = conn.Close()
+						continue
+					}
+					unlock, err := lockSeatForUp(paths.SessionDir, 0)
+					if unlock != nil {
+						unlock()
+					}
+					if !errors.Is(err, errUpInProgress) {
+						err = fmt.Errorf("stop ran without up.lock: %v", err)
+					} else {
+						switch scenario {
+						case "late quarantine":
+							err = launchspec.QuarantineRuntimeConversation(paths.SessionDir, seat, "content_safety_poisoned", time.Now())
+						case "late corrupt runtime":
+							err = os.WriteFile(runtimePath, []byte("invalid"), 0600)
+						default:
+							err = launchspec.SaveRuntime(runtimePath, launchspec.RuntimeSnapshot{Seat: seat, LastConversationID: "new-id"})
+						}
+					}
+					if err != nil {
+						resp.Code = "fixture_error"
+					}
+					_ = ln.Close()
+					_ = localipc.Write(conn, resp)
+					_ = conn.Close()
+					oldHost <- err
+					return
+				}
+			}()
+			ctx := context.Background()
+			report, err := sessionhost.PlanUp(ctx, sessionhost.UpOptions{
+				HomeDir: home, Seat: seat, Restart: true, HaligwardBin: "/bin/true",
+			})
+			if err != nil || len(report.Seats) != 1 || !report.Seats[0].HostAlive || report.Seats[0].Status == sessionhost.UpStatusError {
+				t.Fatalf("initial plan: %+v, %v", report, err)
+			}
+			plan := &report.Seats[0]
+			if scenario != "late oversized argv" && !slices.Contains(plan.HaligwardArgs, "old-id") {
+				t.Fatalf("initial plan did not use old runtime: %+v", plan)
+			}
+			output := filepath.Join(home, "launched")
+			t.Setenv("TEST_UP_RUNNER", output)
+			starter := filepath.Join(home, "fixture-start")
+			if err := os.WriteFile(starter, []byte("#!/bin/sh\ncat > \"$TEST_UP_RUNNER\"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			err = launchSeat(ctx, home, plan, starter, true, false, time.Second)
+			select {
+			case stopErr := <-oldHost:
+				if stopErr != nil {
+					t.Fatal(stopErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("old host did not receive stop")
+			}
+			if scenario == "late corrupt runtime" || scenario == "late oversized argv" {
+				if err == nil || plan.Status != sessionhost.UpStatusError || !strings.HasPrefix(plan.Error, "invalid_seat_launch_spec:") {
+					t.Fatalf("final plan accepted changed runtime: %+v, %v", plan, err)
+				}
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("invalid final plan reached start: %v", err)
+				}
+				return
+			}
+			var launched runner.Plan
+			raw, readErr := os.ReadFile(output)
+			if err != nil || readErr != nil || json.Unmarshal(raw, &launched) != nil || plan.Status != sessionhost.UpStatusRestarted {
+				t.Fatalf("restart did not launch the final plan: %+v, %v; %v", plan, err, readErr)
+			}
+			if slices.Contains(launched.Args, "old-id") || slices.Contains(launched.Args, "--continue") ||
+				(slices.Contains(launched.Args, "--resume") != (scenario == "new conversation")) ||
+				(slices.Contains(launched.Args, "new-id") != (scenario == "new conversation")) {
+				t.Fatalf("restart used stale resume arguments: %q", launched.Args)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Compiled CLI end-to-end tests: the real haligward-sanctuary binary is built
 // from ./cmd/haligward-sanctuary and driven against a private home under
@@ -882,7 +1016,7 @@ func TestUpE2ENativeLifecycle(t *testing.T) {
 		t.Fatalf("duplicate up relaunched the harness: %d invocations", n)
 	}
 
-	if r := sb.up("cto", "--restart"); r.code != 0 || !strings.Contains(r.stdout, "[STARTED]") {
+	if r := sb.up("cto", "--restart"); r.code != 0 || !strings.Contains(r.stdout, "[RESTARTED]") {
 		t.Fatalf("restart: %+v", r)
 	}
 	if err := waitDead(first.pid); err != nil {
@@ -1072,4 +1206,212 @@ func TestDetachRequiresExecution(t *testing.T) {
 	if nop.code != 0 || !strings.Contains(nop.stdout, `"code":"ok"`) {
 		t.Fatalf("positive control: %+v", nop)
 	}
+}
+
+func TestUpE2EFreshResumeAndAttachmentOutput(t *testing.T) {
+	sb := newE2E(t, false)
+	const seat = "worker"
+	sb.writeSeat(launchspec.LaunchSpec{Seat: seat, Harness: "codex", Resume: launchspec.ResumeLast})
+	paths := sessionhost.ResolveSessionPaths(sb.home, seat, "", "", "")
+	runtimePath := filepath.Join(paths.SessionDir, launchspec.RuntimeFilename)
+	if err := launchspec.SaveRuntime(runtimePath, launchspec.RuntimeSnapshot{
+		Seat: seat, LastConversationID: "recorded-id", QuarantinedConversationID: "blocked-id",
+		QuarantinedReason: "content_safety_poisoned", QuarantinedAt: "2026-01-01T00:00:00Z", ProfileRev: "rev-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"seat":"worker","overall_status":"degraded","attachments":[{"slot":"comms","status":"unavailable","provider":"fixture","error":{"code":"offline","message":"Check setup","hint":"Reconnect"}}]}`
+	logPath := filepath.Join(paths.SessionDir, "startup.log")
+	if err := os.WriteFile(logPath, []byte(raw+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	banner := "[WARN] DEGRADED attachments on seat `worker` (overall=degraded):"
+	checkJSON := func(r e2eResult, status sessionhost.UpStatus, fresh bool) sessionhost.UpSeatPlan {
+		t.Helper()
+		var report sessionhost.UpReport
+		if err := json.Unmarshal([]byte(r.stdout), &report); r.code != 0 || err != nil || report.Fresh != fresh ||
+			len(report.Seats) != 1 || report.Seats[0].Status != status || strings.Contains(r.stderr, "[WARN]") ||
+			strings.Contains(r.stdout, "[WARN]") {
+			t.Fatalf("invalid up output: %+v (decode error %v)", r, err)
+		}
+		plan := report.Seats[0]
+		if !sessionhost.IsDegradedAttachments(plan.StartupAttachments) || plan.StartupAttachments.Attachments[0].Slot != "comms" {
+			t.Fatalf("up report missing attachment diagnostics: %+v", plan)
+		}
+		return plan
+	}
+	checkJSON(sb.up(seat, "--dry-run", "--json"), sessionhost.UpStatusDryRun, false)
+	if r := sb.up(seat, "--dry-run"); r.code != 0 || !strings.Contains(r.stdout, "[DRY-RUN]") ||
+		strings.Contains(r.stdout, "[WARN]") || !strings.Contains(r.stderr, banner) || !strings.Contains(r.stderr, "Hint: Reconnect") {
+		t.Fatalf("invalid text output: %+v", r)
+	}
+	cmd := exec.Command(sb.bin, "up", seat, "--home", sb.home, "--haligward-bin", sb.fake, "--dry-run", "--reset-resume")
+	cmd.Env = sb.env
+	cmd.Stdin = strings.NewReader(`{"launch_specs":[]}`)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("piped dry-run failed: %v %s", err, stderr.String())
+	}
+	plan := checkJSON(e2eResult{stdout: string(out), stderr: stderr.String()}, sessionhost.UpStatusDryRun, true)
+	if slices.Contains(plan.HaligwardArgs, "--resume") || slices.Contains(plan.HaligwardArgs, "--continue") ||
+		slices.Contains(plan.SanctuaryArg, "--fresh") || !slices.Contains(plan.SanctuaryArg, sessionhost.ResumeStoppedArg) {
+		t.Fatalf("invalid fresh args: %+v", plan)
+	}
+
+	explicit := strings.Replace(raw, `"provider":"fixture"`, `"provider":"explicit"`, 1)
+	started := sb.runEnv([]string{"HALIGWARD_STARTUP_ATTACHMENTS=" + explicit}, "up", seat, "--home", sb.home, "--haligward-bin", sb.fake, "--json")
+	if plan := checkJSON(started, sessionhost.UpStatusStarted, false); plan.StartupAttachments.Attachments[0].Provider != "explicit" {
+		t.Fatalf("host ignored the explicit startup report: %+v", plan.StartupAttachments)
+	}
+	first := sb.waitInvocations(1)[0]
+	if !slices.Contains(first.argv, "recorded-id") {
+		t.Fatalf("ordinary launch ignored the recorded ID: %q", first.argv)
+	}
+	if r := sb.run("hooks", "add", "--home", sb.home, "--execution", seat, "--id", "keep-me", "--on", "goal_stalled", "--notify-execution", seat); r.code != 0 {
+		t.Fatalf("hooks add: %+v", r)
+	}
+	inspect := sb.run("inspect", "--home", sb.home, "--execution", seat)
+	var view struct {
+		StartupAttachments *sessionhost.StartupAttachments `json:"startup_attachments"`
+		State              sessionhost.State               `json:"state"`
+	}
+	if inspect.code != 0 || json.Unmarshal([]byte(inspect.stdout), &view) != nil ||
+		!sessionhost.IsDegradedAttachments(view.StartupAttachments) || !sessionhost.IsDegradedAttachments(view.State.StartupAttachments) {
+		t.Fatalf("inspect missing attachment data: %+v", inspect)
+	}
+	attach := sb.run("attach", "--home", sb.home, "--execution", seat, "--interactive-backend", "invalid")
+	if attach.code == 0 || !strings.HasPrefix(attach.stderr, banner) || strings.Contains(attach.stdout, "[WARN]") {
+		t.Fatalf("attach warning must precede backend setup: %+v", attach)
+	}
+
+	before := sb.mustStatus(seat)
+	statePath := filepath.Join(paths.StateDir, "state.json")
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJSON(sb.up(seat, "--fresh", "--dry-run", "--json"), sessionhost.UpStatusDryRun, true)
+	if stateAfter, err := os.ReadFile(statePath); err != nil || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatalf("live dry-run changed persisted host state: %v", err)
+	}
+	if after := sb.mustStatus(seat); after.Epoch != before.Epoch || after.StopRequested || len(sb.invocations()) != 1 {
+		t.Fatalf("live dry-run changed launch state: before %+v, after %+v", before, after)
+	}
+	if runtime, err := launchspec.LoadRuntime(runtimePath); err != nil || runtime.LastConversationID != "recorded-id" {
+		t.Fatalf("dry-run changed recorded ID: %+v, err = %v", runtime, err)
+	}
+
+	if plan := checkJSON(sb.up(seat, "--fresh", "--json"), sessionhost.UpStatusRestarted, true); plan.StartupAttachments.Attachments[0].Provider != "fixture" {
+		t.Fatalf("fresh host did not load startup.log: %+v", plan.StartupAttachments)
+	}
+	if err := waitDead(first.pid); err != nil {
+		t.Fatal(err)
+	}
+	second := sb.waitInvocations(2)[1]
+	if !slices.Equal(second.argv, []string{"run", "codex_cli", "--seat", seat, "--no-save"}) {
+		t.Fatalf("fresh launch argv: %q", second.argv)
+	}
+	if rt, err := launchspec.LoadRuntime(runtimePath); err != nil || rt.LastConversationID != "" || rt.QuarantinedConversationID != "blocked-id" ||
+		rt.QuarantinedReason != "content_safety_poisoned" || rt.QuarantinedAt != "2026-01-01T00:00:00Z" || rt.ProfileRev != "rev-1" {
+		t.Fatalf("fresh launch runtime = %+v, err = %v", rt, err)
+	}
+	if after := sb.mustStatus(seat); after.Epoch <= before.Epoch || after.StopRequested ||
+		!slices.ContainsFunc(after.WakeHooks, func(h sessionhost.WakeHook) bool { return h.ID == "keep-me" }) {
+		t.Fatalf("fresh launch did not preserve host state: %+v", after)
+	}
+	const other = `{"seat":"other","overall_status":"ok","attachments":[]}`
+	if r := sb.run("serve", "--home", sb.home, "--execution", seat, "--startup-attachments", other); r.code != 2 || !strings.Contains(r.stderr, "invalid_startup_attachments") {
+		t.Fatalf("serve accepted a report for another seat: %+v", r)
+	}
+}
+
+func TestUpE2EJSONErrorEnvelopes(t *testing.T) {
+	sb := newE2E(t, false)
+	sb.writeSeat(launchspec.LaunchSpec{Seat: "worker", Harness: "codex"})
+	wantHome := sb.home
+	assertError := func(result e2eResult, exit int, code string) {
+		t.Helper()
+		var envelope struct {
+			HomeDir string                   `json:"home_dir"`
+			DryRun  bool                     `json:"dry_run"`
+			OK      *bool                    `json:"ok"`
+			Error   string                   `json:"error"`
+			Message string                   `json:"message"`
+			Seats   []sessionhost.UpSeatPlan `json:"seats"`
+		}
+		if err := json.Unmarshal([]byte(result.stdout), &envelope); err != nil || result.code != exit || result.stderr != "" ||
+			envelope.HomeDir != wantHome || !envelope.DryRun || envelope.OK == nil || *envelope.OK ||
+			envelope.Error != code || envelope.Message == "" || envelope.Seats == nil ||
+			((exit == 2 || code == "sessions_unreadable") && len(envelope.Seats) != 0) ||
+			(exit == 1 && code != "sessions_unreadable" && len(envelope.Seats) == 0) {
+			t.Fatalf("invalid %s envelope: %+v, %v", code, result, err)
+		}
+	}
+	base := []string{"up", "--home", sb.home, "--dry-run", "--haligward-bin", sb.fake}
+	for _, tc := range []struct {
+		args []string
+		exit int
+		code string
+	}{
+		{[]string{"worker", "--unknown", "--json"}, 2, "unknown_flag"},
+		{[]string{"worker", "--fresh=maybe", "--json"}, 2, "invalid_boolean"},
+		{[]string{"worker", "--timeout", "bad", "-json"}, 2, "invalid_duration"},
+		{[]string{"worker", "--timeout", "0s", "--json"}, 2, "invalid_timeout"},
+		{[]string{"worker", "--timeout", "-1s", "--json"}, 2, "negative_duration"},
+		{[]string{"worker", "--seat", "other", "--json"}, 2, "invalid_seat_arguments"},
+		{[]string{"worker", "other", "--json"}, 2, "invalid_seat_arguments"},
+		{[]string{"worker", "--all", "--json"}, 2, "invalid_seat_selection"},
+		{[]string{"worker", "--tag", "group", "--json"}, 2, "invalid_request"},
+		{[]string{"worker", "--backend", "other", "--json"}, 2, "unsupported_interactive_backend"},
+		{[]string{"worker", "--json", "--seat"}, 2, "missing_flag_value"},
+		{[]string{"worker", "--json", "--haligward-bin=-bin"}, 2, "invalid_haligward_bin"},
+		{[]string{"../seat", "--json"}, 2, "invalid_seat_name"},
+		{[]string{"--seat", string([]byte{0xff}), "--json"}, 2, "invalid_utf8_arg"},
+		{[]string{"--json"}, 2, "invalid_request"},
+		{[]string{"missing", "--json"}, 1, "seat_launch_spec_not_found"},
+	} {
+		assertError(sb.run(append(slices.Clone(base), tc.args...)...), tc.exit, tc.code)
+	}
+	assertError(sb.run("up", "--unknown", "--json", "--home", sb.home, "--dry-run"), 2, "unknown_flag")
+	runtimePath := filepath.Join(sb.home, "sessions", "worker", launchspec.RuntimeFilename)
+	if err := os.WriteFile(runtimePath, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertError(sb.run(append(slices.Clone(base), "worker", "--fresh", "--json")...), 1, "invalid_seat_launch_spec")
+	if err := os.Remove(runtimePath); err != nil {
+		t.Fatal(err)
+	}
+	valid := sb.run(append(slices.Clone(base), "worker", "--timeout", "750ms", "-json")...)
+	var report sessionhost.UpReport
+	if valid.code != 0 || json.Unmarshal([]byte(valid.stdout), &report) != nil || len(report.Seats) != 1 ||
+		report.Seats[0].Status != sessionhost.UpStatusDryRun {
+		t.Fatalf("valid JSON plan: %+v", valid)
+	}
+	textOutput := sb.run(append(slices.Clone(base), "worker", "--unknown")...)
+	if textOutput.code != 2 || textOutput.stdout != "" || !strings.Contains(textOutput.stderr, "unknown_flag") {
+		t.Fatalf("non-JSON flag failure: %+v", textOutput)
+	}
+
+	cmd := exec.Command(sb.bin, append(slices.Clone(base), "worker", "--unknown")...)
+	cmd.Env = sb.env
+	cmd.Stdin = pipeWith(t, `{"launch_specs":[]}`, true)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var failed *exec.ExitError
+	if !errors.As(err, &failed) {
+		t.Fatalf("piped parse failure exited with %v", err)
+	}
+	assertError(e2eResult{code: failed.ExitCode(), stdout: stdout.String(), stderr: stderr.String()}, 2, "unknown_flag")
+	unreadableHome := filepath.Join(sb.dir, "unreadable")
+	if err := os.Mkdir(unreadableHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadableHome, "sessions"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	wantHome = unreadableHome
+	assertError(sb.run(append(slices.Clone(base), "--all", "--json", "--home", unreadableHome)...), 1, "sessions_unreadable")
 }

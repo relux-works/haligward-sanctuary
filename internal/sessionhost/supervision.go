@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/relux-works/haligward-sanctuary/internal/goal"
+	"github.com/relux-works/haligward-sanctuary/internal/launchspec"
 	"github.com/relux-works/haligward-sanctuary/internal/runner"
 	"github.com/relux-works/haligward-sanctuary/internal/unstuck"
 )
@@ -414,7 +415,7 @@ func (h *Host) superviseInteractive(ctx context.Context, base *unstuckBaseline) 
 		return
 	}
 	stable := base.observe(pane, seq, hasSeq, counters, time.Now())
-	if win, onlyModal, allowInject := supervisionScan(pane, stable); win != "" {
+	if win, onlyModal, allowInject, scan := supervisionScan(pane, stable); scan {
 		h.evaluateUnstuck(win, pane, onlyModal, allowInject, counters)
 	}
 }
@@ -481,17 +482,17 @@ func (h *Host) headlessQuiescent() bool {
 // quiescent empty prompt may inject; raw text with no prompt marker
 // (no_prompt_found) is notify-only; generation, user-typing and blank
 // states are not scanned (empty window).
-func supervisionScan(pane string, paneStable bool) (win string, onlyModal, allowInject bool) {
+func supervisionScan(pane string, paneStable bool) (win string, onlyModal, allowInject, scan bool) {
 	ready, reason := IsInputReady(pane)
 	switch {
 	case ready:
-		return ExtractActiveStatusWindow(pane), false, paneStable
+		return ExtractActiveStatusWindow(pane), false, paneStable, true
 	case reason == "modal_menu":
-		return ExtractModalTailWindow(pane), true, paneStable
+		return ExtractModalTailWindow(pane), true, paneStable, true
 	case reason == "no_prompt_found":
-		return ExtractModalTailWindow(pane), true, false
+		return ExtractModalTailWindow(pane), true, false, true
 	}
-	return "", false, false
+	return "", false, false, false
 }
 
 // EvaluateUnstuck checks output text against the hot-reloadable unstuck rules
@@ -542,7 +543,7 @@ func (h *Host) unstuckHarnessLocked() string {
 // rechecked right before any key, queued paste or notice, and a refused
 // dispatch records no event (nothing was typed).
 func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject bool, counters unstuckCounters) (unstuck.MatchResult, bool) {
-	if h.unstuckEngine == nil || window == "" {
+	if h.unstuckEngine == nil || (window == "" && screen == "") {
 		return unstuck.MatchResult{}, false
 	}
 	h.mu.Lock()
@@ -551,6 +552,10 @@ func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject boo
 		return unstuck.MatchResult{}, false
 	}
 	harness := h.unstuckHarnessLocked()
+	if window == "" && !h.unstuckEngine.SafetyVisible(harness, screen) {
+		h.mu.Unlock()
+		return unstuck.MatchResult{}, false
+	}
 	interactiveActive := h.isInteractiveActiveLocked()
 	backendName := h.effectiveInteractiveBackendLocked()
 	backend := h.interactiveBackendLocked()
@@ -559,10 +564,26 @@ func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject boo
 	execID := h.state.Execution
 	// Charged under h.mu so the guard above still holds (lock order: h.mu,
 	// then the engine's own lock).
-	res, ok := h.unstuckEngine.EvaluateScreen(harness, window, screen, onlyModal, allowInject, time.Now())
+	safetySeen := h.unstuckEngine.SafetyVisible(harness, screen) || h.unstuckEngine.SafetyVisible(harness, window)
+	res, ok := h.unstuckEngine.EvaluateScreen(harness, window, screen, onlyModal, allowInject && !h.safetyPoisoned, time.Now())
+	poisoned := ok && res.RuleID == unstuck.ContentSafetyRuleID
+	if poisoned || safetySeen {
+		h.safetyPoisoned = true
+		h.quarantinePending = true
+	}
 	h.mu.Unlock()
 	if !ok {
+		if safetySeen {
+			_ = h.retryPendingQuarantine()
+		}
 		return unstuck.MatchResult{}, false
+	}
+	if poisoned {
+		if err := h.retryPendingQuarantine(); err != nil {
+			res.SuggestedAction = fmt.Sprintf("runtime.json quarantine failed: %v; run haligward up %s --fresh --attach", err, execID)
+		} else {
+			res.SuggestedAction = strings.ReplaceAll(res.SuggestedAction, "<seat>", execID)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.IOTimeout)
@@ -606,6 +627,24 @@ func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject boo
 	return res, true
 }
 
+func (h *Host) retryPendingQuarantine() error {
+	h.quarantineMu.Lock()
+	defer h.quarantineMu.Unlock()
+	h.mu.Lock()
+	pending, seat := h.quarantinePending, h.state.Execution
+	h.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	if err := launchspec.QuarantineRuntimeConversation(h.cfg.SeatDir, seat, "content_safety_poisoned", time.Now()); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.quarantinePending = false
+	h.mu.Unlock()
+	return nil
+}
+
 // dispatchUnstuck delivers an injecting match after rechecking the
 // HS-WAKE-009 guard for counters: keys go straight to the interactive
 // backend (modal dialogs hide the input prompt), text/continue join the
@@ -615,9 +654,12 @@ func (h *Host) dispatchUnstuck(ctx context.Context, res unstuck.MatchResult, int
 	switch {
 	case interactiveActive && res.Action != unstuck.ActionKeys:
 		return h.enqueueUnstuckInteractive(ctx, res.RuleID, strings.TrimSuffix(res.Payload, "\n"), counters) == nil
-	case !h.unstuckAdmitted(counters):
-		return false
 	case interactiveActive:
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.safetyPoisoned || !h.unstuckAdmittedLocked(counters) {
+			return false
+		}
 		keyPayload := res.Payload
 		if !strings.HasSuffix(keyPayload, "\n") && !strings.HasSuffix(keyPayload, ">") {
 			keyPayload += "\n"
@@ -625,7 +667,8 @@ func (h *Host) dispatchUnstuck(ctx context.Context, res unstuck.MatchResult, int
 		_ = backend.SendKeys(ctx, sessID, keyPayload)
 	default:
 		noticeID := fmt.Sprintf("unstuck-%s-%d-%d", res.RuleID, res.Attempt, time.Now().UnixNano())
-		_, _ = h.enqueueNotice(Notice{ID: noticeID, Prompt: res.Payload}, true)
+		_, err := h.enqueueNoticeWithGuard(Notice{ID: noticeID, Prompt: res.Payload}, true, &counters)
+		return err == nil
 	}
 	return true
 }
@@ -639,7 +682,7 @@ func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt str
 	prompt = strings.TrimSpace(prompt)
 	source := unstuckSourcePrefix + ruleID
 	h.mu.Lock()
-	if !h.unstuckAdmittedLocked(counters) {
+	if h.safetyPoisoned || !h.unstuckAdmittedLocked(counters) {
 		h.mu.Unlock()
 		return errors.New("unstuck_observation_stale")
 	}
@@ -709,13 +752,14 @@ func (h *Host) dropStaleUnstuckItems(items []InteractiveQueueItem, screen string
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	harness := h.unstuckHarnessLocked()
-	trust := h.unstuckEngine != nil && h.unstuckEngine.TrustVisible(harness, screen)
+	blocked := h.safetyPoisoned || (h.unstuckEngine != nil &&
+		(h.unstuckEngine.SafetyVisible(harness, screen) || h.unstuckEngine.TrustVisible(harness, screen)))
 	stale := make(map[string]struct{})
 	kept := make([]InteractiveQueueItem, 0, len(items))
 	for _, it := range items {
 		if strings.HasPrefix(it.Source, unstuckSourcePrefix) {
 			b, ok := h.unstuckBindings[it.ID]
-			if !ready || trust || !ok || b.counters != h.unstuckCountersNow() || h.unstuckEngine == nil ||
+			if !ready || blocked || !ok || b.counters != h.unstuckCountersNow() || h.unstuckEngine == nil ||
 				!h.unstuckEngine.RuleMatches(harness, b.ruleID, window, false) {
 				stale[it.ID] = struct{}{}
 				continue
@@ -753,7 +797,7 @@ func (h *Host) unstuckBindingsCurrentLocked(items []InteractiveQueueItem) bool {
 		if !strings.HasPrefix(it.Source, unstuckSourcePrefix) {
 			continue
 		}
-		if b, ok := h.unstuckBindings[it.ID]; !ok || b.counters != h.unstuckCountersNow() {
+		if b, ok := h.unstuckBindings[it.ID]; h.safetyPoisoned || !ok || b.counters != h.unstuckCountersNow() {
 			return false
 		}
 	}

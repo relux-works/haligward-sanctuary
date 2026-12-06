@@ -4,12 +4,15 @@
 use crate::{
     ControlClient, DoctorOptions, TransportError, UpOptions, UpSeatResult,
     ipc::{SocketProbe, probe_socket},
+    seat_files::{clear_resume, load_runtime, read_seat_file, require_json_object},
+    startup_attachments,
     util::{self, coded},
 };
 use sanctuary_wire::{
     DoctorFinding, DoctorReport, DoctorSessionStatus, GoRawJson, GoSlice, LAUNCH_MODE_HEADLESS,
     LaunchSpec, MAX_FRAME_BYTES, MAX_RUNTIME_PROVIDER_RESPONSE, Request, RunnerPlan,
-    RuntimeSnapshot, SessionSummary, StandaloneTmuxFreezeRecord, State, WireMode,
+    RuntimeSnapshot, SessionSummary, StandaloneTmuxFreezeRecord, StartupAttachments, State, WireMode,
+    format_degraded_attachments_banner, is_degraded_attachments,
 };
 use std::{
     path::{Path, PathBuf},
@@ -162,6 +165,15 @@ async fn probe_session(execution: String, dir: PathBuf, timeout: Duration) -> Se
     }
 }
 
+fn observed_attachments(state: Option<&State>) -> Option<StartupAttachments> {
+    state?.startup_attachments.as_ref().cloned()
+        .and_then(|summary| startup_attachments::checked(summary).ok())
+}
+
+fn log_attachments(dir: &Path, seat: &str) -> Option<StartupAttachments> {
+    startup_attachments::read_log(dir, seat, None)?.1
+}
+
 fn summary(p: &SessionProbe, runner_alive: bool) -> Option<SessionSummary> {
     let s = p.state.as_ref()?;
     Some(SessionSummary {
@@ -272,6 +284,45 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
         let before = findings.len();
         if let Some(code) = p.state_error {
             findings.push(finding(code, "error", &execution, "state.json", "state.json cannot be decoded", "inspect or restore state.json"));
+        }
+        if let Some(summary) =
+            observed_attachments(p.state.as_ref()).or_else(|| log_attachments(&dir, &execution))
+        {
+            if is_degraded_attachments(&summary) && summary.attachments.iter().all(|slot| slot.status == "ok") {
+                findings.push(finding(
+                    "degraded_attachment",
+                    "warn",
+                    &execution,
+                    "attachments",
+                    &format!("overall_status={}", summary.overall_status),
+                    "inspect startup.log",
+                ));
+            }
+            for slot in summary.attachments.iter().filter(|slot| slot.status != "ok") {
+                let mut detail = slot.status.clone();
+                if !slot.provider.is_empty() {
+                    detail.push_str(&format!(" (provider={})", slot.provider));
+                }
+                let mut hints = Vec::new();
+                for diagnostic in slot.diagnostics() {
+                    for part in [&diagnostic.code, &diagnostic.message] {
+                        if !part.is_empty() {
+                            detail.push_str(&format!("; {part}"));
+                        }
+                    }
+                    if !diagnostic.hint.is_empty() {
+                        hints.push(diagnostic.hint.as_str());
+                    }
+                }
+                findings.push(finding(
+                    "degraded_attachment",
+                    "warn",
+                    &execution,
+                    &slot.slot,
+                    &detail,
+                    &hints.join("; "),
+                ));
+            }
         }
         let runner_pid = p.runner_pid();
         let runner_liveness = p.runner_liveness().await;
@@ -510,8 +561,6 @@ const RESUME_STOPPED_ARG: &str = "--resume-stopped=true";
 const MAX_RUNNER_PLAN_ARGS: usize = 32;
 /// Bytes of child stdout/stderr kept by `up`.
 const MAX_UP_STDERR: usize = 4096;
-/// Size bound for `launch.json` and `runtime.json`.
-const MAX_SEAT_FILE_BYTES: usize = MAX_RUNTIME_PROVIDER_RESPONSE;
 /// After a child exits, how long `up` still drains pipes a descendant may
 /// hold open.
 const UP_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
@@ -875,71 +924,6 @@ fn seat_dir_present(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// Reads a seat file (`launch.json`, `runtime.json`) of at most
-/// `MAX_SEAT_FILE_BYTES`; `Ok(None)` only when it is absent. It is opened
-/// with `O_NOFOLLOW | O_NONBLOCK` and must be a regular file before any byte
-/// is read, so a symlink cannot redirect and a FIFO cannot block `up`.
-fn read_seat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("seat file");
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
-            return Err(format!("{name} is a symlink"));
-        }
-        Err(e) => return Err(format!("{name} cannot be opened: {e}")),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("{name} cannot be inspected: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{name} is not a regular file"));
-    }
-    let cap = u64::try_from(MAX_SEAT_FILE_BYTES).unwrap_or(u64::MAX);
-    if meta.len() > cap {
-        return Err(format!("{name} exceeds {MAX_SEAT_FILE_BYTES} bytes"));
-    }
-    let mut raw = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("{name} cannot be read: {e}"))?;
-    if raw.len() > MAX_SEAT_FILE_BYTES {
-        return Err(format!("{name} exceeds {MAX_SEAT_FILE_BYTES} bytes"));
-    }
-    Ok(Some(raw))
-}
-
-/// Refuses a seat document whose first non-whitespace byte is not `{`:
-/// serde's derived struct decoding would otherwise also accept a positional
-/// JSON array (Go `checkStrictObject` parity).
-fn require_json_object(raw: &[u8], name: &str) -> Result<(), String> {
-    match raw.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
-        Some(b'{') => Ok(()),
-        _ => Err(format!("{name}: document must be a JSON object")),
-    }
-}
-
-/// `runtime.json` of `seat`: `Ok(None)` when absent. When present it must be
-/// a bounded regular file that strictly decodes and passes
-/// [`RuntimeSnapshot::validate_for`]; anything else is an error, so a corrupt
-/// snapshot fails the seat closed instead of silently dropping `--resume`.
-fn load_runtime(session_dir: &Path, seat: &str) -> Result<Option<RuntimeSnapshot>, String> {
-    let Some(raw) = read_seat_file(&session_dir.join("runtime.json"))? else {
-        return Ok(None);
-    };
-    require_json_object(&raw, "runtime.json")?;
-    let rt: RuntimeSnapshot =
-        serde_json::from_slice(&raw).map_err(|e| format!("runtime.json: {e}"))?;
-    rt.validate_for(seat).map_err(|e| format!("runtime.json: {e}"))?;
-    Ok(Some(rt))
-}
-
 /// Drains `reader`, keeping at most `cap` bytes in `out`; true when bytes
 /// beyond `cap` were discarded.
 async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize, out: &mut Vec<u8>) -> bool {
@@ -1261,7 +1245,7 @@ enum HostProbe {
 }
 
 /// Classifies the host of `paths`; the status call is bounded by `timeout`.
-async fn probe_host(paths: &sanctuary_store::SessionPaths, timeout: Duration) -> HostProbe {
+async fn probe_host(paths: &sanctuary_store::SessionPaths, timeout: Duration, request: &Request) -> HostProbe {
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(&paths.host_socket) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1270,7 +1254,7 @@ async fn probe_host(paths: &sanctuary_store::SessionPaths, timeout: Duration) ->
             return HostProbe::Indeterminate("host.sock is not a socket".to_owned());
         }
         Ok(_) => {
-            let detail = match ControlClient::unix(&paths.host_socket, timeout).request(&status_req()).await {
+            let detail = match ControlClient::unix(&paths.host_socket, timeout).request(request).await {
                 Ok(r) if r.code == "ok" => return HostProbe::Live(Box::new(r.state)),
                 Ok(r) => format!("status answered {}", r.code),
                 Err(e) => format!("status failed: {e}"),
@@ -1361,6 +1345,23 @@ async fn lock_seat_for_up(
     }
 }
 
+fn checked_up_plan(launch: &UpLaunch) -> Result<Option<Vec<u8>>, (&'static str, String)> {
+    let Some(plan) = &launch.runner_plan else {
+        return Ok(None);
+    };
+    if !Path::new(&plan.binary).is_absolute() {
+        return Err(("invalid_haligward_bin", format!("headless seats need an absolute haligward path, got {:?}", plan.binary)));
+    }
+    if plan.args.len() > MAX_RUNNER_PLAN_ARGS {
+        return Err(("invalid_seat_launch_spec", format!("headless runner plans allow at most {MAX_RUNNER_PLAN_ARGS} arguments")));
+    }
+    let encoded = serde_json::to_vec(plan).map_err(|e| ("invalid_seat_launch_spec", e.to_string()))?;
+    if encoded.len() > MAX_FRAME_BYTES {
+        return Err(("invalid_seat_launch_spec", format!("headless runner plan is {} bytes (at most {MAX_FRAME_BYTES})", encoded.len())));
+    }
+    Ok(Some(encoded))
+}
+
 pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, TransportError> {
     let tag = opts.tag.as_deref().map(str::trim).filter(|t| !t.is_empty());
     if !opts.seats.is_empty() && (opts.all || tag.is_some()) {
@@ -1383,6 +1384,13 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
     let explicit = !opts.seats.is_empty();
     let current_dir = std::env::current_dir()?;
     let plan_env = runner_plan_env();
+    let effective_restart = opts.restart || opts.fresh;
+    // Selector-free hook.list returns a snapshot without refreshing startup.log.
+    let probe = if opts.dry_run {
+        Request { op: "hook.list".into(), ..Request::default() }
+    } else {
+        status_req()
+    };
     let mut out = Vec::new();
     for name in names {
         if !sanctuary_wire::valid_seat_name(&name) {
@@ -1415,7 +1423,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         };
-        let spec = match require_json_object(&raw, "launch.json")
+        let mut spec = match require_json_object(&raw, "launch.json")
             .and_then(|()| serde_json::from_slice::<LaunchSpec>(&raw).map_err(|e| e.to_string()))
             .and_then(|s| s.validate().map_err(|e| e.to_string()))
         {
@@ -1439,6 +1447,9 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         };
+        if opts.fresh {
+            spec.resume.clear();
+        }
         let backend = opts
             .backend
             .map(|b| b.as_str().to_owned())
@@ -1448,26 +1459,14 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             out.push(result(&name, "error", false, "invalid_interactive_backend", backend));
             continue;
         }
-        let launch = build_up_launch(&opts.home_dir, &haligward_bin, &spec, &backend, runtime.as_ref(), &current_dir, &plan_env);
+        let build_launch = |runtime: Option<&RuntimeSnapshot>| {
+            build_up_launch(&opts.home_dir, &haligward_bin, &spec, &backend, runtime.filter(|_| !opts.fresh), &current_dir, &plan_env)
+        };
+        let planned = build_launch(runtime.as_ref());
         // Every planning check runs before anything is stopped or spawned.
-        let mut stdin = None;
-        if let Some(plan) = &launch.runner_plan {
-            let refusal = if !Path::new(&plan.binary).is_absolute() {
-                Some(("invalid_haligward_bin", format!("headless seats need an absolute haligward path, got {:?}", plan.binary)))
-            } else if plan.args.len() > MAX_RUNNER_PLAN_ARGS {
-                Some(("invalid_seat_launch_spec", format!("headless runner plans allow at most {MAX_RUNNER_PLAN_ARGS} arguments")))
-            } else {
-                let encoded = serde_json::to_vec(plan)?;
-                let size = encoded.len();
-                stdin = Some(encoded);
-                (size > MAX_FRAME_BYTES).then(|| {
-                    ("invalid_seat_launch_spec", format!("headless runner plan is {size} bytes (at most {MAX_FRAME_BYTES})"))
-                })
-            };
-            if let Some((code, why)) = refusal {
-                out.push(with_launch(result(&name, "error", false, code, why), &launch));
-                continue;
-            }
+        if let Err((code, why)) = checked_up_plan(&planned) {
+            out.push(with_launch(result(&name, "error", false, code, why), &planned));
+            continue;
         }
         // A real run holds the seat's up.lock from this probe through stop,
         // tmux setup, start and rollback; a dry run has no side effects.
@@ -1477,43 +1476,75 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             match lock_seat_for_up(&paths.session_dir, UP_LOCK_TIMEOUT).await {
                 Ok(lock) => Some(lock),
                 Err((code, why)) => {
-                    out.push(with_launch(result(&name, "error", false, code, why), &launch));
+                    out.push(with_launch(result(&name, "error", false, code, why), &planned));
                     continue;
                 }
             }
         };
         // Three-state probe: only a positively gone host is cold-started;
         // an indeterminate one fails this seat closed.
-        let live = match probe_host(&paths, timeout).await {
+        let live = match probe_host(&paths, timeout, &probe).await {
             HostProbe::Live(state) => Some(state),
             HostProbe::Gone => None,
             HostProbe::Indeterminate(why) => {
-                let code = if opts.restart { "restart_stop_failed" } else { "host_unavailable" };
-                out.push(with_launch(result(&name, "error", false, code, why), &launch));
+                let code = if effective_restart { "restart_stop_failed" } else { "host_unavailable" };
+                out.push(with_launch(result(&name, "error", false, code, why), &planned));
                 continue;
             }
         };
-        if live.is_some() && !opts.restart {
-            out.push(with_launch(result(&name, "already_running", true, "", ""), &launch));
+        let with_live = |r, launch: &UpLaunch| {
+            let mut r = with_launch(r, launch);
+            r.startup_attachments = observed_attachments(live.as_deref());
+            r
+        };
+        if live.is_some() && !effective_restart {
+            out.push(with_live(result(&name, "already_running", true, "", ""), &planned));
             continue;
         }
         if opts.dry_run {
-            out.push(with_launch(result(&name, "dry_run", true, "", describe_launch(&launch)), &launch));
+            out.push(with_live(result(&name, "dry_run", true, "", describe_launch(&planned)), &planned));
             continue;
         }
         let action = if live.is_some() { "restarted" } else { "started" };
         if let Some(state) = &live
             && let Err(e) = stop_for_restart(&paths, state).await
         {
-            out.push(with_launch(result(&name, action, false, "restart_stop_failed", e), &launch));
+            out.push(with_live(result(&name, action, false, "restart_stop_failed", e), &planned));
             continue;
         }
+        if opts.fresh {
+            let dir = paths.session_dir.clone();
+            let seat = name.clone();
+            let reset = tokio::task::spawn_blocking(move || clear_resume(&dir, &seat))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|res| res);
+            if let Err(e) = reset {
+                out.push(with_live(result(&name, action, false, "runtime_reset_failed", e), &planned));
+                continue;
+            }
+        }
+        let runtime = match load_runtime(&paths.session_dir, &name) {
+            Ok(runtime) => runtime,
+            Err(why) => {
+                out.push(result(&name, action, false, "invalid_seat_launch_spec", why));
+                continue;
+            }
+        };
+        let launch = build_launch(runtime.as_ref());
+        let stdin = match checked_up_plan(&launch) {
+            Ok(stdin) => stdin,
+            Err((code, why)) => {
+                out.push(with_live(result(&name, action, false, code, why), &launch));
+                continue;
+            }
+        };
         let mut created_tmux = None;
         if launch.backend == "tmux" {
-            match ensure_tmux_session(&name, &launch.tmux_command, &opts.home_dir, opts.restart).await {
+            match ensure_tmux_session(&name, &launch.tmux_command, &opts.home_dir, effective_restart).await {
                 Ok(created) => created_tmux = created,
                 Err((code, e)) => {
-                    out.push(with_launch(result(&name, action, false, code, e), &launch));
+                    out.push(with_live(result(&name, action, false, code, e), &launch));
                     continue;
                 }
             }
@@ -1538,13 +1569,26 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             // only the exact session this call created goes.
             kill_tmux_session(id).await;
         }
-        out.push(with_launch(
-            match started {
-                Ok(()) => result(&name, action, true, "", ""),
-                Err(e) => result(&name, action, false, "daemon_start_failed", e),
-            },
-            &launch,
-        ));
+        match started {
+            Ok(()) => {
+                let mut report = with_launch(result(&name, action, true, "", ""), &launch);
+                if let HostProbe::Live(state) = probe_host(&paths, timeout, &probe).await {
+                    report.startup_attachments = observed_attachments(Some(&state));
+                }
+                out.push(report);
+            }
+            Err(e) => out.push(with_live(result(&name, action, false, "daemon_start_failed", e), &launch)),
+        }
+    }
+    for report in &mut out {
+        if report.startup_attachments.is_none() {
+            let dir = opts.home_dir.join("sessions").join(&report.seat);
+            if seat_dir_present(&dir) == Ok(true) {
+                let (state, _, _, _) = read_state_snapshot(&dir.join("state.json"));
+                report.startup_attachments = observed_attachments(state.as_ref())
+                    .or_else(|| log_attachments(&dir, &report.seat));
+            }
+        }
     }
     Ok(out)
 }
@@ -1567,6 +1611,13 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         return b;
     };
     let f = s.features.clone().unwrap_or_default();
+    if let Some(summary) = observed_attachments(Some(s)) {
+        let seat = if s.execution.is_empty() { execution } else { &s.execution };
+        b.push_str(&format!("- **Attachments**: `{}`\n", summary.overall_status));
+        if let Some(banner) = format_degraded_attachments_banner(seat, &summary) {
+            b.push_str(&format!("\n{banner}\n\n"));
+        }
+    }
     let opt = |v: Option<String>| v.unwrap_or_else(|| "unknown".to_owned());
     b.push_str(&format!(
         "- **Mode**: `{}` | **Access**: `{}` | **Epoch**: `{}` | **Sequence**: `{}`\n",
@@ -2336,9 +2387,9 @@ mod tests {
         assert!(read_seat_file(&fifo).is_err_and(|e| e.contains("regular")));
         assert!(started.elapsed() < Duration::from_secs(2));
         let big = dir.path().join("big.json");
-        std::fs::write(&big, vec![b' '; MAX_SEAT_FILE_BYTES + 1])?;
+        std::fs::write(&big, vec![b' '; MAX_RUNTIME_PROVIDER_RESPONSE + 1])?;
         assert!(read_seat_file(&big).is_err_and(|e| e.contains("exceeds")));
-        std::fs::write(&big, vec![b' '; MAX_SEAT_FILE_BYTES])?;
+        std::fs::write(&big, vec![b' '; MAX_RUNTIME_PROVIDER_RESPONSE])?;
         assert!(read_seat_file(&big)?.is_some());
 
         assert_eq!(seat_dir_present(&dir.path().join("none")), Ok(false));
@@ -2506,7 +2557,7 @@ mod tests {
     /// Renders a probe outcome so a failing assertion shows the variant and
     /// its detail.
     async fn probe(paths: &sanctuary_store::SessionPaths, timeout: Duration) -> String {
-        match probe_host(paths, timeout).await {
+        match probe_host(paths, timeout, &status_req()).await {
             HostProbe::Live(state) => format!("live:{}", state.execution),
             HostProbe::Gone => "gone".to_owned(),
             HostProbe::Indeterminate(why) => format!("indeterminate: {why}"),

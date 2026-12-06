@@ -64,8 +64,9 @@ var (
 )
 
 var (
-	validSeatPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	validHarnessPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	validSeatPattern     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validHarnessPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	attachmentKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
 
 var canonicalHarnessAliases = map[string]string{
@@ -95,17 +96,28 @@ type LaunchSpec struct {
 	// without it keep the exact 13-field JSON shape.
 	Mode string `json:"mode,omitempty"`
 	// ExtraArgs are forwarded verbatim after `--` to `haligward run`.
-	ExtraArgs []string `json:"extra_args,omitempty"`
+	ExtraArgs   []string         `json:"extra_args,omitempty"`
+	Attachments []SeatAttachment `json:"attachments,omitempty"`
+}
+
+// SeatAttachment declares an abstract attachment slot and its parameters.
+type SeatAttachment struct {
+	Slot     string            `json:"slot"`
+	Required bool              `json:"required,omitempty"`
+	Params   map[string]string `json:"params,omitempty"`
 }
 
 // RuntimeSnapshot records the mutable runtime state of a seat at seats/<name>/runtime.json.
 type RuntimeSnapshot struct {
-	Version            string `json:"version"`
-	Seat               string `json:"seat"`
-	LastConversationID string `json:"last_conversation_id,omitempty"`
-	ProfileRev         string `json:"profile_rev,omitempty"`
-	StartedAt          string `json:"started_at,omitempty"`
-	ExitStatus         *int   `json:"exit_status,omitempty"`
+	Version                   string `json:"version"`
+	Seat                      string `json:"seat"`
+	LastConversationID        string `json:"last_conversation_id,omitempty"`
+	ProfileRev                string `json:"profile_rev,omitempty"`
+	StartedAt                 string `json:"started_at,omitempty"`
+	ExitStatus                *int   `json:"exit_status,omitempty"`
+	QuarantinedConversationID string `json:"quarantined_conversation_id,omitempty"`
+	QuarantinedReason         string `json:"quarantined_reason,omitempty"`
+	QuarantinedAt             string `json:"quarantined_at,omitempty"`
 }
 
 // Overrides carries explicit CLI override fields merged onto a base LaunchSpec.
@@ -315,6 +327,24 @@ func (s LaunchSpec) Validate() error {
 			return fmt.Errorf("%w: workspace must be an absolute path: %q", ErrInvalidSpec, w)
 		}
 	}
+	if len(s.Attachments) > 16 {
+		return fmt.Errorf("%w: attachments may contain at most 16 slots", ErrInvalidSpec)
+	}
+	seen := make(map[string]bool, len(s.Attachments))
+	for _, attachment := range s.Attachments {
+		if !attachmentKeyPattern.MatchString(attachment.Slot) || seen[attachment.Slot] {
+			return fmt.Errorf("%w: invalid or duplicate attachment slot %q", ErrInvalidSpec, attachment.Slot)
+		}
+		seen[attachment.Slot] = true
+		if len(attachment.Params) > 16 {
+			return fmt.Errorf("%w: attachment slot %q may contain at most 16 params", ErrInvalidSpec, attachment.Slot)
+		}
+		for key, value := range attachment.Params {
+			if !attachmentKeyPattern.MatchString(key) || len(value) > 512 || HasASCIIControl(value) {
+				return fmt.Errorf("%w: invalid param %q for attachment slot %q", ErrInvalidSpec, key, attachment.Slot)
+			}
+		}
+	}
 	return nil
 }
 
@@ -390,6 +420,8 @@ func (rt RuntimeSnapshot) ValidateFor(seat string) error {
 	for _, f := range []struct{ name, value string }{
 		{"seat", rt.Seat}, {"last_conversation_id", rt.LastConversationID},
 		{"profile_rev", rt.ProfileRev}, {"started_at", rt.StartedAt},
+		{"quarantined_conversation_id", rt.QuarantinedConversationID},
+		{"quarantined_reason", rt.QuarantinedReason}, {"quarantined_at", rt.QuarantinedAt},
 	} {
 		if HasASCIIControl(f.value) {
 			return fmt.Errorf("%w: control characters are forbidden in %s", ErrInvalidRuntime, f.name)
@@ -401,6 +433,9 @@ func (rt RuntimeSnapshot) ValidateFor(seat string) error {
 	if strings.HasPrefix(strings.TrimLeftFunc(rt.LastConversationID, unicode.IsSpace), "-") {
 		return fmt.Errorf("%w: last_conversation_id must not start with '-'", ErrInvalidRuntime)
 	}
+	if strings.HasPrefix(strings.TrimSpace(rt.QuarantinedConversationID), "-") {
+		return fmt.Errorf("%w: quarantined_conversation_id must not start with '-'", ErrInvalidRuntime)
+	}
 	return nil
 }
 
@@ -408,6 +443,10 @@ func (rt RuntimeSnapshot) ValidateFor(seat string) error {
 // succeeds).
 func (rt RuntimeSnapshot) ValidFor(seat string) bool {
 	return rt.ValidateFor(seat) == nil
+}
+
+func (rt RuntimeSnapshot) IsQuarantined() bool {
+	return strings.TrimSpace(rt.QuarantinedConversationID) != "" || strings.TrimSpace(rt.QuarantinedReason) != ""
 }
 
 func recordedConversation(rt *RuntimeSnapshot) (string, bool) {
@@ -427,6 +466,10 @@ func recordedConversation(rt *RuntimeSnapshot) (string, bool) {
 // start fresh; any other value resumes that explicit ID.
 func ResolveResume(spec LaunchSpec, rt *RuntimeSnapshot) (bool, string, string) {
 	r := strings.TrimSpace(spec.Resume)
+	if rt != nil && rt.QuarantinedConversationID != "" &&
+		strings.TrimSpace(rt.LastConversationID) == strings.TrimSpace(rt.QuarantinedConversationID) {
+		return false, "", ResumeNew
+	}
 	switch {
 	case r == "", strings.EqualFold(r, ResumeNew):
 		return false, "", ResumeNew
@@ -434,8 +477,14 @@ func ResolveResume(spec LaunchSpec, rt *RuntimeSnapshot) (bool, string, string) 
 		if id, ok := recordedConversation(rt); ok {
 			return false, id, id
 		}
+		if rt != nil && rt.IsQuarantined() {
+			return false, "", ResumeNew
+		}
 		return true, "", ResumeLast
 	default:
+		if rt != nil && strings.TrimSpace(rt.QuarantinedConversationID) == r {
+			return false, "", ResumeNew
+		}
 		return false, r, r
 	}
 }

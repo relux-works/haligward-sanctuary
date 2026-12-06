@@ -7,6 +7,7 @@
 //! line (ASCII control characters).
 
 use crate::{GoSlice, LaunchSpec, RuntimeSnapshot};
+use std::collections::BTreeSet;
 
 pub const LAUNCH_SPEC_VERSION: &str = "launch-spec/v1";
 pub const SEAT_RUNTIME_VERSION: &str = "seat-runtime/v1";
@@ -75,6 +76,16 @@ pub fn valid_option_value(value: &str) -> bool {
     !has_ascii_control(value) && !value.starts_with('-')
 }
 
+/// Raw abstract slot and parameter name: `^[a-z][a-z0-9_-]{0,31}$`.
+pub(crate) fn valid_attachment_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= 32
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+        })
+}
+
 fn trimmed_list(values: &GoSlice<String>, dedupe: bool) -> GoSlice<String> {
     if values.0.is_none() {
         return GoSlice::default();
@@ -110,6 +121,7 @@ impl LaunchSpec {
             tags: trimmed_list(&self.tags, true),
             mode: self.mode.trim().to_ascii_lowercase(),
             extra_args: self.extra_args.clone(),
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -228,11 +240,39 @@ impl LaunchSpec {
                 "workspace must be an absolute path: {ws:?}"
             )));
         }
+        if self.attachments.len() > 16 {
+            return Err(invalid("at most 16 attachments are allowed"));
+        }
+        let mut slots = BTreeSet::new();
+        for attachment in self.attachments.iter() {
+            if !valid_attachment_name(&attachment.slot) {
+                return Err(invalid("invalid attachment slot"));
+            }
+            if !slots.insert(&attachment.slot) {
+                return Err(invalid("duplicate attachment slot"));
+            }
+            if attachment.params.len() > 16 {
+                return Err(invalid("at most 16 parameters are allowed per attachment"));
+            }
+            for (key, value) in &attachment.params {
+                if !valid_attachment_name(key) {
+                    return Err(invalid("invalid attachment parameter name"));
+                }
+                if value.len() > 512 || has_ascii_control(value) {
+                    return Err(invalid("invalid attachment parameter value"));
+                }
+            }
+        }
         Ok(n)
     }
 }
 
 impl RuntimeSnapshot {
+    pub fn is_quarantined(&self) -> bool {
+        !self.quarantined_conversation_id.trim().is_empty()
+            || !self.quarantined_reason.trim().is_empty()
+    }
+
     /// A snapshot is honoured only when it carries the current schema version
     /// and belongs to `seat`.
     pub fn is_valid_for(&self, seat: &str) -> bool {
@@ -256,6 +296,9 @@ impl RuntimeSnapshot {
             ("last_conversation_id", &self.last_conversation_id),
             ("profile_rev", &self.profile_rev),
             ("started_at", &self.started_at),
+            ("quarantined_conversation_id", &self.quarantined_conversation_id),
+            ("quarantined_reason", &self.quarantined_reason),
+            ("quarantined_at", &self.quarantined_at),
         ] {
             if has_ascii_control(value) {
                 return Err(invalid(format!(
@@ -269,23 +312,33 @@ impl RuntimeSnapshot {
                 self.seat
             )));
         }
-        if self.last_conversation_id.trim_start().starts_with('-') {
-            return Err(invalid(format!(
-                "invalid runtime last_conversation_id {:?}",
-                self.last_conversation_id
-            )));
+        for (name, id) in [
+            ("last_conversation_id", &self.last_conversation_id),
+            ("quarantined_conversation_id", &self.quarantined_conversation_id),
+        ] {
+            if id.trim_start().starts_with('-') {
+                return Err(invalid(format!("invalid runtime {name} {id:?}")));
+            }
         }
         Ok(())
     }
 }
 
 /// Resume flags for `haligward run`: `""`/`new` start fresh, `last`/`continue`
-/// resume the recorded conversation (or `--continue` without a valid one),
-/// any other value resumes that explicit conversation ID. `runtime` must
+/// resume the recorded conversation (or `--continue` without a valid one).
+/// Quarantine disables implicit continuation when no valid ID is recorded
+/// and blocks explicit resumption of the quarantined ID. If the recorded ID
+/// is the quarantined ID, all resume flags are disabled. `runtime` must
 /// already be checked with [`RuntimeSnapshot::is_valid_for`].
 pub fn resume_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnapshot>) -> Vec<String> {
     let resume = spec.resume.trim();
     if resume.is_empty() || resume.eq_ignore_ascii_case("new") {
+        return Vec::new();
+    }
+    if runtime.is_some_and(|rt| {
+        !rt.quarantined_conversation_id.is_empty()
+            && rt.last_conversation_id.trim() == rt.quarantined_conversation_id.trim()
+    }) {
         return Vec::new();
     }
     if resume.eq_ignore_ascii_case("last") || resume.eq_ignore_ascii_case("continue") {
@@ -296,8 +349,14 @@ pub fn resume_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnapshot>) -> Vec<
             .filter(|id| !id.is_empty() && valid_option_value(id));
         return match recorded {
             Some(id) => vec!["--resume".to_owned(), id.to_owned()],
+            None if runtime.is_some_and(RuntimeSnapshot::is_quarantined) => Vec::new(),
             None => vec!["--continue".to_owned()],
         };
+    }
+    if runtime.is_some_and(|rt| {
+        !rt.quarantined_conversation_id.is_empty() && rt.quarantined_conversation_id.trim() == resume
+    }) {
+        return Vec::new();
     }
     vec!["--resume".to_owned(), resume.to_owned()]
 }

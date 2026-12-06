@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -112,7 +111,16 @@ func (h *Host) claimPendingForWait() (WaitDelivery, bool) {
 	if h.ctx.Err() != nil || h.err != nil || h.state.Frozen || len(h.state.PendingInteractive) == 0 || h.waitDelivering {
 		return WaitDelivery{}, false
 	}
-	items := slices.Clone(h.state.PendingInteractive)
+	items := make([]InteractiveQueueItem, 0, len(h.state.PendingInteractive))
+	for _, it := range h.state.PendingInteractive {
+		if h.safetyPoisoned && strings.HasPrefix(it.Source, unstuckSourcePrefix) {
+			continue
+		}
+		items = append(items, it)
+	}
+	if len(items) == 0 {
+		return WaitDelivery{}, false
+	}
 	h.waitDelivering = true
 	h.waitDeliverySeq++
 	deliveryID := fmt.Sprintf("wd-%d-%d", time.Now().UnixNano(), h.waitDeliverySeq)

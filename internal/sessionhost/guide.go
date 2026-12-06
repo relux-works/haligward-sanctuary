@@ -96,6 +96,12 @@ func RenderGuide(st State) string {
 	fmt.Fprintf(&b, "- **Auto-Unstuck**: `%v` (events triggered: %d)\n", feat.AutoUnstuck, len(st.UnstuckEvents))
 	fmt.Fprintf(&b, "- **WakeHooks**: `%v` (registered: %d)\n", feat.WakeHooks, len(st.WakeHooks))
 	fmt.Fprintf(&b, "- **Reminders**: `%v` (active: %d) | **ModelSwitch**: `%v` | **Pending Interactive Queue**: `%d` | **Wait Subscribers**: `%d`\n", feat.Reminders, len(st.Reminders), feat.ModelSwitch, len(st.PendingInteractive), st.WaitSubscribers)
+	if a, err := ValidateAndSanitizeStartupAttachments(st.StartupAttachments); err == nil && a != nil {
+		fmt.Fprintf(&b, "- **Attachments**: `%s`\n", a.OverallStatus)
+		if banner := FormatDegradedAttachmentsBanner(execID, a); banner != "" {
+			b.WriteString("\n" + banner + "\n\n")
+		}
+	}
 	fmt.Fprintf(&b, "- **Input State**: `%s` | **Background Children**: `%d` | **Frozen**: `%v`\n\n", st.InputState, st.BackgroundWork, st.Frozen)
 
 	b.WriteString("## Two-Tier Notice Delivery & Out-of-Band Reactive Wait (`haligward-sanctuary wait`)\n\n")

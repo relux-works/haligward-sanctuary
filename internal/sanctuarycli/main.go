@@ -390,6 +390,7 @@ func serve(args []string, withRunner bool) int {
 	}
 	flags := flag.NewFlagSet(name, flag.ExitOnError)
 	var cfg sessionhost.Config
+	var startupAttachmentsInput string
 	var homeDir, socket, socketGroup, socketModeStr, adapter, inputState, workspace, nativeRelease, codexPolicy, planPath, stopSignal, listenAddr, supervisor, supervisorSocket, interactiveBackend, interactiveCmd, scrollMode, detachKey string
 	var runnerPID, scrollbackLines int
 	var autoSupHook, detach, fresh bool
@@ -420,6 +421,7 @@ func serve(args []string, withRunner bool) int {
 	flags.StringVar(&cfg.AccessMode, "access", "", "locked, local or remote")
 	flags.StringVar(&listenAddr, "listen", "", "TLS 1.3 listen address when --access remote")
 	flags.StringVar(&cfg.UnstuckRulesPath, "unstuck-config", "", "hot-reloadable unstuck rules path")
+	flags.StringVar(&startupAttachmentsInput, "startup-attachments", "", "startup attachment report as JSON or a file path")
 	flags.StringVar(&cfg.NoticeMode, "notice-mode", "", "synthetic or opt-in work-reference (Codex only)")
 	flags.StringVar(&codexPolicy, "codex-policy", "", "separately admitted yolo policy; required for work-reference")
 	flags.StringVar(&inputState, "input-state", "", "explicit synthetic input state; idle permits delivery")
@@ -441,6 +443,17 @@ func serve(args []string, withRunner bool) int {
 	if !withRunner && cfg.Execution == "" && socket == "" && cfg.StateDir == "" {
 		return superviseDaemon(homeDir, cfg.AccessMode, listenAddr, cfg.UnstuckRulesPath)
 	}
+	if startupAttachmentsInput == "" {
+		startupAttachmentsInput = os.Getenv("HALIGWARD_STARTUP_ATTACHMENTS")
+	}
+	startupAttachments, attachmentErr := sessionhost.LoadStartupAttachmentsInput(startupAttachmentsInput)
+	if attachmentErr != nil {
+		fail(attachmentErr.Error(), 2)
+	}
+	if startupAttachments != nil && startupAttachments.Seat != "" && startupAttachments.Seat != cfg.Execution {
+		fail("invalid_startup_attachments", 2)
+	}
+	cfg.StartupAttachments = startupAttachments
 	globalCfg, gerr := sessionhost.LoadGlobalConfig(homeDir)
 	if gerr != nil {
 		fail(gerr.Error(), 2)
@@ -501,9 +514,12 @@ func serve(args []string, withRunner bool) int {
 	if socketMode == 0o660 && socketGroup == "" {
 		fail("socket_group_required", 2)
 	}
-	if cfg.Execution != "" && (socket == "" || cfg.Socket == "" || cfg.StateDir == "") {
+	if cfg.Execution != "" {
 		paths := sessionhost.ResolveSessionPaths(homeDir, cfg.Execution, cfg.StateDir, cfg.Socket, socket)
-		_ = os.MkdirAll(paths.SessionDir, 0700)
+		cfg.SeatDir = paths.SessionDir
+		if socket == "" || cfg.Socket == "" || cfg.StateDir == "" {
+			_ = os.MkdirAll(paths.SessionDir, 0700)
+		}
 		socket = paths.HostSocket
 		cfg.Socket = paths.RunnerSocket
 		cfg.StateDir = paths.StateDir

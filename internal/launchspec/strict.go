@@ -22,6 +22,9 @@ const (
 	kindString fieldKind = iota
 	kindStringList
 	kindOptionalInt
+	kindBool
+	kindStringMap
+	kindAttachmentList
 )
 
 var specFieldKinds = map[string]fieldKind{
@@ -30,11 +33,17 @@ var specFieldKinds = map[string]fieldKind{
 	"permissions": kindString, "cwd": kindString, "workspaces": kindStringList,
 	"resume": kindString, "supervisor": kindString, "backend": kindString,
 	"tags": kindStringList, "mode": kindString, "extra_args": kindStringList,
+	"attachments": kindAttachmentList,
 }
 
 var runtimeFieldKinds = map[string]fieldKind{
 	"version": kindString, "seat": kindString, "last_conversation_id": kindString,
 	"profile_rev": kindString, "started_at": kindString, "exit_status": kindOptionalInt,
+	"quarantined_conversation_id": kindString, "quarantined_reason": kindString, "quarantined_at": kindString,
+}
+
+var attachmentFieldKinds = map[string]fieldKind{
+	"slot": kindString, "required": kindBool, "params": kindStringMap,
 }
 
 // checkStrictObject enforces the Rust serde contract encoding/json alone does
@@ -43,10 +52,7 @@ var runtimeFieldKinds = map[string]fieldKind{
 // JSON strings (never null); list fields are null or arrays of strings; the
 // optional integer is null or an int64.
 func checkStrictObject(raw []byte, kinds map[string]fieldKind) error {
-	if !utf8.Valid(raw) {
-		return errors.New("document is not valid UTF-8")
-	}
-	if err := checkSurrogateEscapes(raw); err != nil {
+	if err := CheckJSONUnicode(raw); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -55,9 +61,20 @@ func checkStrictObject(raw []byte, kinds map[string]fieldKind) error {
 	if err != nil {
 		return err
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
+	if tok != json.Delim('{') {
 		return errors.New("document must be a JSON object")
 	}
+	if err := checkObjectFields(dec, kinds, ""); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing JSON tokens")
+	}
+	return nil
+}
+
+// A nil kinds map admits arbitrary keys with string values.
+func checkObjectFields(dec *json.Decoder, kinds map[string]fieldKind, required string) error {
 	seen := make(map[string]bool, len(kinds))
 	for dec.More() {
 		tok, err := dec.Token()
@@ -66,7 +83,7 @@ func checkStrictObject(raw []byte, kinds map[string]fieldKind) error {
 		}
 		key, _ := tok.(string)
 		kind, known := kinds[key]
-		if !known {
+		if kinds != nil && !known {
 			return fmt.Errorf("unknown field %q", key)
 		}
 		if seen[key] {
@@ -77,22 +94,23 @@ func checkStrictObject(raw []byte, kinds map[string]fieldKind) error {
 			return err
 		}
 	}
-	if _, err := dec.Token(); err != nil {
-		return err
+	if required != "" && !seen[required] {
+		return fmt.Errorf("missing field %q", required)
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("trailing JSON tokens")
-	}
-	return nil
+	_, err := dec.Token()
+	return err
 }
 
-// checkSurrogateEscapes refuses a \u escape inside any JSON string (keys
+// CheckJSONUnicode rejects invalid UTF-8 and refuses a \u escape inside any JSON string (keys
 // included) that is an unpaired UTF-16 surrogate: a high surrogate
 // (\uD800-\uDBFF) not immediately followed by a low-surrogate escape
 // (\uDC00-\uDFFF), or a low surrogate on its own. encoding/json silently
 // replaces those with U+FFFD; serde_json rejects them (Rust parity).
 // Malformed escapes are left to the decoder.
-func checkSurrogateEscapes(raw []byte) error {
+func CheckJSONUnicode(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("document is not valid UTF-8")
+	}
 	hex4 := func(i int) (rune, bool) {
 		if i+4 > len(raw) {
 			return 0, false
@@ -168,6 +186,36 @@ func checkFieldValue(dec *json.Decoder, key string, kind fieldKind) error {
 		if _, ok := tok.(string); !ok {
 			return fmt.Errorf("field %q must be a string", key)
 		}
+	case kindBool:
+		if _, ok := tok.(bool); !ok {
+			return fmt.Errorf("field %q must be a boolean", key)
+		}
+	case kindStringMap:
+		if tok != json.Delim('{') {
+			return fmt.Errorf("field %q must be an object of strings", key)
+		}
+		return checkObjectFields(dec, nil, "")
+	case kindAttachmentList:
+		if tok == nil {
+			return nil
+		}
+		if tok != json.Delim('[') {
+			return fmt.Errorf("field %q must be an array of objects or null", key)
+		}
+		for dec.More() {
+			item, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if item != json.Delim('{') {
+				return fmt.Errorf("field %q must contain objects", key)
+			}
+			if err := checkObjectFields(dec, attachmentFieldKinds, "slot"); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
 	case kindOptionalInt:
 		if tok == nil {
 			return nil
@@ -217,6 +265,10 @@ func ReadSeatFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readSeatFile(f, name)
+}
+
+func readSeatFile(f *os.File, name string) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("%s cannot be inspected: %w", name, err)

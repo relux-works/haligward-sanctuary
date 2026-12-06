@@ -19,6 +19,8 @@ type ruleFile struct {
 
 func (e *Engine) reloadLocked(force bool) error {
 	var custom []Rule
+	var modTime time.Time
+	var size int64
 	if e.configPath != "" {
 		info, err := os.Stat(e.configPath)
 		if err != nil {
@@ -28,8 +30,6 @@ func (e *Engine) reloadLocked(force bool) error {
 			if !force && e.compiled != nil && e.lastModTime.IsZero() {
 				return nil
 			}
-			e.lastModTime = time.Time{}
-			e.lastSize = 0
 		} else {
 			if !force && e.compiled != nil && info.ModTime().Equal(e.lastModTime) && info.Size() == e.lastSize {
 				return nil
@@ -42,17 +42,21 @@ func (e *Engine) reloadLocked(force bool) error {
 			if err != nil {
 				return err
 			}
-			e.lastModTime = info.ModTime()
-			e.lastSize = info.Size()
+			modTime, size = info.ModTime(), info.Size()
 		}
 	} else if !force && e.compiled != nil {
 		return nil
+	}
+	for _, r := range custom {
+		if err := ValidateRule(r); err != nil {
+			return err
+		}
 	}
 
 	merged := mergeRules(BuiltinRules(), custom)
 	compiled := make([]compiledRule, 0, len(merged))
 	for _, r := range merged {
-		if err := ValidateRule(r); err != nil {
+		if err := validateRule(r); err != nil {
 			return err
 		}
 		re, err := regexp.Compile(r.Match)
@@ -62,6 +66,7 @@ func (e *Engine) reloadLocked(force bool) error {
 		compiled = append(compiled, compiledRule{rule: r, re: re})
 	}
 	e.compiled = compiled
+	e.lastModTime, e.lastSize = modTime, size
 	return nil
 }
 
@@ -255,6 +260,11 @@ func AddRule(path string, r Rule) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	for _, rule := range existing {
+		if rule.ID == ContentSafetyRuleID {
+			return ValidateRule(rule)
+		}
 	}
 	replaced := false
 	for i := range existing {

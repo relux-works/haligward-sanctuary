@@ -5,16 +5,17 @@ mod common;
 use common::*;
 use sanctuary_transport::{UnstuckRule, add_unstuck_rule, builtin_unstuck_rules, is_input_ready, load_unstuck_rules, test_unstuck_text};
 
-// Claim: exactly the 8 built-in rules ship, with unique ids.
+// The nine built-in rules have unique IDs.
 #[test]
-fn eight_builtin_rules() {
+fn nine_builtin_rules() {
     let rules = builtin_unstuck_rules();
-    assert_eq!(rules.len(), 8);
+    assert_eq!(rules.len(), 9);
     let mut ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 8);
+    assert_eq!(ids.len(), 9);
     assert!(ids.iter().any(|i| i == "codex-stay-on-model"));
+    assert!(ids.iter().any(|i| i == "content-safety-session-poisoned"));
 }
 
 // Claim: a custom rule is persisted (0600) and merged after the built-ins;
@@ -39,7 +40,7 @@ fn add_and_load_custom_rule() -> TestResult {
     assert!(add_unstuck_rule(Some(&path), bad).is_err());
     assert_eq!(std::fs::read(&path)?, before);
     let rules = load_unstuck_rules(Some(&path))?;
-    assert_eq!(rules.len(), 9);
+    assert_eq!(rules.len(), builtin_unstuck_rules().len() + 1);
     let m = test_unstuck_text(Some(&path), "claude", "API Overloaded, try later")?.ok_or("no match")?;
     assert_eq!(m.rule_id, "custom-retry");
     assert!(test_unstuck_text(Some(&path), "codex", "API Overloaded, try later")?.is_none());

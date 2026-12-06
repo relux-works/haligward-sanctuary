@@ -10,6 +10,8 @@ use crate::{
     ControlClient, HostConfig, TransportError,
     pty::{NativeSession, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
+    seat_files::quarantine_runtime,
+    startup_attachments::{self, LogStamp},
     tmux::TmuxBackend,
     unstuck::{self, Engine},
     util::{self, coded, core_err},
@@ -23,7 +25,7 @@ use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep,
     InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice, Record,
-    Reminder, Request, RunnerRequest, RunnerResponse, Selection, State, UnstuckEvent, WaitDelivery,
+    Reminder, Request, RunnerRequest, RunnerResponse, Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery,
     WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState, WireGoalStepState,
     WireInputState, WireInteractiveBackend, WireMode, WireRecordState, digest_notice_mode,
     validate_notice, validate_selection,
@@ -125,6 +127,8 @@ struct RunnerLink {
 pub(crate) struct Inner {
     pub state: State,
     poisoned: bool,
+    safety_poisoned: bool,
+    quarantine_pending: bool,
     waiters: HashMap<u64, Arc<Notify>>,
     wait_next: u64,
     wait_delivering: bool,
@@ -231,14 +235,24 @@ impl Inner {
             && self.unstuck_counters() == counters
     }
 
+    fn unstuck_injection_admitted(&self, counters: UnstuckCounters) -> bool {
+        !self.safety_poisoned && self.unstuck_admitted(counters)
+    }
+
     /// Whether the queued `unstuck:*` item `id` is still bound to the
     /// current workload and attach-input sequence; returns its rule id.
     fn unstuck_binding_current(&self, id: &str) -> Option<&str> {
         self.unstuck_bindings
             .get(id)
-            .filter(|b| b.workload_epoch == self.workload_epoch && b.attach_input_seq == self.attach_input_seq)
+            .filter(|b| !self.safety_poisoned && b.workload_epoch == self.workload_epoch && b.attach_input_seq == self.attach_input_seq)
             .map(|b| b.rule_id.as_str())
     }
+}
+
+#[derive(Default)]
+struct StartupLog {
+    stamp: Option<LogStamp>,
+    pending_boot: Option<(Option<LogStamp>, StartupAttachments)>,
 }
 
 pub(crate) struct Host {
@@ -254,6 +268,8 @@ pub(crate) struct Host {
     pub wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     unstuck: Mutex<Engine>,
+    startup_log: Mutex<StartupLog>,
+    quarantine_io: tokio::sync::Mutex<()>,
     self_token: Option<Zeroizing<String>>,
     self_ref: std::sync::Weak<Host>,
     /// `ssh-ed25519 <b64>` of the persistent host key once the remote TLS
@@ -523,6 +539,16 @@ fn applied_line_matches(adapter: &str, line: &[u8], id: &str) -> bool {
         _ => line
             .strip_prefix(b"applied\t")
             .is_some_and(|rest| rest.split(|b| *b == b'\t').next() == Some(id.as_bytes())),
+    }
+}
+
+fn runner_applied_receipt(adapter: &str, line: &[u8]) -> bool {
+    if adapter == "json-fixture" {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|value| {
+            value.get("kind").and_then(|kind| kind.as_str()) == Some("applied")
+        })
+    } else {
+        line.starts_with(b"applied\t")
     }
 }
 
@@ -843,6 +869,31 @@ impl Host {
             .ok_or_else(|| coded("sequence_exhausted"))?;
         state.wait_subscribers = 0;
         state.background_work = 0;
+        state.startup_attachments = state.startup_attachments
+            .take()
+            .and_then(|summary| startup_attachments::checked(summary).ok());
+        let (stamp, startup_summary) = if let Some(summary) = &cfg.startup_attachments {
+            if !summary.seat.is_empty() && summary.seat != cfg.execution {
+                return Err(coded("invalid_startup_attachments"));
+            }
+            let summary = startup_attachments::checked(summary.clone())
+                .map_err(|_| coded("invalid_startup_attachments"))?;
+            (startup_attachments::log_stamp(cfg.seat_dir()), Some(summary))
+        } else {
+            startup_attachments::read_log(cfg.seat_dir(), &cfg.execution, None)
+                .map_or((None, None), |(stamp, summary)| (Some(stamp), summary))
+        };
+        let mut startup_log = StartupLog { stamp, ..StartupLog::default() };
+        if let Some(summary) = startup_summary {
+            let previous = state.startup_attachments.replace(summary);
+            if !fits_admission_budget(&state) {
+                let refused = std::mem::replace(&mut state.startup_attachments, previous);
+                startup_log.stamp = None;
+                if cfg.startup_attachments.is_some() && let Some(summary) = refused {
+                    startup_log.pending_boot = Some((stamp, summary));
+                }
+            }
+        }
         let unstuck = Engine::new(cfg.unstuck_config.as_deref());
         let (shutdown_tx, _) = watch::channel(false);
         let (interactive_gen_tx, _) = watch::channel(0u64);
@@ -862,10 +913,39 @@ impl Host {
             wake: Notify::new(),
             shutdown_tx,
             unstuck: Mutex::new(unstuck),
+            startup_log: Mutex::new(startup_log),
+            quarantine_io: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
             cfg,
         }))
+    }
+
+    pub(crate) fn refresh_startup_attachments(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let mut log = lock(&self.startup_log);
+        let previous = log.pending_boot.as_ref().map_or(log.stamp, |(stamp, _)| *stamp);
+        let record = startup_attachments::read_log(self.cfg.seat_dir(), &self.cfg.execution, previous);
+        let (stamp, summary) = match (record, &log.pending_boot) {
+            (Some((stamp, Some(summary))), _) => (Some(stamp), Some(summary)),
+            (record, Some((stamp, summary))) => {
+                (record.map(|(stamp, _)| stamp).or(*stamp), Some(summary.clone()))
+            }
+            (Some((stamp, None)), None) => (Some(stamp), None),
+            (None, None) => return,
+        };
+        if let Some(summary) = summary
+            && self.commit_admission(|_, s| {
+                s.startup_attachments = Some(summary);
+                Ok(())
+            }).is_err()
+        {
+            return;
+        }
+        log.stamp = stamp;
+        log.pending_boot = None;
     }
 
     /// Records the served host key (first call wins; one listener per host).
@@ -1141,6 +1221,7 @@ impl Host {
         if let Some(server) = server {
             server.shutdown().await;
         }
+        let _ = self.retry_quarantine().await;
         // Unlink host.sock while still holding host.lock, then release the
         // lock deterministically even if tasks still hold `Arc<Host>` clones.
         let _ = std::fs::remove_file(&self.cfg.host_socket);
@@ -1292,34 +1373,26 @@ impl Host {
         }
     }
 
-    /// Drains unread stdout from a live headless runner while `fence == Unknown`
-    /// and promotes any `Unknown` record whose delayed `applied` line has now
-    /// arrived. Once all `Unknown` records are proven applied and the runner is
+    /// Observes unread headless stdout and promotes any `Unknown` record
+    /// whose delayed `applied` line has arrived. Once all such records are
+    /// proven applied and the runner is
     /// healthy, reopens the fence through Lean-4-verified `core::reconcile_fence`
     /// and wakes delivery (BUG-006; parity with Go `reconcileAppliedFixtureRecords`).
-    pub(crate) async fn reconcile_runner_applied(&self, blocking_lock: bool) -> bool {
+    pub(crate) async fn poll_runner_output(&self, blocking_lock: bool) -> bool {
         if self.interactive_active() || self.is_shutting_down() {
             return false;
         }
         let (execution, unknown_ids) = {
             let inner = self.lock();
             let s = &inner.state;
-            if s.frozen
-                || s.stop_requested
-                || s.security_stopped
-                || s.fence != Some(WireFence::Unknown)
-            {
-                return false;
-            }
+            let reconcile = !s.frozen && !s.stop_requested && !s.security_stopped
+                && s.fence == Some(WireFence::Unknown);
             let ids: Vec<String> = s
                 .records
                 .iter()
-                .filter(|r| r.state == WireRecordState::Unknown)
+                .filter(|r| reconcile && r.state == WireRecordState::Unknown)
                 .map(|r| r.notice.id.clone())
                 .collect();
-            if ids.is_empty() {
-                return false;
-            }
             (s.execution.clone(), ids)
         };
         let mut link_guard = if blocking_lock {
@@ -1333,9 +1406,10 @@ impl Host {
         let Some(link) = link_guard.as_mut() else {
             return false;
         };
-        let Ok(st) = link
+        let status = runner_req("status", &execution, link.epoch);
+        let Ok(mut st) = link
             .client
-            .call(&runner_req("status", &execution, link.epoch))
+            .call(&status)
             .await
         else {
             return false;
@@ -1347,7 +1421,21 @@ impl Host {
         let mut matched_ids = HashSet::new();
         for _ in 0..16 {
             if link.offset >= st.offset {
-                break;
+                if st.output_ended && !link.partial.is_empty() {
+                    let _ = self.observe_runner_output(link, &st).await;
+                }
+                if !blocking_lock || !st.exited || st.output_ended {
+                    break;
+                }
+                // Reaping and stdout collection run independently. Give
+                // the collector a bounded window to publish the last bytes.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let Ok(next) = link.client.call(&status).await else { break };
+                if next.code != "ok" || next.overflow {
+                    break;
+                }
+                st = next;
+                continue;
             }
             let mut read = runner_req("read", &execution, link.epoch);
             read.offset = link.offset;
@@ -1358,24 +1446,11 @@ impl Host {
                 break;
             }
             let next_offset = resp.offset;
-            if !resp.data.is_empty() {
-                self.append_output(link.offset, &resp.data);
-                link.partial.extend_from_slice(&resp.data);
-                while let Some(pos) = link.partial.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = link.partial.drain(..=pos).collect();
-                    let line = line
-                        .strip_suffix(b"\n")
-                        .unwrap_or(&line)
-                        .strip_suffix(b"\r")
-                        .unwrap_or(&line);
-                    for id in &unknown_ids {
-                        if applied_line_matches(&self.cfg.adapter, line, id) {
-                            matched_ids.insert(id.clone());
-                        }
+            for line in self.observe_runner_output(link, &resp).await {
+                for id in &unknown_ids {
+                    if applied_line_matches(&self.cfg.adapter, &line, id) {
+                        matched_ids.insert(id.clone());
                     }
-                }
-                if link.partial.len() > RUNNER_PARTIAL_CAP {
-                    link.partial.clear();
                 }
             }
             if next_offset > link.offset {
@@ -1386,7 +1461,9 @@ impl Host {
                 }
                 link.offset = next_offset;
             }
-            if resp.at_tail || resp.data.is_empty() {
+            if (resp.at_tail || resp.data.is_empty())
+                && (!blocking_lock || !st.exited || st.output_ended)
+            {
                 break;
             }
         }
@@ -1493,23 +1570,8 @@ impl Host {
                 other => return Err(TransportError::coded("runner_read_failed", other)),
             }
             let next_offset = resp.offset;
-            self.append_output(link.offset, &resp.data);
-            link.partial.extend_from_slice(&resp.data);
-            let mut found = false;
-            while let Some(pos) = link.partial.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = link.partial.drain(..=pos).collect();
-                let line = line
-                    .strip_suffix(b"\n")
-                    .unwrap_or(&line)
-                    .strip_suffix(b"\r")
-                    .unwrap_or(&line);
-                if applied_line_matches(&self.cfg.adapter, line, &record.notice.id) {
-                    found = true;
-                }
-            }
-            if link.partial.len() > RUNNER_PARTIAL_CAP {
-                link.partial.clear();
-            }
+            let lines = self.observe_runner_output(link, &resp).await;
+            let found = lines.iter().any(|line| applied_line_matches(&self.cfg.adapter, line, &record.notice.id));
             let mut consume = runner_req("consume", &self.cfg.execution, link.epoch);
             consume.offset = next_offset;
             let c = link.client.call(&consume).await?;
@@ -1527,6 +1589,79 @@ impl Host {
             } else if Instant::now() >= deadline {
                 return Err(coded("delivery_timeout"));
             }
+        }
+    }
+
+    async fn observe_runner_output(&self, link: &mut RunnerLink, response: &RunnerResponse) -> Vec<Vec<u8>> {
+        self.append_output(link.offset, &response.data);
+        link.partial.extend_from_slice(&response.data);
+        let mut lines = Vec::new();
+        if let Some(last_newline) = link.partial.iter().rposition(|&byte| byte == b'\n') {
+            let complete: Vec<_> = link.partial.drain(..=last_newline).collect();
+            lines.extend(complete[..last_newline].split(|&byte| byte == b'\n').map(|line| {
+                line.strip_suffix(b"\r").unwrap_or(line).to_vec()
+            }));
+        }
+        for line in &lines {
+            if self.lock().safety_poisoned {
+                break;
+            }
+            if !runner_applied_receipt(&self.cfg.adapter, line) {
+                self.observe_headless_safety(&String::from_utf8_lossy(line)).await;
+            }
+        }
+        // Plain runner diagnostics may be flushed without a newline. Wait
+        // for complete protocol frames so echoed input cannot poison a seat.
+        let partial = link.partial.trim_ascii_start();
+        let finished = response.output_ended && response.at_tail;
+        let diagnostic = if finished {
+            !runner_applied_receipt(&self.cfg.adapter, partial)
+        } else {
+            !partial.starts_with(b"{") && !partial.starts_with(b"applied\t")
+        };
+        if diagnostic {
+            self.observe_headless_safety(&String::from_utf8_lossy(partial)).await;
+        }
+        if finished || link.partial.len() > RUNNER_PARTIAL_CAP {
+            link.partial.clear();
+        }
+        lines
+    }
+
+    async fn observe_headless_safety(&self, text: &str) {
+        let (found, retry_only) = {
+            let mut inner = self.lock();
+            if text.is_empty() {
+                return;
+            }
+            let mut engine = lock(&self.unstuck);
+            let harness = self.harness();
+            if !engine.safety_visible(&harness, text) {
+                return;
+            }
+            if inner.safety_poisoned {
+                inner.quarantine_pending = true;
+                (None, true)
+            } else {
+                let scan = unstuck::Scan {
+                    window: text,
+                    screen: Some(text),
+                    only_modal: false,
+                    allow_inject: false,
+                };
+                let found = engine.evaluate_screen(&harness, scan, true, Instant::now())
+                    .filter(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID);
+                inner.safety_poisoned = true;
+                inner.quarantine_pending = true;
+                let retry_only = found.is_none();
+                (found, retry_only)
+            }
+        };
+        if let Some(matched) = found {
+            let error = self.retry_quarantine().await.err();
+            self.report_unstuck(matched, error.as_deref());
+        } else if retry_only {
+            let _ = self.retry_quarantine().await;
         }
     }
 
@@ -1661,7 +1796,7 @@ impl Host {
         };
         self.commit_admission_then(
             |inner, s| {
-                if !inner.unstuck_admitted(counters) {
+                if !inner.unstuck_injection_admitted(counters) {
                     return Err(coded("unstuck_observation_stale"));
                 }
                 let q = s.pending_interactive.make_mut();
@@ -1727,13 +1862,14 @@ impl Host {
         let stale: HashSet<String> = {
             let inner = self.lock();
             let engine = lock(&self.unstuck);
-            let trust = engine.trust_visible(&harness, screen);
+            let notify_only = engine.safety_visible(&harness, screen)
+                || engine.trust_visible(&harness, screen);
             items
                 .iter()
                 .filter(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX))
                 .filter(|i| {
                     !ready
-                        || trust
+                        || notify_only
                         || !inner
                             .unstuck_binding_current(&i.id)
                             .is_some_and(|rule| engine.rule_matches(&harness, rule, &window, false))
@@ -1808,7 +1944,13 @@ impl Host {
         {
             return None;
         }
-        let items = inner.state.pending_interactive.as_slice().to_vec();
+        let items: Vec<_> = inner.state.pending_interactive.iter()
+            .filter(|item| !inner.safety_poisoned || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
         inner.wait_delivering = true;
         inner.wait_seq += 1;
         let delivery_id = format!("wd-{}-{}", util::now_nanos(), inner.wait_seq);
@@ -1980,7 +2122,7 @@ impl Host {
 
     pub(crate) async fn op_fence(&self, release: bool) -> Result<(), TransportError> {
         if release && self.lock().state.fence == Some(WireFence::Unknown) {
-            if self.reconcile_runner_applied(true).await {
+            if self.poll_runner_output(true).await {
                 return Ok(());
             }
             // If zero unknown records remain in flight, allow verified
@@ -2085,6 +2227,7 @@ impl Host {
                 result = link.client.call(&req).await?;
             }
         }
+        let _ = self.poll_runner_output(true).await;
         if let Some(Interactive::Native(session)) = self.interactive() {
             session.stop(Duration::from_secs(3)).await?;
         }
@@ -3033,11 +3176,13 @@ impl Host {
     // -----------------------------------------------------------------------
 
     pub(crate) async fn tick(self: &Arc<Self>) {
+        self.refresh_startup_attachments();
+        let _ = self.retry_quarantine().await;
         if self.lock().state.frozen || self.is_shutting_down() {
             return;
         }
         if !self.interactive_active() {
-            let _ = self.reconcile_runner_applied(false).await;
+            let _ = self.poll_runner_output(false).await;
         }
         // Interactive input classification drives the core input state. When
         // the child reported a fresh authoritative OSC 7501 status (within
@@ -3343,12 +3488,13 @@ impl Host {
     /// rule matches anywhere on the full screen (`HS-WAKE-007`); cooldown and
     /// retry budget are ignored.
     fn notify_rule_visible(&self, screen: &str, reason: &str) -> bool {
-        let Some((text, only_modal)) = unstuck_window(screen, reason) else {
-            return false;
-        };
         let harness = self.harness();
         let engine = lock(&self.unstuck);
-        engine.has_matching_notify_rule(&harness, &text, only_modal) || engine.trust_visible(&harness, screen)
+        engine.safety_visible(&harness, screen)
+            || unstuck_window(screen, reason).is_some_and(|(text, only_modal)| {
+                engine.has_matching_notify_rule(&harness, &text, only_modal)
+                    || engine.trust_visible(&harness, screen)
+            })
     }
 
     /// Records `screen` as the latest supervision capture and reports whether
@@ -3442,27 +3588,37 @@ impl Host {
         allow_inject: bool,
         counters: UnstuckCounters,
     ) {
-        let Some((text, only_modal)) = unstuck_window(screen, reason) else {
+        if !matches!(reason, "input_empty" | "modal_menu" | "no_prompt_found") {
             return;
-        };
+        }
+        let window = unstuck_window(screen, reason);
+        let (text, only_modal) = window.as_ref().map_or(("", true), |(text, modal)| (text.as_str(), *modal));
         let harness = self.harness();
-        let scan = unstuck::Scan {
-            window: &text,
-            screen: Some(screen),
-            only_modal,
-            allow_inject,
-        };
         let (found, notify_visible) = {
             // Lock order: host state, then engine (as in `flush_interactive`).
-            let inner = self.lock();
+            let mut inner = self.lock();
             if !inner.unstuck_admitted(counters) {
                 return;
             }
+            let scan = unstuck::Scan {
+                window: text,
+                screen: Some(screen),
+                only_modal,
+                allow_inject: allow_inject && !inner.safety_poisoned,
+            };
             let mut engine = lock(&self.unstuck);
+            if window.is_none() && !engine.safety_visible(&harness, screen) {
+                return;
+            }
             let found = engine.evaluate_screen(&harness, scan, true, Instant::now());
             let visible = found.is_none()
-                && (engine.has_matching_notify_rule(&harness, &text, only_modal)
-                    || engine.trust_visible(&harness, screen));
+                && (engine.has_matching_notify_rule(&harness, text, only_modal)
+                    || engine.trust_visible(&harness, screen)
+                    || engine.safety_visible(&harness, screen));
+            if found.as_ref().is_some_and(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID) {
+                inner.safety_poisoned = true;
+                inner.quarantine_pending = true;
+            }
             (found, visible)
         };
         let Some(m) = found else {
@@ -3490,14 +3646,14 @@ impl Host {
                         // Recheck and write under the host lock: the write
                         // only queues bytes for the PTY writer thread.
                         let inner = self.lock();
-                        let admitted = inner.unstuck_admitted(counters);
+                        let admitted = inner.unstuck_injection_admitted(counters);
                         if admitted {
                             let _ = s.send_keys(&m.payload);
                         }
                         admitted
                     }
                     Interactive::Tmux(t) => {
-                        let admitted = self.lock().unstuck_admitted(counters);
+                        let admitted = self.lock().unstuck_injection_admitted(counters);
                         if admitted {
                             let _ = t.send_keys(&m.payload).await;
                         }
@@ -3520,6 +3676,32 @@ impl Host {
                 return;
             }
         }
+        let error = if m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID {
+            self.retry_quarantine().await.err()
+        } else {
+            None
+        };
+        self.report_unstuck(m, error.as_deref());
+    }
+
+    async fn retry_quarantine(&self) -> Result<(), String> {
+        if !self.lock().quarantine_pending {
+            return Ok(());
+        }
+        let _io = self.quarantine_io.lock().await;
+        if !self.lock().quarantine_pending {
+            return Ok(());
+        }
+        let seat_dir = self.cfg.seat_dir().to_path_buf();
+        let execution = self.cfg.execution.clone();
+        tokio::task::spawn_blocking(move || quarantine_runtime(&seat_dir, &execution))
+            .await
+            .map_err(|error| error.to_string())??;
+        self.lock().quarantine_pending = false;
+        Ok(())
+    }
+
+    fn report_unstuck(&self, m: unstuck::EngineMatch, quarantine_error: Option<&str>) {
         let event = UnstuckEvent {
             rule_id: m.rule_id.clone(),
             action: m.action.clone(),
@@ -3539,10 +3721,20 @@ impl Host {
         self.fire_event("unstuck", &key, &format!("rule {} matched: {matched}", m.rule_id));
         if m.exhausted || m.notify_supervisor || m.action == unstuck::ACTION_NOTIFY {
             let key = format!("intervention:{}:{}", m.rule_id, m.attempt);
-            let mut detail = format!("rule {} needs intervention", m.rule_id);
-            if !m.suggested_action.is_empty() {
-                detail.push_str(&format!(" (suggested: {})", m.suggested_action));
-            }
+            let detail = if let Some(why) = quarantine_error {
+                format!("runtime.json quarantine failed: {why}; run haligward up {} --fresh --attach", self.cfg.execution)
+            } else {
+                let mut detail = format!("rule {} needs intervention", m.rule_id);
+                if !m.suggested_action.is_empty() {
+                    let suggested = if m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID {
+                        m.suggested_action.replace("<seat>", &self.cfg.execution)
+                    } else {
+                        m.suggested_action
+                    };
+                    detail.push_str(&format!(" (suggested: {suggested})"));
+                }
+                detail
+            };
             {
                 let mut inner = self.lock();
                 if !inner.program_status_from_child {
@@ -3738,6 +3930,69 @@ fn step_prompt(goal: &GoalStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_log_admission_refusal_retries_the_same_record() -> TestResult {
+        let home = tempfile::tempdir()?;
+        for phase in ["boot", "refresh", "explicit"] {
+            let mut cfg = HostConfig::for_session(home.path(), phase)?;
+            cfg.seat_dir.clear();
+            std::fs::create_dir_all(cfg.state_dir.parent().ok_or("missing sessions directory")?)?;
+            let store = SessionStore::open(&cfg.state_dir)?;
+            let log = cfg.state_dir.join("startup.log");
+            let diagnostic = sanctuary_wire::AttachmentDiagnostic {
+                message: "x".repeat(256),
+                ..Default::default()
+            };
+            let report = StartupAttachments {
+                overall_status: "degraded".into(),
+                attachments: vec![sanctuary_wire::StartupAttachmentResult {
+                    slot: "metrics".into(),
+                    status: "degraded".into(),
+                    warnings: vec![diagnostic; 8].into(),
+                    ..Default::default()
+                }].into(),
+                ..Default::default()
+            };
+            let mut prior = State {
+                execution: cfg.execution.clone(),
+                adapter: cfg.adapter.clone(),
+                selection: cfg.selection.clone(),
+                version: 1,
+                fence: Some(WireFence::Open),
+                goal: Some(GoalStatus::default()),
+                ..State::default()
+            };
+            let filler = MAX_ADMISSION_STATE_BYTES - 1024 - serialized_state_len(&prior).ok_or("missing state size")?;
+            prior.goal.as_mut().ok_or("missing goal")?.spec.objective = "x".repeat(filler);
+            if phase != "refresh" {
+                std::fs::write(&log, if phase == "explicit" {
+                    r#"{"overall_status":"ok"}"#.to_owned()
+                } else {
+                    serde_json::to_string(&report)?
+                })?;
+            }
+            if phase == "explicit" {
+                cfg.startup_attachments = Some(report.clone());
+            }
+            let host = Host::new(cfg, store, Some(prior))?;
+            if phase == "refresh" {
+                std::fs::write(&log, serde_json::to_vec(&report)?)?;
+            }
+            let stamp = startup_attachments::log_stamp(host.cfg.seat_dir()).ok_or("missing log stamp")?;
+            host.refresh_startup_attachments();
+            assert!(host.snapshot().startup_attachments.is_none(), "{phase}");
+            assert!(lock(&host.startup_log).stamp.is_none(), "{phase}");
+            set_state(&host, |state| state.goal = None)?;
+            host.refresh_startup_attachments();
+            assert_eq!(host.snapshot().startup_attachments, Some(report), "{phase}");
+            assert_eq!(lock(&host.startup_log).stamp, Some(stamp), "{phase}");
+            assert_eq!(startup_attachments::log_stamp(host.cfg.seat_dir()), Some(stamp), "{phase}");
+            let committed = lock(&host.store).as_ref().ok_or("missing store")?.read()?.ok_or("missing state")?;
+            assert_eq!(committed.startup_attachments, host.snapshot().startup_attachments);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn admission_headroom_allows_delivery_status_and_unchanged_restarts() -> TestResult {
@@ -4061,6 +4316,42 @@ mod tests {
     }
 
     const UPDATE_MODAL: &str = "Update available\r\n\r\n1. Update now\r\n2. Skip\r\n\r\nEnter to confirm\r\n";
+
+    #[tokio::test]
+    async fn safety_latch_disables_injecting_rules_after_the_cue_disappears() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), "Ready\r\n❯ ").await?;
+        let interactive = Interactive::Native(session);
+        let counters = host.lock().unstuck_counters();
+        let delayed = "stream disconnected; Error ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n❯ ";
+        for (id, action) in [("late-keys", "keys"), ("late-text", "text")] {
+            unstuck::add_rule(host.cfg.unstuck_config.as_deref(), crate::UnstuckRule {
+                id: id.into(),
+                harness: "*".into(),
+                match_regex: id.into(),
+                action: action.into(),
+                payload: "test-input\n".into(),
+                ..Default::default()
+            })?;
+        }
+        host.enqueue_unstuck_interactive("previous", "queued", counters)?;
+        host.run_unstuck(&interactive, "Safety policy violation\n❯ ", "input_empty", true, counters).await;
+        assert!(host.lock().safety_poisoned);
+        assert!(host.claim_for_wait().is_none());
+        assert!(!host.flush_interactive().await?);
+        for screen in ["late-keys\n❯ ", "late-text\n❯ ", delayed] {
+            host.run_unstuck(&interactive, screen, "input_empty", true, counters).await;
+        }
+        assert_eq!(host.snapshot().unstuck_events.len(), 1);
+        assert!(typed(&log).await?.is_empty());
+        let mut engine = Engine::new(host.cfg.unstuck_config.as_deref());
+        for (text, action) in [("late-keys", "keys"), ("late-text", "text"), (delayed, "continue")] {
+            let hit = engine.evaluate("codex", text, false, true, Instant::now()).ok_or("missing positive control")?;
+            assert_eq!(hit.action, action);
+        }
+        host.close().await;
+        Ok(())
+    }
 
     // Claim (negative, security, HS-WAKE-009): an unstuck observation whose
     // counters moved after they were sampled (attach input, a newer OSC 7501

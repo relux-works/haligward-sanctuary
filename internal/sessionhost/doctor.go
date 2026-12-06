@@ -59,15 +59,15 @@ type DoctorSessionStatus struct {
 
 // DoctorReport is the deterministic structured output of RunDoctor.
 type DoctorReport struct {
-	HomeDir        string                  `json:"home_dir"`
-	CheckedAt      string                  `json:"checked_at"`
-	SessionsTotal  int                     `json:"sessions_total"`
-	ActiveSessions int                     `json:"active_sessions"`
-	Healthy        bool                    `json:"healthy"`
-	ErrorCount     int                     `json:"error_count"`
-	WarnCount      int                     `json:"warn_count"`
-	Findings       []DoctorFinding         `json:"findings"`
-	Sessions       []DoctorSessionStatus   `json:"sessions"`
+	HomeDir        string                 `json:"home_dir"`
+	CheckedAt      string                 `json:"checked_at"`
+	SessionsTotal  int                    `json:"sessions_total"`
+	ActiveSessions int                    `json:"active_sessions"`
+	Healthy        bool                   `json:"healthy"`
+	ErrorCount     int                    `json:"error_count"`
+	WarnCount      int                    `json:"warn_count"`
+	Findings       []DoctorFinding        `json:"findings"`
+	Sessions       []DoctorSessionStatus  `json:"sessions"`
 	CLIs           *CapabilityDriftReport `json:"clis,omitempty"`
 }
 
@@ -245,6 +245,24 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) (DoctorReport, error) {
 
 		if opts.ActiveOnly && !hostAlive && !runnerAlive {
 			continue
+		}
+		attachments, _ := ValidateAndSanitizeStartupAttachments(liveState.StartupAttachments)
+		if attachments == nil {
+			attachments = ReadStartupLogLatest(paths.SessionDir, execID)
+		}
+		if IsDegradedAttachments(attachments) {
+			slotDegraded := false
+			for _, a := range attachments.Attachments {
+				if a.degraded() {
+					slotDegraded = true
+					detail, hint := attachmentFinding(a)
+					addFinding(DoctorFinding{Code: "degraded_attachment", Severity: DoctorSeverityWarn, Subject: a.Slot, Detail: detail, Hint: hint})
+				}
+			}
+			if !slotDegraded {
+				addFinding(DoctorFinding{Code: "degraded_attachment", Severity: DoctorSeverityWarn,
+					Subject: "attachments", Detail: "overall_status=" + attachments.OverallStatus, Hint: "inspect startup.log"})
+			}
 		}
 
 		if !hostAlive && runnerAlive {

@@ -9,7 +9,9 @@ mod ipc;
 mod ops;
 mod pty;
 mod runner;
+mod seat_files;
 mod server;
+mod startup_attachments;
 mod tls;
 mod tmux;
 mod unstuck;
@@ -17,6 +19,7 @@ mod util;
 mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
+pub use startup_attachments::parse_startup_attachments;
 pub use ops::{
     HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION, UpLaunch,
     build_haligward_run_args, build_up_launch, resolve_haligward_bin, resolve_runtime_provider,
@@ -31,7 +34,7 @@ pub use unstuck::is_input_ready;
 
 use sanctuary_store::StoreError;
 use sanctuary_wire::{
-    AttachFrame, DoctorReport, Request, Response, RunnerPlan, Selection, SessionSummary, State,
+    AttachFrame, DoctorReport, Request, Response, RunnerPlan, Selection, SessionSummary, StartupAttachments, State,
     WaitDelivery, WireAccessMode, WireInputState, WireInteractiveBackend, WireMode, WireScrollMode,
 };
 use serde::{Deserialize, Serialize};
@@ -277,6 +280,7 @@ pub struct HostConfig {
     pub execution: String,
     pub home_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub seat_dir: PathBuf,
     pub host_socket: PathBuf,
     pub runner_socket: PathBuf,
     pub socket_acl: SocketAcl,
@@ -310,9 +314,18 @@ pub struct HostConfig {
     pub plan: Option<RunnerPlan>,
     pub spawn_runner: bool,
     pub runtime_provider: Option<String>,
+    pub startup_attachments: Option<StartupAttachments>,
 }
 
 impl HostConfig {
+    pub(crate) fn seat_dir(&self) -> &Path {
+        if self.seat_dir.as_os_str().is_empty() {
+            &self.state_dir
+        } else {
+            &self.seat_dir
+        }
+    }
+
     /// Defaults for a session under `home_dir/sessions/<execution>`:
     /// headless `json-fixture`, in-process runner, local access, `0600` ACL.
     pub fn for_session(home_dir: &Path, execution: &str) -> Result<Self, TransportError> {
@@ -322,6 +335,7 @@ impl HostConfig {
             execution: execution.to_owned(),
             home_dir: paths.home_dir,
             state_dir: paths.state_dir,
+            seat_dir: paths.session_dir,
             host_socket: paths.host_socket,
             runner_socket: paths.runner_socket,
             socket_acl: SocketAcl::default(),
@@ -356,6 +370,7 @@ impl HostConfig {
             plan: None,
             spawn_runner: true,
             runtime_provider: None,
+            startup_attachments: None,
         })
     }
 }
@@ -404,6 +419,7 @@ pub struct UpOptions {
     /// Interactive backend override; ignored for headless seats.
     pub backend: Option<WireInteractiveBackend>,
     pub restart: bool,
+    pub fresh: bool,
     pub dry_run: bool,
     pub timeout: Duration,
     /// Explicit `--haligward-bin`; `Some("")` fails closed (see
@@ -431,6 +447,8 @@ pub struct UpSeatResult {
     pub tmux_command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_plan: Option<RunnerPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_attachments: Option<StartupAttachments>,
 }
 
 pub async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, TransportError> {

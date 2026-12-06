@@ -1,6 +1,7 @@
 package unstuck_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -641,5 +642,87 @@ func TestEvaluateSupervisionGatedKeepsNotifyOnlyRules(t *testing.T) {
 	}
 	if res, ok := newEngine().EvaluateSupervisionGated("codex", pane, true, false, now); !ok || res.RuleID != "harness-system-dialog" || res.Action != unstuck.ActionNotifySupervisor || res.Payload != "" || !res.NotifySupervisor {
 		t.Fatalf("gated: expected notify-only harness-system-dialog, got ok=%v res=%+v", ok, res)
+	}
+}
+
+func TestContentSafetyPrecedenceAndRetryIsolation(t *testing.T) {
+	engine, err := unstuck.NewEngine(filepath.Join(t.TempDir(), "rules.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0)
+	transient := "stream disconnected; Error ID: 00000000-0000-0000-0000-000000000001"
+	window := transient + "\nDo you trust the files in this folder?\nStay on current model"
+	screen := "Blocked by the content safety filter\n" + window
+	check := func(r unstuck.MatchResult, ok bool, exhausted bool) {
+		t.Helper()
+		if !ok || r.RuleID != unstuck.ContentSafetyRuleID || r.Action != unstuck.ActionNotifySupervisor ||
+			r.Payload != "" || !r.NotifySupervisor || !r.MatchWhenModal || r.Exhausted != exhausted ||
+			r.SuggestedAction != unstuck.ContentSafetySuggestedAction {
+			t.Fatalf("content safety match = %+v, matched=%v", r, ok)
+		}
+	}
+	result, ok := engine.Test("codex", screen)
+	check(result, ok, false)
+	result, ok = engine.EvaluateScreen("codex", window, screen, true, false, now)
+	check(result, ok, false)
+	if _, ok := engine.EvaluateScreen("codex", window, screen, false, true, now.Add(time.Second)); ok {
+		t.Fatal("another rule fired during the content safety cooldown")
+	}
+	result, ok = engine.EvaluateScreen("codex", screen, window, false, true, now.Add(30*time.Second))
+	check(result, ok, true)
+	if _, ok := engine.EvaluateScreen("codex", window, screen, false, true, now.Add(time.Minute)); ok {
+		t.Fatal("another rule fired after content safety exhaustion")
+	}
+	if !engine.SafetyVisible("codex", screen) || engine.SafetyVisible("codex", window) {
+		t.Fatal("visibility must classify the screen independently of retry state")
+	}
+	if r, ok := engine.Evaluate("codex", transient, now.Add(time.Minute)); !ok || r.RuleID != "transient-stream-drop-retry" || r.Attempt != 1 {
+		t.Fatalf("transient rule was charged during the safety block: %+v", r)
+	}
+}
+
+func TestContentSafetyOverridesRemainNotifyOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.json")
+	engine, err := unstuck.NewEngine(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{unstuck.ActionContinue, unstuck.ActionText, unstuck.ActionKeys, unstuck.ActionNotifySupervisor} {
+		rule := unstuck.Rule{ID: unstuck.ContentSafetyRuleID, Harness: "codex", Match: "fixture marker", Action: action, Builtin: true}
+		if err := unstuck.ValidateRule(rule); err == nil || err.Error() != "invalid_unstuck_action" {
+			t.Fatalf("validation accepted override %q: %v", action, err)
+		}
+		if err := unstuck.AddRule(path, rule); err == nil || err.Error() != "invalid_unstuck_action" {
+			t.Fatalf("AddRule accepted override %q: %v", action, err)
+		}
+		raw, err := json.Marshal([]unstuck.Rule{rule})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.ListRules(); err == nil || err.Error() != "invalid_unstuck_action" {
+			t.Fatalf("accepted unsafe override %q: %v", action, err)
+		}
+		if r, ok := engine.Test("other", "Prohibited Use; stream disconnected"); !ok ||
+			r.RuleID != unstuck.ContentSafetyRuleID || r.Action != unstuck.ActionNotifySupervisor ||
+			r.Payload != "" || !r.NotifySupervisor || r.SuggestedAction != unstuck.ContentSafetySuggestedAction {
+			t.Fatalf("invalid hot reload displaced the classifier: %+v", r)
+		}
+		if r, ok := engine.Test("codex", "fixture marker"); ok {
+			t.Fatalf("custom cue entered the classifier: %+v", r)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	rule := unstuck.Rule{ID: "fixture-notice", Harness: "codex", Match: "fixture marker", Action: unstuck.ActionNotifySupervisor}
+	if err := unstuck.AddRule(path, rule); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := engine.Test("codex", "fixture marker"); !ok || r.RuleID != rule.ID {
+		t.Fatalf("unrelated custom rule was refused: %+v", r)
 	}
 }

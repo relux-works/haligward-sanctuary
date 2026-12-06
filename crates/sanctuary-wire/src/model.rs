@@ -3,7 +3,8 @@ use crate::{
     codec::{is_zero, zero_time},
     *,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +140,8 @@ pub struct State {
     pub wait_subscribers: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_status: Option<crate::osc7501::ProgramStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_attachments: Option<StartupAttachments>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -434,6 +437,114 @@ pub struct GoalStatus {
     pub last_nudge_at: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SeatAttachment {
+    pub slot: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub required: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for SeatAttachment {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            slot: String,
+            #[serde(default)]
+            required: bool,
+            #[serde(default, deserialize_with = "deserialize_attachment_params")]
+            params: BTreeMap<String, String>,
+        }
+
+        struct AttachmentVisitor;
+        impl<'de> de::Visitor<'de> for AttachmentVisitor {
+            type Value = SeatAttachment;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a seat attachment object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let Fields { slot, required, params } =
+                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(SeatAttachment { slot, required, params })
+            }
+        }
+        deserializer.deserialize_map(AttachmentVisitor)
+    }
+}
+
+fn deserialize_attachment_params<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct ParamsVisitor;
+    impl<'de> de::Visitor<'de> for ParamsVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with unique keys and string values")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut params = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                match params.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(value); }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format!("duplicate params key {:?}", entry.key())));
+                    }
+                }
+            }
+            Ok(params)
+        }
+    }
+    deserializer.deserialize_map(ParamsVisitor)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachmentDiagnostic {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupAttachmentResult {
+    pub slot: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    pub env_keys: GoSlice<String>,
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    pub warnings: GoSlice<AttachmentDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<AttachmentDiagnostic>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupAttachments {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ts: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub seat: String,
+    pub overall_status: String,
+    #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
+    pub attachments: GoSlice<StartupAttachmentResult>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaunchSpec {
@@ -467,6 +578,8 @@ pub struct LaunchSpec {
     /// Forwarded verbatim after `--` to `haligward run`; omitted when empty.
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     pub extra_args: GoSlice<String>,
+    #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
+    pub attachments: GoSlice<SeatAttachment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -482,6 +595,12 @@ pub struct RuntimeSnapshot {
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_status: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quarantined_conversation_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quarantined_reason: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quarantined_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

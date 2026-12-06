@@ -701,3 +701,118 @@ func TestPlanUpThreeStateHostProbe(t *testing.T) {
 		t.Fatalf("live host under --restart: %+v", got)
 	}
 }
+
+func TestPlanUpDryRunUsesSelectorFreeHookList(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "up-hook-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	const seat = "worker"
+	writeTestSeat(t, home, launchspec.LaunchSpec{Seat: seat, Harness: "codex"}, nil)
+	socket := sessionhost.ResolveSessionPaths(home, seat, "", "", "").HostSocket
+	ln, err := localipc.Listen(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	received := make(chan sessionhost.Request, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req sessionhost.Request
+			if localipc.Read(bufio.NewReader(conn), &req) == nil {
+				received <- req
+				code := "unsupported_operation"
+				if req.Op == sessionhost.HookListOp && req.Execution == "" && req.Epoch == 0 {
+					code = "ok"
+				}
+				_ = localipc.Write(conn, sessionhost.Response{Code: code, State: sessionhost.State{
+					Execution: seat, StartupAttachments: &sessionhost.StartupAttachments{OverallStatus: "degraded"},
+				}})
+			}
+			_ = conn.Close()
+		}
+	}()
+	opts := sessionhost.UpOptions{HomeDir: home, Seat: seat, HaligwardBin: "/bin/true", DryRun: true}
+	report, err := sessionhost.PlanUp(context.Background(), opts)
+	if err != nil || len(report.Seats) != 1 || report.Seats[0].Status != sessionhost.UpStatusAlreadyRunning ||
+		!sessionhost.IsDegradedAttachments(report.Seats[0].StartupAttachments) {
+		t.Fatalf("dry-run probe: %+v, %v", report, err)
+	}
+	if req := <-received; req.Op != sessionhost.HookListOp || req.Execution != "" || req.Epoch != 0 {
+		t.Fatalf("dry-run sent %+v", req)
+	}
+	opts.DryRun = false
+	report, err = sessionhost.PlanUp(context.Background(), opts)
+	if err != nil || len(report.Seats) != 1 || report.Seats[0].Status != sessionhost.UpStatusError {
+		t.Fatalf("live status refusal: %+v, %v", report, err)
+	}
+	if req := <-received; req.Op != "status" {
+		t.Fatalf("live probe sent %+v", req)
+	}
+}
+
+func TestPlanUpFreshPlansAllBackendsWithoutTouchingRuntime(t *testing.T) {
+	home := t.TempDir()
+	for _, spec := range []launchspec.LaunchSpec{
+		{Seat: "native-seat", Harness: "codex_cli", Resume: launchspec.ResumeLast},
+		{Seat: "tmux-seat", Harness: "codex_cli", Backend: launchspec.BackendTmux, Resume: "explicit-id"},
+		{Seat: "headless-seat", Harness: "codex_cli", Mode: launchspec.ModeHeadless, Resume: launchspec.ResumeContinue},
+	} {
+		t.Run(spec.Seat, func(t *testing.T) {
+			writeTestSeat(t, home, spec, &launchspec.RuntimeSnapshot{Seat: spec.Seat, LastConversationID: "recorded-id"})
+			paths := sessionhost.ResolveSessionPaths(home, spec.Seat, "", "", "")
+			runtimePath := filepath.Join(paths.SessionDir, launchspec.RuntimeFilename)
+			before, err := os.ReadFile(runtimePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := `{"overall_status":"degraded","attachments":[{"slot":"board","status":"unavailable"}]}`
+			if err := os.WriteFile(filepath.Join(paths.SessionDir, "startup.log"), []byte(log+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			report, err := sessionhost.PlanUp(context.Background(), sessionhost.UpOptions{
+				HomeDir: home, Seat: spec.Seat, HaligwardBin: "/bin/true", DryRun: true, Fresh: true,
+			})
+			if err != nil || !report.Fresh || len(report.Seats) != 1 {
+				t.Fatalf("report = %+v, err = %v", report, err)
+			}
+			plan := report.Seats[0]
+			if plan.Status != sessionhost.UpStatusDryRun || plan.Spec.Resume != "" || plan.Runtime != nil ||
+				slices.Contains(plan.HaligwardArgs, "--resume") || slices.Contains(plan.HaligwardArgs, "--continue") ||
+				slices.Contains(plan.SanctuaryArg, "--fresh") || !slices.Contains(plan.SanctuaryArg, sessionhost.ResumeStoppedArg) {
+				t.Fatalf("invalid fresh launch: %+v", plan)
+			}
+			if plan.StartupAttachments == nil || plan.StartupAttachments.Attachments[0].Slot != "board" {
+				t.Fatalf("startup.log fallback missing: %+v", plan.StartupAttachments)
+			}
+			if got, err := os.ReadFile(runtimePath); err != nil || string(got) != string(before) {
+				t.Fatalf("dry-run changed runtime: %q %v", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(paths.SessionDir, "up.lock")); !os.IsNotExist(err) {
+				t.Fatalf("dry-run created up.lock: %v", err)
+			}
+			if err := os.WriteFile(runtimePath, []byte("malformed runtime"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var refusal string
+			for _, dryRun := range []bool{false, true} {
+				report, err := sessionhost.PlanUp(context.Background(), sessionhost.UpOptions{
+					HomeDir: home, Seat: spec.Seat, HaligwardBin: "/bin/true", Fresh: true, DryRun: dryRun,
+				})
+				if err != nil || len(report.Seats) != 1 || report.Seats[0].Status != sessionhost.UpStatusError ||
+					!strings.HasPrefix(report.Seats[0].Error, "invalid_seat_launch_spec: runtime.json:") {
+					t.Fatalf("fresh dry-run=%t with malformed runtime: %+v, err = %v", dryRun, report, err)
+				}
+				if dryRun && report.Seats[0].Error != refusal {
+					t.Fatalf("fresh dry-run refusal %q differs from %q", report.Seats[0].Error, refusal)
+				}
+				refusal = report.Seats[0].Error
+			}
+		})
+	}
+}

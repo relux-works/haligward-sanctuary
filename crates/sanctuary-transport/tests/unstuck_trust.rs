@@ -33,6 +33,263 @@ const GENERIC_TRUST_TEXTS: [&str; 3] = [
 ];
 const GENERIC_TRUST_MATCH: &str =
     "(?i)(do you trust the files in this folder|yes, i trust this folder|trust this workspace)";
+const SAFETY_RULE: &str = "content-safety-session-poisoned";
+const STREAM_ERROR: &str = "stream disconnected; Error ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+#[test]
+fn unstuck_content_safety_takes_precedence_and_refuses_all_overrides() -> TestResult {
+    let home = tmp_home()?;
+    let path = home.path().join("unstuck.json");
+    let rule = builtin_unstuck_rules().into_iter()
+        .find(|rule| rule.id == SAFETY_RULE).ok_or("missing content-safety rule")?;
+    assert_eq!((rule.harness.as_str(), rule.cooldown_ms, rule.max_retries), ("*", 30_000, 1));
+    assert!(rule.notify_supervisor && rule.match_when_modal);
+    for cue in [
+        "The prompt could not be submitted", "Prohibited Use", "Content safety filter",
+        "Prompt contains sensitive words", "Blocked by an automated safety filter",
+        "Safety policy violation",
+    ] {
+        let text = format!("{STREAM_ERROR}\n{CLAUDE_TRUST_TEXT}\n{cue}");
+        let m = test_unstuck_text(Some(&path), "claude", &text)?.ok_or("no safety match")?;
+        assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), (SAFETY_RULE, NOTIFY, ""));
+    }
+    let m = test_unstuck_text(Some(&path), "claude", STREAM_ERROR)?.ok_or("no transient match")?;
+    assert_eq!((m.rule_id.as_str(), m.action.as_str()), ("transient-stream-drop-retry", "continue"));
+    for (action, payload) in [("continue", ""), ("keys", "y"), ("text", "continue"), (NOTIFY, " "), (NOTIFY, "")] {
+        let bad = UnstuckRule { action: action.into(), payload: payload.into(), ..rule.clone() };
+        let err = add_unstuck_rule(Some(&path), bad).err().ok_or("accepted protected override")?;
+        assert_eq!(err.code(), "invalid_unstuck_action");
+        assert!(!path.exists());
+        std::fs::write(&path, serde_json::json!({"rules":[{
+            "id":SAFETY_RULE, "harness":"*", "match":"test", "action":action, "payload":payload,
+        }]}).to_string())?;
+        let err = load_unstuck_rules(Some(&path)).err().ok_or("loaded protected override")?;
+        assert_eq!(err.code(), "invalid_unstuck_action");
+        let unrelated = UnstuckRule {
+            id: "other-rule".into(),
+            match_regex: "other cue".into(),
+            ..rule.clone()
+        };
+        assert!(add_unstuck_rule(Some(&path), unrelated).is_err());
+        std::fs::remove_file(&path)?;
+    }
+    add_unstuck_rule(Some(&path), UnstuckRule {
+        id: "additional-notice".into(), harness: "fixture".into(),
+        match_regex: "Additional policy cue".into(), ..rule
+    })?;
+    for (cue, expected) in [("Additional policy cue", "additional-notice"), ("Safety policy violation", SAFETY_RULE)] {
+        let m = test_unstuck_text(Some(&path), "fixture", cue)?
+            .ok_or("missing configured safety rule")?;
+        assert_eq!(m.rule_id, expected);
+    }
+    let m = test_unstuck_text(Some(&path), "other", &format!("{STREAM_ERROR}\nSafety policy violation"))?
+        .ok_or("missing built-in safety rule")?;
+    assert_eq!(m.rule_id, SAFETY_RULE);
+    let m = test_unstuck_text(Some(&path), "other", &format!("{STREAM_ERROR}\nAdditional policy cue"))?
+        .ok_or("missing transient control")?;
+    assert_eq!(m.rule_id, "transient-stream-drop-retry");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unstuck_content_safety_quarantines_and_notifies_without_retrying() -> TestResult {
+    use sanctuary_wire::{RuntimeSnapshot, SEAT_RUNTIME_VERSION};
+    let screen = format!("Safety policy violation\r\n{STREAM_ERROR}\r\n\u{276f} \r\n");
+    for kind in ["recorded", "absent", "corrupt", "symlink", "quarantined"] {
+        let child = spawn_child("fixture", &screen, "", None, Phase::Static, |cfg| {
+            std::fs::create_dir_all(&cfg.state_dir)?;
+            std::fs::set_permissions(&cfg.state_dir, std::fs::Permissions::from_mode(0o700))?;
+            let path = cfg.state_dir.join("runtime.json");
+            match kind {
+                "recorded" | "quarantined" => {
+                    let mut rt = RuntimeSnapshot {
+                        version: SEAT_RUNTIME_VERSION.into(),
+                        seat: cfg.execution.clone(),
+                        last_conversation_id: "conversation-1".into(),
+                        profile_rev: "rev-1".into(),
+                        ..RuntimeSnapshot::default()
+                    };
+                    if kind == "quarantined" {
+                        rt.last_conversation_id.clear();
+                        rt.quarantined_conversation_id = "conversation-1".into();
+                        rt.quarantined_reason = "content_safety_poisoned".into();
+                        rt.quarantined_at = "2026-01-01T00:00:00Z".into();
+                    }
+                    std::fs::write(path, serde_json::to_vec(&rt)?)?;
+                }
+                "corrupt" => std::fs::write(path, b"{invalid")?,
+                "symlink" => {
+                    let target = cfg.state_dir.join("sentinel");
+                    std::fs::write(&target, b"unchanged")?;
+                    std::os::unix::fs::symlink(target, path)?;
+                }
+                _ => (),
+            }
+            Ok(())
+        }).await?;
+        let cfg = &child.host.cfg;
+        let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(5)).await?;
+        assert!(hook.starts_with("intervention_needed|"), "{hook}");
+        assert!(hook.contains(&format!("haligward up {} --fresh --attach", cfg.execution)), "{hook}");
+        assert!(!hook.contains("<seat>"), "{hook}");
+        if matches!(kind, "corrupt" | "symlink") {
+            assert!(hook.contains("runtime.json quarantine failed:") && !hook.contains("quarantined)"), "{hook}");
+        } else {
+            assert!(hook.contains(&format!("rule {SAFETY_RULE}")) && hook.contains("0 retries sent"), "{hook}");
+        }
+        let path = cfg.state_dir.join("runtime.json");
+        match kind {
+            "corrupt" => assert_eq!(std::fs::read(&path)?, b"{invalid"),
+            "symlink" => {
+                assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+                assert_eq!(std::fs::read(&path)?, b"unchanged");
+            }
+            _ => {
+                let rt: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(&path)?)?;
+                rt.validate_for(&cfg.execution)?;
+                assert!(rt.last_conversation_id.is_empty() && rt.is_quarantined());
+                assert_eq!(rt.quarantined_reason, "content_safety_poisoned");
+                assert!(!rt.quarantined_at.is_empty());
+                if kind == "absent" {
+                    assert!(rt.quarantined_conversation_id.is_empty());
+                } else {
+                    assert_eq!(rt.quarantined_conversation_id, "conversation-1");
+                    assert_eq!(rt.profile_rev, "rev-1");
+                }
+                if kind == "quarantined" {
+                    assert_eq!(rt.quarantined_at, "2026-01-01T00:00:00Z");
+                } else {
+                    assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+                }
+            }
+        }
+        let state = status(cfg).await?.state;
+        assert!(sanctuary_blocked(&state));
+        assert_eq!(state.unstuck_events.len(), 1);
+        let event = events_for(&state, SAFETY_RULE).next().ok_or("no safety event")?;
+        assert_eq!((event.action.as_str(), event.payload.as_str()), (NOTIFY, ""));
+        if kind == "corrupt" {
+            std::fs::write(&path, serde_json::to_vec(&RuntimeSnapshot {
+                seat: cfg.execution.clone(),
+                version: SEAT_RUNTIME_VERSION.into(),
+                last_conversation_id: "recovered".into(),
+                ..RuntimeSnapshot::default()
+            })?)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let rt: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(&path)?)?;
+                if rt.is_quarantined() {
+                    assert!(rt.last_conversation_id.is_empty());
+                    assert_eq!(rt.quarantined_conversation_id, "recovered");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "quarantine did not retry within the notification cooldown");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(status(cfg).await?.state.unstuck_events.len(), 1);
+        }
+        assert_nothing_injected(&child, kind).await?;
+        stop(child.host).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headless_runner_safety_quarantines_the_seat_and_never_writes_input() -> TestResult {
+    use sanctuary_wire::{RunnerPlan, RuntimeSnapshot, SEAT_RUNTIME_VERSION};
+    let home = tmp_home()?;
+    let mut config = cfg(home.path(), "headless")?;
+    config.state_dir = home.path().join("state");
+    config.unstuck_config = Some(home.path().join("unstuck.json"));
+    std::fs::create_dir_all(&config.seat_dir)?;
+    std::fs::set_permissions(&config.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+    let seat_runtime = config.seat_dir.join("runtime.json");
+    let runtime = RuntimeSnapshot {
+        seat: config.execution.clone(),
+        version: SEAT_RUNTIME_VERSION.into(),
+        last_conversation_id: "observed".into(),
+        ..RuntimeSnapshot::default()
+    };
+    let initial = serde_json::to_vec(&runtime)?;
+    std::fs::write(&seat_runtime, &initial)?;
+    let trigger = home.path().join("trigger");
+    let input = home.path().join("input");
+    std::fs::write(&input, b"")?;
+    config.plan = Some(RunnerPlan {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("printf '%s\n' '{STREAM_ERROR}'; while [ ! -f \"$1\" ]; do /bin/sleep 0.05; done; printf 'Safety policy '; /bin/sleep 0.3; printf 'violation'; exec /bin/cat > \"$2\""),
+            "runner".into(),
+            trigger.display().to_string(),
+            input.display().to_string(),
+        ].into(),
+        cwd: home.path().display().to_string(),
+        ..RunnerPlan::default()
+    });
+    let host = start(config).await?;
+    let state_runtime = host.cfg.state_dir.join("runtime.json");
+    std::fs::write(&state_runtime, b"unrelated")?;
+    let hook_log = home.path().join("hook.log");
+    let add = call(&host.cfg, "hook.add", |r| {
+        r.hook = Some(WakeHook {
+            id: "safety-supervisor".into(),
+            events: vec!["intervention_needed".into()].into(),
+            command: format!("printf '%s\n' \"$HALIGWARD_WAKE_EVENT|$HALIGWARD_WAKE_MESSAGE\" > '{}'", hook_log.display()),
+            ..WakeHook::default()
+        });
+    }).await?;
+    assert_eq!(add.code, "ok");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(status(&host.cfg).await?.state.unstuck_events.is_empty());
+    assert_eq!(std::fs::read(&seat_runtime)?, initial);
+    std::fs::write(trigger, b"")?;
+    let hook = wait_file_nonempty(&hook_log, Duration::from_secs(5)).await?;
+    assert!(hook.starts_with("intervention_needed|") && hook.contains("quarantined"), "{hook}");
+    assert!(hook.contains("haligward up headless --fresh --attach"), "{hook}");
+    let updated: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(&seat_runtime)?)?;
+    assert!(updated.last_conversation_id.is_empty());
+    assert_eq!(updated.quarantined_conversation_id, "observed");
+    assert_eq!(std::fs::read(&state_runtime)?, b"unrelated");
+    let state = status(&host.cfg).await?.state;
+    assert_eq!(state.unstuck_events.len(), 1);
+    let event = events_for(&state, SAFETY_RULE).next().ok_or("missing headless safety event")?;
+    assert_eq!((event.action.as_str(), event.payload.as_str()), (NOTIFY, ""));
+    assert!(std::fs::read(input)?.is_empty());
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headless_runner_safety_is_observed_at_exit_between_ticks() -> TestResult {
+    let home = tmp_home()?;
+    let mut config = cfg(home.path(), "exit-safety")?;
+    config.poll_interval = Duration::from_secs(60);
+    config.unstuck_config = Some(home.path().join("unstuck.json"));
+    let trigger = home.path().join("trigger");
+    config.plan = Some(sanctuary_wire::RunnerPlan {
+        binary: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"while [ ! -f "$1" ]; do /bin/sleep 0.05; done; printf '%s' '{"error":"Safety policy violation"}'"#.into(),
+            "runner".into(),
+            trigger.display().to_string(),
+        ].into(),
+        cwd: home.path().display().to_string(),
+        ..Default::default()
+    });
+    let host = start(config).await?;
+    std::fs::write(trigger, b"")?;
+    tokio::time::timeout(Duration::from_secs(5), host.handle).await???;
+    let runtime: sanctuary_wire::RuntimeSnapshot = serde_json::from_slice(
+        &std::fs::read(host.cfg.seat_dir.join("runtime.json"))?,
+    )?;
+    assert_eq!(runtime.quarantined_reason, "content_safety_poisoned");
+    let state: State = serde_json::from_slice(&std::fs::read(host.cfg.state_dir.join("state.json"))?)?;
+    let event = events_for(&state, SAFETY_RULE).next().ok_or("missing final safety event")?;
+    assert_eq!((event.action.as_str(), event.payload.as_str()), (NOTIFY, ""));
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Engine through the public API
@@ -163,7 +420,7 @@ async fn start_redrawable_child(
         cleared,
         unstuck_json,
         Phase::Static,
-        |_| {},
+        |_| Ok(()),
     )
     .await
 }
@@ -177,7 +434,7 @@ async fn start_streaming_child(
     cleared: &str,
     unstuck_json: Option<&str>,
 ) -> Res<ModalChild> {
-    spawn_child(harness, chunk, cleared, unstuck_json, Phase::Stream, |_| {}).await
+    spawn_child(harness, chunk, cleared, unstuck_json, Phase::Stream, |_| Ok(())).await
 }
 
 /// Like [`start_redrawable_child`], but until `clear_flag` exists the child
@@ -195,7 +452,7 @@ async fn start_redrawing_child(
         cleared,
         unstuck_json,
         Phase::Redraw,
-        |_| {},
+        |_| Ok(()),
     )
     .await
 }
@@ -217,7 +474,7 @@ async fn spawn_child(
     cleared: &str,
     unstuck_json: Option<&str>,
     phase: Phase,
-    edit_cfg: fn(&mut HostConfig),
+    edit_cfg: impl FnOnce(&mut HostConfig) -> TestResult,
 ) -> Res<ModalChild> {
     let home = tmp_home()?;
     let dir = home.path();
@@ -276,7 +533,7 @@ async fn spawn_child(
     c.mode = WireMode::Interactive;
     c.cmd = Some(script.display().to_string());
     c.unstuck_config = Some(config);
-    edit_cfg(&mut c);
+    edit_cfg(&mut c)?;
     let host = start(c).await?;
 
     let hook_cmd = format!(
@@ -927,8 +1184,9 @@ async fn host_osc_blocked_no_prompt_found_is_notify_only() -> TestResult {
     Ok(())
 }
 
-fn security_stopped(c: &mut HostConfig) {
+fn security_stopped(c: &mut HostConfig) -> TestResult {
     c.input_state = Some(WireInputState::SecurityStop);
+    Ok(())
 }
 
 // Claim (negative, security, HS-WAKE-009): a security-stopped session never

@@ -4,18 +4,21 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/goal"
+	"github.com/relux-works/haligward-sanctuary/internal/launchspec"
 	"github.com/relux-works/haligward-sanctuary/internal/localipc"
+	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/sessionhost"
 	"github.com/relux-works/haligward-sanctuary/internal/unstuck"
 )
@@ -34,7 +37,9 @@ func (f *fakeTmux) StopSession(_ context.Context, _ string) error {
 	f.stopped = true
 	return nil
 }
-func (f *fakeTmux) HasSession(_ context.Context, _ string) bool        { return len(f.startedCmd) > 0 && !f.stopped }
+func (f *fakeTmux) HasSession(_ context.Context, _ string) bool {
+	return len(f.startedCmd) > 0 && !f.stopped
+}
 func (f *fakeTmux) CapturePane(_ context.Context, _ string) (string, error) { return "", nil }
 func (f *fakeTmux) SendKeys(_ context.Context, _, k string) error {
 	f.sentKeys = append(f.sentKeys, k)
@@ -1035,5 +1040,223 @@ func TestHeadlessTickerFreshStdoutNeverInjects(t *testing.T) {
 	}
 	if ids := unstuckNoticeRecords(h); len(ids) != 1 || !strings.HasPrefix(ids[0], "unstuck-transient-stream-drop-retry-") {
 		t.Fatalf("control: expected one continue notice, got %v", ids)
+	}
+}
+
+func TestHostContentSafetyQuarantinesWithoutInput(t *testing.T) {
+	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
+	cfg.SeatDir = t.TempDir()
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	invalidOverride := `[{"id":"content-safety-session-poisoned","harness":"*","match":"fixture","action":"continue"}]`
+	if err := os.WriteFile(cfg.UnstuckRulesPath, []byte(invalidOverride), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := openHost(t, cfg)
+	output := filepath.Join(t.TempDir(), "intervention")
+	t.Setenv("DIR069_WAKE_OUTPUT", output)
+	if _, err := h.AddWakeHook(sessionhost.WakeHook{
+		ID: "safety", Events: []string{sessionhost.WakeEventInterventionNeeded},
+		Command: `printf '%s' "$HALIGWARD_WAKE_MESSAGE" > "$DIR069_WAKE_OUTPUT"`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtimePath := filepath.Join(cfg.SeatDir, launchspec.RuntimeFilename)
+	if err := launchspec.SaveRuntime(runtimePath, launchspec.RuntimeSnapshot{Seat: cfg.Execution, LastConversationID: "conversation-1"}); err != nil {
+		t.Fatal(err)
+	}
+	result, ok := h.EvaluateUnstuck("Prohibited Use\nstream disconnected")
+	if !ok || result.RuleID != unstuck.ContentSafetyRuleID || result.Action != unstuck.ActionNotifySupervisor ||
+		result.Payload != "" || !strings.Contains(result.SuggestedAction, "up "+cfg.Execution+" --fresh --attach") ||
+		strings.Contains(result.SuggestedAction, "<seat>") {
+		t.Fatalf("unexpected safety classification: %+v, matched=%v", result, ok)
+	}
+	if _, ok := h.EvaluateUnstuck("content safety filter\nstream disconnected"); ok {
+		t.Fatal("another rule fired during cooldown")
+	}
+	message, err := os.ReadFile(output)
+	if err != nil || !strings.Contains(string(message), "event=intervention_needed") ||
+		!strings.Contains(string(message), "haligward up "+cfg.Execution+" --fresh --attach") || strings.Contains(string(message), "<seat>") {
+		t.Fatalf("unexpected intervention message: %q, err = %v", message, err)
+	}
+	rt, err := launchspec.LoadRuntime(runtimePath)
+	if err != nil || rt.LastConversationID != "" || rt.QuarantinedConversationID != "conversation-1" ||
+		rt.QuarantinedAt == "" || rt.QuarantinedReason != "content_safety_poisoned" {
+		t.Fatalf("quarantine snapshot = %+v, err = %v", rt, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.StateDir, launchspec.RuntimeFilename)); !os.IsNotExist(err) {
+		t.Fatalf("runtime quarantine was written to the state directory: %v", err)
+	}
+	st := h.Snapshot()
+	if len(st.Records) != 0 || len(st.PendingInteractive) != 0 || len(st.UnstuckEvents) != 1 || st.UnstuckEvents[0].Payload != "" {
+		t.Fatalf("host injected input for a content safety block: %+v", st)
+	}
+}
+
+func TestHostReportsQuarantineFailureAndRetriesOnTick(t *testing.T) {
+	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
+	cfg.SeatDir = t.TempDir()
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	runtimePath := filepath.Join(cfg.SeatDir, launchspec.RuntimeFilename)
+	if err := os.WriteFile(runtimePath, []byte("invalid runtime"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := openHost(t, cfg)
+	startTestHostServer(t, h)
+	output := filepath.Join(t.TempDir(), "intervention")
+	t.Setenv("TEST_WAKE_OUTPUT", output)
+	if _, err := h.AddWakeHook(sessionhost.WakeHook{
+		ID: "safety", Events: []string{sessionhost.WakeEventInterventionNeeded},
+		Command: `printf '%s' "$HALIGWARD_WAKE_MESSAGE" > "$TEST_WAKE_OUTPUT"`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, ok := h.EvaluateUnstuck("Prohibited Use")
+	if !ok || !strings.Contains(result.SuggestedAction, "runtime.json quarantine failed: ") ||
+		!strings.Contains(result.SuggestedAction, "; run haligward up "+cfg.Execution+" --fresh --attach") {
+		t.Fatalf("quarantine failure match: %+v, %t", result, ok)
+	}
+	message, err := os.ReadFile(output)
+	if err != nil || !strings.Contains(string(message), "event=intervention_needed") ||
+		!strings.Contains(string(message), result.SuggestedAction) || strings.Contains(string(message), "poisoned last_conversation_id quarantined") {
+		t.Fatalf("quarantine failure hook = %q, %v", message, err)
+	}
+	if err := launchspec.SaveRuntime(runtimePath, launchspec.RuntimeSnapshot{Seat: cfg.Execution, LastConversationID: "recovered-id"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rt, err := launchspec.LoadRuntime(runtimePath)
+		if err == nil && rt.QuarantinedConversationID == "recovered-id" && rt.LastConversationID == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending quarantine was not retried: %+v, %v", rt, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if later, err := os.ReadFile(output); err != nil || string(later) != string(message) {
+		t.Fatalf("retry resent the intervention hook: %q, %v", later, err)
+	}
+	if _, ok := h.EvaluateUnstuck("Error ID: 00000000-0000-0000-0000-000000000001"); ok {
+		t.Fatal("successful quarantine retry cleared the poison latch")
+	}
+}
+
+func TestStartupAttachmentsBootStatusAndSupervisionRefresh(t *testing.T) {
+	cfg, _ := setup(t, fixtureadapters.JSON{}, false)
+	cfg.UnstuckRulesPath = filepath.Join(t.TempDir(), "unstuck.json")
+	if err := os.Mkdir(cfg.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.StateDir, "startup.log")
+	writeLog := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	okReport := `{"overall_status":"ok","attachments":[{"slot":"board","status":"ok","env_keys":["BOARD_ENDPOINT"]}]}`
+	writeLog(okReport + "\n")
+	h := openHost(t, cfg)
+	snapshot := h.Snapshot()
+	if snapshot.StartupAttachments == nil || snapshot.StartupAttachments.Attachments[0].EnvKeys[0] != "BOARD_ENDPOINT" {
+		t.Fatalf("missing boot report: %+v", snapshot.StartupAttachments)
+	}
+	snapshot.StartupAttachments.Attachments[0].EnvKeys[0] = "changed"
+	if h.Snapshot().StartupAttachments.Attachments[0].EnvKeys[0] != "BOARD_ENDPOINT" {
+		t.Fatal("state clone shares attachment env keys")
+	}
+	degraded := `{"overall_status":"degraded","attachments":[{"slot":"comms","status":"degraded","provider":"fixture\u001b","error":{"code":"offline","message":"Check\nsetup","hint":"Reconnect"}},{"slot":"board","status":"ok"}]}`
+	writeLog(strings.Repeat("x", 64<<10) + "\n" + okReport + "\n" + degraded + "\n" +
+		`{"seat":"other","overall_status":"ok","attachments":[]}` + "\n" + `{"truncated":`)
+	socket := filepath.Join(cfg.StateDir, "host.sock")
+	listener, err := localipc.Listen(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- sessionhost.ServeListener(serveCtx, listener, h, time.Second) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-served; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resp, err := sessionhost.Call(ctx, socket, sessionhost.Request{Op: "status"})
+	if err != nil || resp.Code != "ok" || !sessionhost.IsDegradedAttachments(resp.State.StartupAttachments) {
+		t.Fatalf("status did not refresh attachments: %+v, %v", resp, err)
+	}
+	report := resp.State.StartupAttachments
+	want := "[WARN] DEGRADED attachments on seat `" + cfg.Execution + "` (overall=degraded):\n  - comms: degraded (provider=fixture)\n    offline: Checksetup\n    Hint: Reconnect"
+	if got := sessionhost.FormatDegradedAttachmentsBanner(cfg.Execution, report); got != want {
+		t.Fatalf("banner = %q, want %q", got, want)
+	}
+	if guide := sessionhost.RenderGuide(resp.State); !strings.Contains(guide, "**Attachments**: `degraded`") || !strings.Contains(guide, want) {
+		t.Fatalf("guide missing attachments and diagnostics: %s", guide)
+	}
+	report.Attachments[0].Error.Message = "changed"
+	if got := h.Snapshot().StartupAttachments.Attachments[0].Error.Message; got != "Checksetup" {
+		t.Fatalf("host diagnostic = %q", got)
+	}
+	stateRaw, err := os.ReadFile(filepath.Join(cfg.StateDir, "state.json"))
+	var persisted sessionhost.State
+	if err != nil || json.Unmarshal(stateRaw, &persisted) != nil || !sessionhost.IsDegradedAttachments(persisted.StartupAttachments) {
+		t.Fatalf("updated report was not persisted: %v", err)
+	}
+	writeLog(okReport + "\n")
+	deadline := time.Now().Add(3 * time.Second)
+	for sessionhost.IsDegradedAttachments(h.Snapshot().StartupAttachments) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if report := h.Snapshot().StartupAttachments; report == nil || report.OverallStatus != "ok" {
+		t.Fatalf("supervision did not refresh the log: %+v", report)
+	}
+}
+
+func TestStartupAttachmentsInputValidationAndFileBoundaries(t *testing.T) {
+	ok := `{"overall_status":"ok","attachments":[{"slot":"comms","status":"ok","provider":"env","env_keys":["COMMS_ENDPOINT"]}]}`
+	if report, err := sessionhost.LoadStartupAttachmentsInput(ok); err != nil || report.Attachments[0].Provider != "env" {
+		t.Fatalf("inline report = %+v, err = %v", report, err)
+	}
+	for _, raw := range []string{
+		strings.Repeat(" ", 16<<10) + ok,
+		`{"overall_status":"ok","env":{"COMMS_ENDPOINT":"value"},"attachments":[]}`,
+		`{"overall_status":"ok","attachments":[{"slot":"comms","status":"ok","\u0065nv":{}}]}`,
+		`{"overall_status":"unknown","attachments":[]}`,
+		`{"overall_status":"ok","attachments":[{"slot":"Comms","status":"ok"}]}`,
+		`{"overall_status":"ok","attachments":[{"slot":"comms","status":"unknown"}]}`,
+		`{"overall_status":"ok","attachments":[{"slot":"comms","status":"ok","env_keys":["KEY=value"]}]}`,
+		`{"overall_status":"ok","attachments":[{"slot":"comms","status":"ok","error":{"message":"` + strings.Repeat("a", 513) + `"}}]}`,
+	} {
+		if _, err := sessionhost.LoadStartupAttachmentsInput(raw); err == nil {
+			t.Errorf("accepted unsafe report %.100q", raw)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "attachments.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 64<<10)+"\n"+ok+"\n\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := sessionhost.LoadStartupAttachmentsInput(path); err != nil || report.OverallStatus != "ok" {
+		t.Fatalf("JSONL report = %+v, err = %v", report, err)
+	}
+	if err := os.WriteFile(path, []byte(ok+"\ninvalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{path, link, fifo, dir} {
+		if _, err := sessionhost.LoadStartupAttachmentsInput(input); err == nil {
+			t.Errorf("accepted unsafe or malformed attachment file %q", filepath.Base(input))
+		}
 	}
 }

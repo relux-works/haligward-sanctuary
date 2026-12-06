@@ -36,6 +36,12 @@ func IsInputInjecting(action string) bool {
 // explicit opt-in rule in unstuck.json.
 const WorkspaceTrustSuggestedAction = "Agent is blocked on a workspace-trust prompt that requires explicit operator/supervisor approval. Sanctuary never auto-approves workspace trust by default: attach to the session and answer the prompt, send keys explicitly, or configure an explicit opt-in rule in unstuck.json."
 
+const (
+	ContentSafetyRuleID          = "content-safety-session-poisoned"
+	ContentSafetySuggestedAction = "Deterministic content-safety / Prohibited Use block detected (0 retries sent; poisoned last_conversation_id quarantined). Start a fresh conversation with: haligward up <seat> --fresh --attach"
+	contentSafetyMatch           = `(?i)(the prompt could not be submitted|prohibited use|content safety filter|prompt contains sensitive words|blocked by.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)`
+)
+
 type Rule struct {
 	ID               string `json:"id"`
 	Harness          string `json:"harness"`
@@ -214,10 +220,29 @@ func BuiltinRules() []Rule {
 			SuggestedAction:  "Agent is blocked on an interactive harness system/confirmation dialog; attach to tmux session or send keys to resolve.",
 			Builtin:          true,
 		},
+		{
+			ID:               ContentSafetyRuleID,
+			Harness:          "*",
+			Match:            contentSafetyMatch,
+			Action:           ActionNotifySupervisor,
+			CooldownMs:       30000,
+			MaxRetries:       1,
+			NotifySupervisor: true,
+			MatchWhenModal:   true,
+			SuggestedAction:  ContentSafetySuggestedAction,
+			Builtin:          true,
+		},
 	}
 }
 
 func ValidateRule(r Rule) error {
+	if r.ID == ContentSafetyRuleID {
+		return errors.New("invalid_unstuck_action")
+	}
+	return validateRule(r)
+}
+
+func validateRule(r Rule) error {
 	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Harness) == "" || strings.TrimSpace(r.Match) == "" {
 		return errors.New("invalid_unstuck_rule")
 	}
@@ -235,6 +260,8 @@ func ValidateRule(r Rule) error {
 	return nil
 }
 
+// NewEngine reports an invalid initial configuration and retains the
+// built-ins so supervision can run while the configuration is repaired.
 func NewEngine(configPath string) (*Engine, error) {
 	if configPath == "" {
 		configPath = DefaultConfigPath()
@@ -244,7 +271,10 @@ func NewEngine(configPath string) (*Engine, error) {
 		retries:    make(map[string]retryState),
 	}
 	if err := e.reloadLocked(true); err != nil {
-		return nil, err
+		for _, rule := range BuiltinRules() {
+			e.compiled = append(e.compiled, compiledRule{rule: rule, re: regexp.MustCompile(rule.Match)})
+		}
+		return e, err
 	}
 	return e, nil
 }

@@ -96,6 +96,8 @@ func ServeListenerWithACL(ctx context.Context, listener *net.UnixListener, host 
 			case <-done:
 				return
 			case <-ticker.C:
+				_ = host.retryPendingQuarantine()
+				host.refreshStartupAttachments()
 				st := host.Snapshot()
 				if st.Frozen {
 					continue
@@ -171,7 +173,7 @@ func ServeListenerWithACL(ctx context.Context, listener *net.UnixListener, host 
 
 func execute(ctx context.Context, timeout time.Duration, host *Host, request Request) Response {
 	state := host.Snapshot()
-	if request.Op != "status" && request.Op != "observe" && request.Op != GoalStatusOp && request.Op != HookListOp && request.Op != ReminderListOp && (request.Execution != state.Execution || request.Epoch != state.Epoch) {
+	if request.Op != "status" && request.Op != "observe" && request.Op != GoalStatusOp && request.Op != HookListOp && request.Op != ReminderListOp && request.Op != ModelStatusOp && (request.Execution != state.Execution || request.Epoch != state.Epoch) {
 		return Response{Code: "stale_session", State: state}
 	}
 	var err error
@@ -179,6 +181,9 @@ func execute(ctx context.Context, timeout time.Duration, host *Host, request Req
 	var interruptedPIDs []int
 	switch request.Op {
 	case "status", GoalStatusOp:
+		if request.Op == "status" {
+			host.refreshStartupAttachments()
+		}
 		_, _, _ = host.StepGoal(ctx)
 		host.StepReminders(ctx, time.Now(), "")
 		_, _ = host.FlushInteractiveQueue(ctx)

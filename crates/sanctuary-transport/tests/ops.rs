@@ -3,6 +3,7 @@
 mod common;
 use common::*;
 use sanctuary_transport::{DoctorOptions, UpOptions, list_sessions, run_doctor, run_up, runtime_provider_call};
+use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 // Claim: list reports every session with state and marks only live hosts as
@@ -71,6 +72,209 @@ fn up(home: &std::path::Path) -> UpOptions {
         haligward_bin: Some("/opt/fixture/bin/haligward".to_owned()),
         ..UpOptions::default()
     }
+}
+
+fn startup_report(seat: &str, overall: &str, status: &str) -> Value {
+    json!({
+        "seat": seat, "overall_status": overall,
+        "attachments": [
+            {"slot": "comms", "provider": "fixture", "status": status,
+                "env_keys": ["SLOT_TOKEN"],
+                "warnings": [{"code": "missing", "message": "Access\u{1b} unavailable",
+                    "hint": "Refresh credentials"}],
+                "env": {"SLOT_TOKEN": "private-value"}},
+            {"slot": "board", "status": "ok"},
+        ],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_attachments_refresh_on_tick_and_status_and_feed_doctor_and_up() -> TestResult {
+    let home = tmp_home()?;
+    let mut config = cfg(home.path(), "fixture")?;
+    config.poll_interval = Duration::from_secs(60);
+    let dir = config.state_dir.clone();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let log = dir.join("startup.log");
+    let state_file = dir.join("state.json");
+    let degraded = startup_report("", "degraded", "unavailable");
+    let configured = degraded;
+    let other_seat = startup_report("other", "ok", "ok");
+    std::fs::write(&log, format!("{configured}\n{other_seat}\n{{invalid\n"))?;
+    let host = start(config).await?;
+    let live = status(&host.cfg).await?.state;
+    let summary = live.startup_attachments.as_ref().ok_or("missing boot summary")?;
+    assert_eq!(summary.overall_status, "degraded");
+    let stored: sanctuary_wire::State = serde_json::from_slice(&std::fs::read(&state_file)?)?;
+    assert_eq!(stored.startup_attachments, live.startup_attachments);
+    let raw = std::fs::read_to_string(&state_file)?;
+    assert!(!raw.contains("private-value"));
+    assert_eq!(summary.attachments[0].warnings[0].message, "Access unavailable");
+
+    let offline = home.path().join("sessions/offline");
+    std::fs::create_dir(&offline)?;
+    std::fs::write(offline.join("startup.log"), startup_report("offline", "degraded", "degraded").to_string())?;
+    std::fs::write(offline.join("launch.json"), json!({
+        "version":"launch-spec/v1", "seat":"offline", "harness":"codex", "resume":"last",
+        "attachments":[{"slot":"comms"}],
+    }).to_string())?;
+    let snapshot = json!({
+        "version":"seat-runtime/v1", "seat":"offline", "last_conversation_id":"active-id",
+        "quarantined_conversation_id":"previous-id", "quarantined_reason":"content_safety_poisoned",
+    }).to_string();
+    std::fs::write(offline.join("runtime.json"), &snapshot)?;
+    let mut options = up(home.path());
+    options.seats.push("offline".into());
+    options.fresh = true;
+    let reports = run_up(options).await?;
+    let report = reports.first().ok_or("no up report")?;
+    assert!(report.ok && report.action == "dry_run");
+    assert!(!report.haligward_args.iter().any(|a| matches!(a.as_str(), "--continue" | "--resume")));
+    assert!(report.sanctuary_args.iter().any(|a| a == "--resume-stopped=true"));
+    assert_eq!(report.startup_attachments.as_ref().map(|s| s.overall_status.as_str()), Some("degraded"));
+    assert_eq!(std::fs::read_to_string(offline.join("runtime.json"))?, snapshot);
+    assert!(!offline.join("up.lock").exists());
+
+    let doctor = || DoctorOptions {
+        home_dir: home.path().to_path_buf(),
+        execution: None,
+        active_only: false,
+        check_clis: false,
+        timeout: Duration::from_secs(2),
+        runtime_provider: None,
+    };
+    let report = run_doctor(doctor()).await?;
+    let findings: Vec<_> = report.findings.iter().filter(|f| f.code == "degraded_attachment").collect();
+    assert_eq!(findings.len(), 2);
+    for finding in findings {
+        assert_eq!((finding.subject.as_str(), finding.severity.as_str()), ("comms", "warn"));
+        assert!(finding.detail.contains("Access unavailable"));
+        assert_eq!(finding.hint, "Refresh credentials");
+    }
+    let good = startup_report("fixture", "ok", "ok");
+    std::fs::write(&log, serde_json::to_vec_pretty(&good)?)?;
+    let live = status(&host.cfg).await?.state;
+    let stored: sanctuary_wire::State = serde_json::from_slice(&std::fs::read(&state_file)?)?;
+    assert_eq!(stored.startup_attachments, live.startup_attachments);
+    assert_eq!(live.startup_attachments.as_ref().map(|s| s.overall_status.as_str()), Some("ok"));
+    let report = run_doctor(doctor()).await?;
+    assert!(report.findings.iter().all(|f| f.code != "degraded_attachment" || f.execution == "offline"));
+    stop(host).await?;
+
+    let tick = start(cfg(home.path(), "tick")?).await?;
+    let tick_state = tick.cfg.state_dir.join("state.json");
+    std::fs::write(tick.cfg.state_dir.join("startup.log"), configured.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state: sanctuary_wire::State = serde_json::from_slice(&std::fs::read(&tick_state)?)?;
+        if state.startup_attachments.is_some() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "supervision did not persist the startup log");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop(tick).await?;
+    Ok(())
+}
+
+#[test]
+fn startup_attachment_input_is_bounded_and_does_not_follow_special_files() -> TestResult {
+    use sanctuary_transport::parse_startup_attachments;
+    let home = tmp_home()?;
+    let file = home.path().join("reports");
+    let summary = startup_report("fixture", "degraded", "unavailable");
+    assert!(parse_startup_attachments(&summary.to_string()).is_err());
+    assert!(parse_startup_attachments(r#"{"overall_status":"ok","\u0065nv":{}}"#).is_err());
+    assert!(parse_startup_attachments(r#"{"overall_status":"ok","ignored":{"env":{}},"ignored":{}}"#).is_err());
+    assert!(parse_startup_attachments(r#"{"overall_status":"ok","ignored":"env"}"#).is_ok());
+    assert!(parse_startup_attachments(&format!("{{\"overall_status\":\"ok\"}}{}", " ".repeat(16 * 1024))).is_err());
+    let clean = json!({"overall_status":"ok", "attachments":[{"slot":"identity","status":"ok"}]});
+    assert!(parse_startup_attachments(&clean.to_string()).is_ok());
+    std::fs::write(&file, format!("{}\n{summary}\n  \n", "x".repeat(70 * 1024)))?;
+    let path = file.to_str().ok_or("UTF-8 path")?;
+    assert!(parse_startup_attachments(path).is_err());
+    std::fs::write(&file, serde_json::to_vec_pretty(&summary)?)?;
+    assert!(parse_startup_attachments(path).is_err());
+    std::fs::write(&file, format!("{}\n{clean}\n  \n", "x".repeat(70 * 1024)))?;
+    assert_eq!(parse_startup_attachments(path)?.overall_status, "ok");
+    let empty = r#"{"overall_status":"ok","ignored":""}"#;
+    let at_limit = format!(r#"{{"overall_status":"ok","ignored":"{}"}}"#, "x".repeat(16_384 - empty.len()));
+    std::fs::write(&file, &at_limit)?;
+    assert!(parse_startup_attachments(path).is_ok());
+    std::fs::write(&file, format!("{at_limit}\r\n"))?;
+    assert!(parse_startup_attachments(path).is_ok());
+    std::fs::write(&file, format!("{at_limit} "))?;
+    assert!(parse_startup_attachments(path).is_err());
+    std::fs::write(&file, format!("{{invalid}}\n{at_limit} \n"))?;
+    assert!(parse_startup_attachments(path).is_err());
+    std::fs::write(&file, format!("{summary}\n{{invalid}}\n"))?;
+    assert!(parse_startup_attachments(path).is_err());
+    let link = home.path().join("link");
+    std::os::unix::fs::symlink(&file, &link)?;
+    assert!(parse_startup_attachments(link.to_str().ok_or("UTF-8 link")?).is_err());
+    let fifo = home.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
+    assert!(parse_startup_attachments(fifo.to_str().ok_or("UTF-8 fifo")?).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_startup_report_precedes_existing_log_and_accepts_a_new_record() -> TestResult {
+    let home = tmp_home()?;
+    let mut config = cfg(home.path(), "separate")?;
+    config.state_dir = home.path().join("state");
+    config.poll_interval = Duration::from_secs(60);
+    config.startup_attachments = Some(serde_json::from_value(json!({
+        "seat": "separate", "overall_status": "ok",
+    }))?);
+    std::fs::create_dir_all(&config.seat_dir)?;
+    std::fs::set_permissions(&config.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+    let log = config.seat_dir.join("startup.log");
+    std::fs::write(&log, r#"{"overall_status":"degraded"}"#)?;
+    let host = start(config).await?;
+    assert_eq!(status(&host.cfg).await?.state.startup_attachments, host.cfg.startup_attachments);
+    std::fs::write(host.cfg.state_dir.join("startup.log"), r#"{"overall_status":"ok","ts":"wrong-dir"}"#)?;
+    assert_eq!(status(&host.cfg).await?.state.startup_attachments, host.cfg.startup_attachments);
+    std::fs::write(&log, r#"{"overall_status":"unavailable","ts":"new"}"#)?;
+    let state = status(&host.cfg).await?.state;
+    let summary = state.startup_attachments.ok_or("missing replaced summary")?;
+    assert_eq!((summary.overall_status.as_str(), summary.ts.as_str()), ("unavailable", "new"));
+    let state: sanctuary_wire::State = serde_json::from_slice(&std::fs::read(host.cfg.state_dir.join("state.json"))?)?;
+    assert_eq!(state.startup_attachments, Some(summary));
+    assert!(!host.cfg.seat_dir.join("state.json").exists());
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_reports_degraded_seat_without_degraded_slots() -> TestResult {
+    let home = tmp_home()?;
+    for (seat, raw) in [
+        ("empty", json!({"overall_status":"degraded"})),
+        ("all-ok", json!({"overall_status":"unavailable","attachments":[{"slot":"metrics","status":"ok"}]})),
+        ("healthy", json!({"overall_status":"ok","attachments":[]})),
+    ] {
+        let dir = home.path().join("sessions").join(seat);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("startup.log"), raw.to_string())?;
+    }
+    let report = run_doctor(DoctorOptions {
+        home_dir: home.path().to_path_buf(),
+        execution: None,
+        active_only: false,
+        check_clis: false,
+        timeout: Duration::from_secs(2),
+        runtime_provider: None,
+    }).await?;
+    let findings: Vec<_> = report.findings.iter().filter(|f| f.code == "degraded_attachment").collect();
+    assert_eq!(findings.len(), 2);
+    for (seat, detail) in [("empty", "overall_status=degraded"), ("all-ok", "overall_status=unavailable")] {
+        let finding = findings.iter().find(|f| f.execution == seat).ok_or("missing finding")?;
+        assert_eq!((finding.subject.as_str(), finding.severity.as_str(), finding.detail.as_str(), finding.hint.as_str()),
+            ("attachments", "warn", detail, "inspect startup.log"));
+    }
+    Ok(())
 }
 
 // Claim: `up --dry-run` plans the canonical `haligward run ... --no-save`
@@ -172,8 +376,11 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
         r#"{"version":"seat-runtime/v1","seat":"ok","last_conversation_id":"--exec"}"#,
     ] {
         std::fs::write(&rt, bad)?;
-        let r = run_up(opts.clone()).await?;
-        assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("runtime.json")), "{bad}: {r:?}");
+        for (fresh, dry_run) in [(false, true), (true, true), (true, false)] {
+            let r = run_up(UpOptions { fresh, dry_run, ..opts.clone() }).await?;
+            assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("runtime.json")), "{bad}: {r:?}");
+            assert_eq!(std::fs::read_to_string(&rt)?, bad);
+        }
     }
     std::fs::remove_file(&rt)?;
 
@@ -197,6 +404,42 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
     opts.seats = vec!["small".to_owned()];
     let r = run_up(opts).await?;
     assert!(r.first().is_some_and(|r| r.ok && r.action == "dry_run"), "{r:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dry_run_uses_selector_free_hook_list_on_live_hosts() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = tmp_home()?;
+    let config = cfg(home.path(), "older-host")?;
+    std::fs::create_dir_all(&config.seat_dir)?;
+    std::fs::write(config.seat_dir.join("launch.json"), json!({
+        "version":"launch-spec/v1", "seat":config.execution, "harness":"codex",
+    }).to_string())?;
+    let listener = tokio::net::UnixListener::bind(&config.host_socket)?;
+    let serve = async {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut raw = String::new();
+        stream.read_line(&mut raw).await?;
+        let req: sanctuary_wire::Request = serde_json::from_str(&raw)?;
+        let response = if req.op == "hook.list" && req.execution.is_empty() && req.epoch == 0 {
+            json!({"code":"ok", "state":{"execution":config.execution,"epoch":1}})
+        } else {
+            json!({"code":"unsupported_operation","state":{}})
+        };
+        stream.get_mut().write_all(format!("{response}\n").as_bytes()).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let mut options = up(home.path());
+    options.seats.push(config.execution.clone());
+    let (served, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, run_up(options))
+    }).await?;
+    served?;
+    let outcome = outcome?;
+    assert!(outcome.first().is_some_and(|seat| seat.ok && seat.action == "already_running"), "{outcome:?}");
+    assert!(!config.seat_dir.join("up.lock").exists());
     Ok(())
 }
 

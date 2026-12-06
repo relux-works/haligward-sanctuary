@@ -156,6 +156,8 @@ type State struct {
 	PreFreezeFence     string                 `json:"pre_freeze_fence,omitempty"`
 	WaitSubscribers    int                    `json:"wait_subscribers,omitempty"`
 	ProgramStatus      json.RawMessage        `json:"program_status,omitempty"`
+
+	StartupAttachments *StartupAttachments `json:"startup_attachments,omitempty"`
 }
 
 type Config struct {
@@ -168,6 +170,7 @@ type Config struct {
 	// NoticeMode is immutable for an execution. Empty preserves synthetic notices.
 	NoticeMode         string
 	StateDir           string
+	SeatDir            string // Directory for runtime.json and startup.log. Defaults to StateDir.
 	Socket             string
 	Execution          string
 	Workspace          string
@@ -197,6 +200,8 @@ type Config struct {
 	// see resumeStoppedState. It never overrides a security stop, an unknown
 	// fence or an admission/notification binding.
 	ResumeStopped bool
+
+	StartupAttachments *StartupAttachments
 }
 
 type Host struct {
@@ -215,6 +220,11 @@ type Host struct {
 	runnerPID           int
 	selfToken           string
 	unstuckEngine       *unstuck.Engine
+	startupLogStamp        startupLogStamp       // Guarded by mu.
+	pendingStartupReport   *pendingStartupReport // Guarded by mu.
+	safetyPoisoned         bool                  // Guarded by mu.
+	quarantinePending      bool                  // Guarded by mu.
+	quarantineMu           sync.Mutex
 	goalMu              sync.Mutex
 	goalCtrl            *goal.Controller
 	reminderMu          sync.Mutex
@@ -307,6 +317,14 @@ func digestNoticeMode(n Notice, s Selection, mode string) string {
 }
 
 func Open(cfg Config) (*Host, error) {
+	if cfg.SeatDir == "" {
+		cfg.SeatDir = cfg.StateDir
+	}
+	startupAttachments, err := ValidateAndSanitizeStartupAttachments(cfg.StartupAttachments)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StartupAttachments = startupAttachments
 	if cfg.InteractiveBackend != "" {
 		norm, berr := ValidInteractiveBackend(cfg.InteractiveBackend)
 		if berr != nil {
@@ -446,6 +464,25 @@ func Open(cfg Config) (*Host, error) {
 	if err := admitDebug(&state, exists, cfg.DebugAttach); err != nil {
 		store.close()
 		return nil, err
+	}
+	state.StartupAttachments, _ = ValidateAndSanitizeStartupAttachments(state.StartupAttachments)
+	var startupStamp startupLogStamp
+	if startupAttachments == nil {
+		startupStamp, startupAttachments = readStartupLog(cfg.SeatDir, cfg.Execution, startupStamp)
+	} else {
+		startupStamp = statStartupLog(cfg.SeatDir)
+	}
+	var pendingStartup *pendingStartupReport
+	if startupAttachments != nil {
+		previous := state.StartupAttachments
+		state.StartupAttachments = startupAttachments
+		if !fitsAdmissionBudget(state) {
+			if cfg.StartupAttachments != nil {
+				pendingStartup = &pendingStartupReport{report: startupAttachments, initialLogStamp: startupStamp}
+			}
+			startupStamp = startupLogStamp{}
+			state.StartupAttachments = previous
+		}
 	}
 	if exists && ((state.Admission != nil) != (cfg.Admission != nil) || (state.Admission != nil && state.Admission.Failed)) {
 		store.close()
@@ -620,6 +657,8 @@ func Open(cfg Config) (*Host, error) {
 		selfTok = GenerateSelfToken()
 	}
 	h := &Host{cfg: cfg, store: store, client: client, state: state, ctx: workCtx, cancel: workCancel, kick: make(chan struct{}, 1), driver: driver, runnerPID: claim.PID, selfToken: selfTok, unstuckEngine: unstuckEng, goalCtrl: goalController, outputOffset: outputOffset, runnerReadOffset: uint64(claim.BaseOffset), consumedOffset: uint64(claim.BaseOffset), recovering: exists}
+	h.startupLogStamp = startupStamp
+	h.pendingStartupReport = pendingStartup
 	if protocol && len(savedCheckpoint) > 0 && state.Protocol != nil && bytes.Equal(savedCheckpoint, state.Protocol.Checkpoint) {
 		h.lastVerifiedCheckpoint = savedCheckpoint
 		h.lastVerifiedFrontier = outputOffset
@@ -799,6 +838,10 @@ func (h *Host) Enqueue(notice Notice) (Record, error) {
 }
 
 func (h *Host) enqueueNotice(notice Notice, internal bool) (Record, error) {
+	return h.enqueueNoticeWithGuard(notice, internal, nil)
+}
+
+func (h *Host) enqueueNoticeWithGuard(notice Notice, internal bool, counters *unstuckCounters) (Record, error) {
 	if notice.Interrupt {
 		notice.Urgent = true
 	}
@@ -813,6 +856,9 @@ func (h *Host) enqueueNotice(notice Notice, internal bool) (Record, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if counters != nil && (h.safetyPoisoned || !h.unstuckAdmittedLocked(*counters)) {
+		return Record{}, errors.New("unstuck_observation_stale")
+	}
 	if h.ctx.Err() != nil || h.err != nil {
 		return Record{}, errors.New("host_unavailable")
 	}

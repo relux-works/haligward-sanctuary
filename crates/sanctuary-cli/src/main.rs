@@ -3,9 +3,13 @@
 fn main() -> std::process::ExitCode {
     // Non-UTF-8 argv (for example a `--haligward-bin` path) fails closed
     // with exit 2 instead of panicking inside `std::env::args`.
-    let args = match sanctuary_cli::args::utf8_args(std::env::args_os().skip(1)) {
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    let args = match sanctuary_cli::args::utf8_args(raw.iter().cloned()) {
         Ok(args) => args,
         Err(error) => {
+            if let Ok(Some(exit)) = sanctuary_cli::up_utf8_error(&raw, &error) {
+                return std::process::ExitCode::from(exit);
+            }
             eprintln!("{}", error.message);
             return std::process::ExitCode::from(error.exit);
         }

@@ -7,12 +7,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/localipc"
+	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/sessionhost"
 )
 
@@ -195,14 +196,14 @@ func TestRunDoctorDetectsSocketsWakeHooksAndBrokenSymlinks(t *testing.T) {
 		seen[f.Execution+":"+f.Code+":"+f.Subject] = f.Severity
 	}
 	want := map[string]sessionhost.DoctorSeverity{
-		"active-lead:wakehook_target_unreachable:wh-dead-target":   sessionhost.DoctorSeverityError,
-		"active-lead:wakehook_delivery_error:wh-dead-target":       sessionhost.DoctorSeverityError,
-		"active-lead:wakehook_delivery_error:wh-recovered-target":  sessionhost.DoctorSeverityWarn,
-		"active-lead:broken_symlink:gemini-dir/antigravity-cli":    sessionhost.DoctorSeverityError,
-		"dead-worker:stale_host_socket:host.sock":                  sessionhost.DoctorSeverityWarn,
-		"dead-worker:broken_symlink:broken-link":                   sessionhost.DoctorSeverityWarn,
-		"orphan-runner:host_dead_runner_alive:host.sock":           sessionhost.DoctorSeverityError,
-		"corrupt-sess:corrupt_state_json:state.json":               sessionhost.DoctorSeverityError,
+		"active-lead:wakehook_target_unreachable:wh-dead-target":  sessionhost.DoctorSeverityError,
+		"active-lead:wakehook_delivery_error:wh-dead-target":      sessionhost.DoctorSeverityError,
+		"active-lead:wakehook_delivery_error:wh-recovered-target": sessionhost.DoctorSeverityWarn,
+		"active-lead:broken_symlink:gemini-dir/antigravity-cli":   sessionhost.DoctorSeverityError,
+		"dead-worker:stale_host_socket:host.sock":                 sessionhost.DoctorSeverityWarn,
+		"dead-worker:broken_symlink:broken-link":                  sessionhost.DoctorSeverityWarn,
+		"orphan-runner:host_dead_runner_alive:host.sock":          sessionhost.DoctorSeverityError,
+		"corrupt-sess:corrupt_state_json:state.json":              sessionhost.DoctorSeverityError,
 	}
 	for key, wantSev := range want {
 		gotSev, ok := seen[key]
@@ -441,5 +442,61 @@ func TestDoctorRejectsRecycledPIDAndSetRunnerPIDUpdatesStartedAt(t *testing.T) {
 	}
 	if st.RunnerStartedAt == "" || st.RunnerStartedAt == "2000-01-01T00:00:00Z" {
 		t.Fatalf("SetRunnerPID left stale/empty RunnerStartedAt=%q attached to new PID", st.RunnerStartedAt)
+	}
+}
+
+func TestDoctorDegradedAttachmentFindings(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "doc-attachments-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	startMockDoctorHost(t, home, "live-seat", sessionhost.State{
+		StartupAttachments: &sessionhost.StartupAttachments{OverallStatus: "degraded", Attachments: []sessionhost.StartupAttachmentResult{
+			{Slot: "comms", Provider: "fixture", Status: "degraded",
+				Warnings: []sessionhost.AttachmentDiagnostic{{Code: "offline", Message: "Retry later\n", Hint: "Check settings"}},
+				Error:    &sessionhost.AttachmentDiagnostic{Code: "offline", Hint: "Inspect setup"}},
+			{Slot: "metrics", Status: "ok"},
+		}},
+	})
+	dir := sessionhost.ResolveSessionPaths(home, "offline-seat", "", "", "").SessionDir
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"seat":"offline-seat","overall_status":"unavailable","attachments":[{"slot":"identity","status":"unavailable","error":{"code":"missing","hint":"Check identity setup"}}]}`
+	if err := os.WriteFile(filepath.Join(dir, "startup.log"), []byte(raw+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	startMockDoctorHost(t, home, "healthy-seat", sessionhost.State{
+		StartupAttachments: &sessionhost.StartupAttachments{OverallStatus: "ok", Attachments: []sessionhost.StartupAttachmentResult{{Slot: "board", Status: "ok"}}},
+	})
+	startMockDoctorHost(t, home, "empty-seat", sessionhost.State{
+		StartupAttachments: &sessionhost.StartupAttachments{OverallStatus: "degraded"},
+	})
+	startMockDoctorHost(t, home, "summary-seat", sessionhost.State{
+		StartupAttachments: &sessionhost.StartupAttachments{OverallStatus: "unavailable", Attachments: []sessionhost.StartupAttachmentResult{{Slot: "board", Status: "ok"}}},
+	})
+	report, err := sessionhost.RunDoctor(context.Background(), sessionhost.DoctorOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []sessionhost.DoctorFinding
+	for _, finding := range report.Findings {
+		if finding.Code == "degraded_attachment" {
+			got = append(got, finding)
+		}
+	}
+	want := []sessionhost.DoctorFinding{
+		{Execution: "empty-seat", Code: "degraded_attachment", Severity: sessionhost.DoctorSeverityWarn,
+			Subject: "attachments", Detail: "overall_status=degraded", Hint: "inspect startup.log"},
+		{Execution: "live-seat", Code: "degraded_attachment", Severity: sessionhost.DoctorSeverityWarn,
+			Subject: "comms", Detail: "degraded (provider=fixture); offline; offline; Retry later", Hint: "Inspect setup; Check settings"},
+		{Execution: "offline-seat", Code: "degraded_attachment", Severity: sessionhost.DoctorSeverityWarn,
+			Subject: "identity", Detail: "unavailable; missing", Hint: "Check identity setup"},
+		{Execution: "summary-seat", Code: "degraded_attachment", Severity: sessionhost.DoctorSeverityWarn,
+			Subject: "attachments", Detail: "overall_status=unavailable", Hint: "inspect startup.log"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("degraded attachment findings: %+v", got)
 	}
 }

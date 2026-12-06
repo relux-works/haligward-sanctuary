@@ -459,3 +459,281 @@ func TestReadSeatFileIsSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchSpecAbstractAttachments(t *testing.T) {
+	prefix := `{"version":"launch-spec/v1","seat":"worker","harness":"codex_cli","attachments":`
+	spec, err := launchspec.DecodeSpec([]byte(prefix + `[{"slot":"comms","required":true,"params":{"channel":"general"}},{"slot":"board"}]}`))
+	if err != nil || len(spec.Attachments) != 2 || !spec.Attachments[0].Required || spec.Attachments[0].Params["channel"] != "general" {
+		t.Fatalf("attachments = %+v, err = %v", spec.Attachments, err)
+	}
+	for _, value := range []string{"null", "[]"} {
+		empty, err := launchspec.DecodeSpec([]byte(prefix + value + "}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(empty)
+		if err != nil || strings.Contains(string(raw), "attachments") {
+			t.Fatalf("empty attachments should be omitted: %s %v", raw, err)
+		}
+	}
+	for _, value := range []string{
+		`{}`, `[null]`, `[{}]`, `[{"slot":null}]`, `[{"slot":"comms","slot":"board"}]`,
+		`[{"Slot":"comms"}]`, `[{"slot":"comms","provider":"fixture"}]`,
+		`[{"slot":" comms"}]`, `[{"slot":"Comms"}]`, `[{"slot":"comms"},{"slot":"comms"}]`,
+		`[{"slot":"comms","required":null}]`, `[{"slot":"comms","required":"true"}]`,
+		`[{"slot":"comms","params":null}]`, `[{"slot":"comms","params":{"channel":null}}]`,
+		`[{"slot":"comms","params":{"channel":1}}]`, `[{"slot":"comms","params":{"channel":"a","\u0063hannel":"b"}}]`,
+		`[{"slot":"comms","params":{"Channel":"a"}}]`, `[{"slot":"comms","params":{"channel":"a\u007f"}}]`,
+		`[{"slot":"comms","params":{"channel":"` + strings.Repeat("é", 257) + `"}}]`,
+	} {
+		if _, err := launchspec.DecodeSpec([]byte(prefix + value + "}")); !errors.Is(err, launchspec.ErrInvalidSpec) {
+			t.Errorf("expected invalid launch spec for %.100s, got %v", value, err)
+		}
+	}
+	spec.Attachments = make([]launchspec.SeatAttachment, 17)
+	if err := spec.Validate(); !errors.Is(err, launchspec.ErrInvalidSpec) {
+		t.Fatalf("accepted 17 attachments: %v", err)
+	}
+	spec.Attachments = []launchspec.SeatAttachment{{Slot: "metrics", Params: make(map[string]string)}}
+	for key := 'a'; key < 'a'+17; key++ {
+		spec.Attachments[0].Params[string(key)] = ""
+	}
+	if err := spec.Validate(); !errors.Is(err, launchspec.ErrInvalidSpec) {
+		t.Fatalf("accepted 17 parameters: %v", err)
+	}
+}
+
+func TestQuarantineRuntimeConversationAndClear(t *testing.T) {
+	const seat, reason = "worker", "content_safety_poisoned"
+	dir := t.TempDir()
+	path := filepath.Join(dir, launchspec.RuntimeFilename)
+	now := time.Unix(1700000000, 0).UTC()
+	exit := 7
+	initial := launchspec.RuntimeSnapshot{
+		Seat: seat, LastConversationID: " conversation-1 ", ProfileRev: "rev-1", StartedAt: "then", ExitStatus: &exit,
+	}
+	if err := launchspec.SaveRuntime(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := launchspec.QuarantineRuntimeConversation(dir, seat, reason, now); err != nil {
+		t.Fatal(err)
+	}
+	check := func() launchspec.RuntimeSnapshot {
+		t.Helper()
+		rt, err := launchspec.LoadRuntime(path)
+		if err != nil || !rt.IsQuarantined() || rt.LastConversationID != "" || rt.QuarantinedConversationID != initial.LastConversationID ||
+			rt.QuarantinedReason != reason || rt.ProfileRev != initial.ProfileRev || rt.StartedAt != initial.StartedAt || rt.ExitStatus == nil || *rt.ExitStatus != exit {
+			t.Fatalf("quarantine snapshot = %+v, err = %v", rt, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("runtime permissions: %v, err = %v", info, err)
+		}
+		return rt
+	}
+	rt := check()
+	if rt.QuarantinedAt != now.Format(time.RFC3339) {
+		t.Fatalf("quarantined_at = %q", rt.QuarantinedAt)
+	}
+	if err := launchspec.QuarantineRuntimeConversation(dir, seat, reason, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := check().QuarantinedAt; got != rt.QuarantinedAt {
+		t.Fatalf("repeated quarantine changed timestamp to %q", got)
+	}
+	for _, resume := range []string{"last", "continue", "conversation-1"} {
+		if args := launchspec.ResumeArgs(launchspec.LaunchSpec{Resume: resume}, &rt); len(args) != 0 {
+			t.Errorf("resume %q produced %v", resume, args)
+		}
+	}
+	if args := launchspec.ResumeArgs(launchspec.LaunchSpec{Resume: "conversation-2"}, &rt); !slices.Equal(args, []string{"--resume", "conversation-2"}) {
+		t.Fatalf("unrelated explicit resume produced %v", args)
+	}
+	rt.LastConversationID = "conversation-1"
+	for _, resume := range []string{"last", "continue", "conversation-1", "conversation-2"} {
+		if args := launchspec.ResumeArgs(launchspec.LaunchSpec{Resume: resume}, &rt); args != nil {
+			t.Errorf("recorded quarantine match with resume %q produced %v", resume, args)
+		}
+	}
+	rt.LastConversationID = "conversation-2"
+	if err := launchspec.SaveRuntime(path, rt); err != nil {
+		t.Fatal(err)
+	}
+	for _, resume := range []string{"last", "continue", "conversation-2"} {
+		if args := launchspec.ResumeArgs(launchspec.LaunchSpec{Resume: resume}, &rt); !slices.Equal(args, []string{"--resume", "conversation-2"}) {
+			t.Fatalf("new conversation with resume %q produced %v", resume, args)
+		}
+	}
+	if err := launchspec.ClearRuntimeConversationID(dir, seat); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := launchspec.SaveRuntime(path, rt); err != nil {
+		t.Fatal(err)
+	}
+	if err := launchspec.QuarantineRuntimeConversation(dir, seat, reason, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	initial.LastConversationID = "conversation-2"
+	if got := check(); got.QuarantinedAt != now.Add(time.Minute).Format(time.RFC3339) {
+		t.Fatalf("second quarantine timestamp = %q", got.QuarantinedAt)
+	}
+
+	emptyDir := t.TempDir()
+	if err := launchspec.ClearRuntimeConversationID(emptyDir, seat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyDir, launchspec.RuntimeFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("clear created runtime.json: %v", err)
+	}
+	if err := launchspec.QuarantineRuntimeConversation(emptyDir, seat, reason, now); err != nil {
+		t.Fatal(err)
+	}
+	minimal, err := launchspec.LoadRuntime(filepath.Join(emptyDir, launchspec.RuntimeFilename))
+	if err != nil || !minimal.ValidFor(seat) || !minimal.IsQuarantined() || minimal.QuarantinedConversationID != "" {
+		t.Fatalf("minimal snapshot = %+v, err = %v", minimal, err)
+	}
+	if args := launchspec.ResumeArgs(launchspec.LaunchSpec{Resume: "last"}, &minimal); len(args) != 0 {
+		t.Fatalf("reason-only quarantine produced %v", args)
+	}
+}
+
+func TestRuntimeConversationUpdatesRefuseUnsafeInputs(t *testing.T) {
+	dir := t.TempDir()
+	const seat, reason = "worker", "content_safety_poisoned"
+	path := filepath.Join(dir, launchspec.RuntimeFilename)
+	checkRefusal := func(sessionDir string) {
+		t.Helper()
+		if err := launchspec.QuarantineRuntimeConversation(sessionDir, seat, reason, time.Now()); err == nil {
+			t.Fatal("quarantine accepted an unsafe snapshot or directory")
+		}
+		if err := launchspec.ClearRuntimeConversationID(sessionDir, seat); err == nil {
+			t.Fatal("clear accepted an unsafe snapshot or directory")
+		}
+	}
+	for _, raw := range []string{
+		`{"version":"seat-runtime/v1","seat":"worker","quarantined_conversation_id":" -option"}`,
+		`{"version":"seat-runtime/v1","seat":"worker","quarantined_reason":"a\u007fb"}`,
+		`{"version":"seat-runtime/v1","seat":"worker","quarantined_at":"a\nb"}`,
+		`{"version":"seat-runtime/v1","seat":"worker","quarantined_at":null}`,
+		`{"version":"seat-runtime/v1","seat":"other"}`,
+		strings.Repeat(" ", launchspec.MaxFileBytes+1),
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		checkRefusal(dir)
+		if got, err := os.ReadFile(path); err != nil || string(got) != raw {
+			t.Fatalf("unsafe runtime was modified: %v", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("unchanged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal(dir)
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("runtime symlink was replaced: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// A valid no-op snapshot behind a relative symlink must still be refused.
+	if err := launchspec.SaveRuntime(target, launchspec.RuntimeSnapshot{
+		Seat: seat, QuarantinedReason: reason, QuarantinedAt: "then",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(target), path); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal(dir)
+	if link, err := os.Readlink(path); err != nil || link != filepath.Base(target) {
+		t.Fatalf("relative runtime symlink changed: %q, %v", link, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal(dir)
+
+	dirLink := filepath.Join(t.TempDir(), "seat")
+	if err := os.Symlink(dir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal(dirLink)
+}
+
+func TestRuntimeConversationUpdatesShareRuntimeLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, launchspec.RuntimeFilename)
+	const seat, reason = "worker", "content_safety_poisoned"
+	lockPath := filepath.Join(dir, "runtime.lock")
+	if err := os.Symlink("target", lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := launchspec.ClearRuntimeConversationID(dir, seat); !errors.Is(err, launchspec.ErrUnsafeSeatFile) {
+		t.Fatalf("symlinked runtime.lock accepted: %v", err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lockPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := launchspec.QuarantineRuntimeConversation(dir, seat, reason, time.Now()); err == nil {
+		t.Fatal("directory accepted as runtime.lock")
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	started, outcomes := make(chan struct{}, 2), make(chan error, 2)
+	go func() {
+		started <- struct{}{}
+		outcomes <- launchspec.ClearRuntimeConversationID(dir, seat)
+	}()
+	go func() {
+		started <- struct{}{}
+		outcomes <- launchspec.QuarantineRuntimeConversation(dir, seat, reason, time.Now())
+	}()
+	<-started
+	<-started
+	select {
+	case err := <-outcomes:
+		t.Fatalf("update returned while runtime.lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := launchspec.SaveRuntime(path, launchspec.RuntimeSnapshot{Seat: seat, LastConversationID: "new-id", ProfileRev: "latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-outcomes; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := launchspec.LoadRuntime(path)
+	if err != nil || got.ProfileRev != "latest" || got.LastConversationID != "" ||
+		got.QuarantinedReason != reason || got.QuarantinedAt == "" ||
+		(got.QuarantinedConversationID != "" && got.QuarantinedConversationID != "new-id") {
+		t.Fatalf("concurrent updates produced %+v, %v", got, err)
+	}
+}

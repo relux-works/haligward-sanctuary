@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relux-works/haligward-sanctuary/internal/launchspec"
+	"github.com/relux-works/haligward-sanctuary/internal/sessiondriver/fixtureadapters"
 	"github.com/relux-works/haligward-sanctuary/internal/unstuck"
 )
 
@@ -104,6 +106,60 @@ func (h *Host) editState(edit func(*State)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	edit(&h.state)
+}
+
+func TestHeadlessSplitDiagnosticKeepsPoisonLatch(t *testing.T) {
+	const errorID = "Error ID: 00000000-0000-0000-0000-000000000001"
+	for _, poisoned := range []bool{false, true} {
+		prefix := "agent status update"
+		if poisoned {
+			prefix = "The prompt could not be submitted"
+		}
+		t.Run(prefix, func(t *testing.T) {
+			h := guardHost(t, &guardBackend{}, "")
+			h.state.Mode = ModeHeadless
+			h.cfg.Adapter = fixtureadapters.JSON{}
+			h.cfg.SeatDir = t.TempDir()
+			path := filepath.Join(h.cfg.StateDir, "fixture-exec.log")
+			if err := os.WriteFile(path, []byte(prefix+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			var hs headlessUnstuck
+			h.superviseHeadless(ctx, &hs)
+			if h.safetyPoisoned != poisoned || h.quarantinePending {
+				t.Fatalf("first read latched=%t pending=%t", h.safetyPoisoned, h.quarantinePending)
+			}
+			if err := os.WriteFile(path, []byte(prefix+"\n"+errorID+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			h.superviseHeadless(ctx, &hs)
+			if hs.pending != errorID || len(h.Snapshot().Records) != 0 {
+				t.Fatalf("fresh read did not isolate the error ID: %q", hs.pending)
+			}
+			h.superviseHeadless(ctx, &hs)
+			state := h.Snapshot()
+			if !poisoned {
+				if len(state.Records) != 1 || state.Records[0].Notice.Prompt != "continue" {
+					t.Fatalf("unpoisoned follow-up did not enqueue continue: %+v", state.Records)
+				}
+				return
+			}
+			if len(state.Records) != 0 || len(state.UnstuckEvents) != 1 || state.UnstuckEvents[0].RuleID != unstuck.ContentSafetyRuleID {
+				t.Fatalf("poisoned follow-up dispatched input: %+v, %+v", state.Records, state.UnstuckEvents)
+			}
+			for _, action := range []string{unstuck.ActionKeys, unstuck.ActionText, unstuck.ActionContinue} {
+				res := unstuck.MatchResult{RuleID: "fixture", Action: action, Payload: "continue"}
+				if h.dispatchUnstuck(ctx, res, false, nil, "", h.unstuckCountersNow()) {
+					t.Errorf("poisoned host admitted direct %q dispatch", action)
+				}
+			}
+			got, err := launchspec.LoadRuntime(filepath.Join(h.cfg.SeatDir, launchspec.RuntimeFilename))
+			if err != nil || !got.IsQuarantined() {
+				t.Fatalf("poisoned runtime: %+v, %v", got, err)
+			}
+		})
+	}
 }
 
 // Claim (negative, security, HS-WAKE-009): the unstuck guard admits an open,
@@ -311,10 +367,12 @@ func TestFlushDiscardsStaleUnstuckPastes(t *testing.T) {
 	if _, err := h.EnqueueInteractive(ctx, unstuckSourcePrefix+rule, "continue"); err != nil {
 		t.Fatal(err)
 	}
-	fake.set("Do you trust the files in this folder?\n"+streamDropPane, nil)
-	h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow())
+	for _, prompt := range []string{"Do you trust the files in this folder?", "Safety policy violation"} {
+		fake.set(prompt+"\n"+streamDropPane, nil)
+		h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow())
+	}
 	if _, pastes := fake.sent(); len(pastes) != 0 {
-		t.Fatalf("unmatched, unbound or trust-screen paste typed: %q", pastes)
+		t.Fatalf("unmatched, unbound or notify-only screen allowed a paste: %q", pastes)
 	}
 	if src := pendingSources(h); len(src) != 0 {
 		t.Fatalf("stale pastes kept: %v", src)

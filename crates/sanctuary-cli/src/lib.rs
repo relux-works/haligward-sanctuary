@@ -9,7 +9,7 @@ pub use bootstrap::bootstrap;
 pub mod duration;
 mod host;
 pub mod terminal;
-pub use commands::run;
+pub use commands::{run, up_utf8_error};
 
 #[derive(Debug)]
 pub struct CliError {

@@ -17,7 +17,7 @@ use std::{
 pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
-        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider",
+        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider startup-attachments",
         "auto-supervisor-hook detach fresh resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;
@@ -166,10 +166,30 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
     } else {
         provider(f)
     };
+    let startup_attachments = f
+        .get("startup-attachments")
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("HALIGWARD_STARTUP_ATTACHMENTS")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .as_deref()
+        .map(transport::parse_startup_attachments)
+        .transpose()
+        .map_err(|e| CliError::args(e.to_string()))?;
+    if startup_attachments
+        .as_ref()
+        .is_some_and(|s| !s.seat.is_empty() && s.seat != execution)
+    {
+        return Err(CliError::args("invalid_startup_attachments"));
+    }
     Ok(HostConfig {
         execution,
         home_dir: home,
         state_dir: paths.state_dir,
+        seat_dir: paths.session_dir,
         host_socket: paths.host_socket,
         runner_socket: paths.runner_socket,
         socket_acl: SocketAcl {
@@ -203,6 +223,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         plan,
         spawn_runner: command == "start",
         runtime_provider,
+        startup_attachments,
     })
 }
 /// Interactive `start` without `--plan` drives either a native PTY command
