@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `593`
+- **Board Sequence (`board_seq`):** `595`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -18,7 +18,7 @@
   - [`SPEC-008` — SPEC-008: Cross-UID 0660 Group Socket ACL, Kernel LOCAL_PEERCRED Verification & MaxRecords Applied-Record Compaction](./specs/SPEC-008.md) (`accepted`)
   - [`SPEC-009` — SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary](./specs/SPEC-009.md) (`accepted`)
   - [`SPEC-010` — SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 `#![no_std]` + Lean 4.36.0 Formal Proofs)](./specs/SPEC-010.md) (`accepted`)
-  - [`SPEC-011` — SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop](./specs/SPEC-011.md) (`accepted`)
+  - [`SPEC-011` — SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop](./specs/SPEC-011.md) (`accepted`)
   - [`SPEC-012` — SPEC-012: Bidirectional OSC 7501 Program Status Protocol (Parser, Streaming FSM, Inbound PTY Ingestion & Outbound Attach Badges)](./specs/SPEC-012.md) (`accepted`)
 - **5. SSOT Registries & Schemas**
   - [`REG-001` — REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry](./specs/REG-001.md) (`accepted`)
@@ -579,9 +579,9 @@ All `CoreError` variants map 1-to-1 to closed `REG-001` / `SPEC-011` wire refusa
 
 ---
 
-### SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop
+### SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop
 
-- **Key:** `SPEC-011` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_x5772yytupegg46oieec4va66m`)
+- **Key:** `SPEC-011` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_nfz4lazlwgzltaxsw3gnoyw3bi`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-007`
 
@@ -607,7 +607,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 - `HS-RSHELL-001` (`decided`): **Workspace Safety & Zero-Panic Discipline:** All workspace crates MUST compile under Rust Edition 2024 with `[workspace.lints.rust] unsafe_code = "forbid"` and `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"`. Library crates MUST use `thiserror` v2 typed errors; `anyhow` is permitted solely in binary entrypoints (`sanctuary-cli`, `sanctuary-conformance`). Every state mutation in the shell MUST branch strictly on `sanctuary-core` verdicts.
 - `HS-RSHELL-002` (`decided`): **Exact Go `state.json` & Notice Digest Parity:** `sanctuary-wire` MUST deserialize and emit `state.json` schemas 100% compatible with the Go implementation (`version` 1..4, `execution`, `runner_instance`, `adapter`, `selection`, `saved_selection`, `revert_on_event`, `epoch`, `sequence`, `fence`, `records`, `stop_requested`, `input_state` with wire value `"security-stop"`, `security_stopped`, `protocol` with PascalCase `ap.View`/`ap.Attention`/`ap.Usage`, `goal` tolerating/emitting RFC3339 timestamps including Go zero `"0001-01-01T00:00:00Z"`, `wake_hooks`, `reminders`, `pending_interactive`, `features`, `frozen*`, etc.). `digest_notice_mode` MUST compute exact SHA-256 over Go-identical JSON serialization (`{"Notice":{...},"Selection":{...}}` and `{"Mode":"work-reference","Notice":{...},"Selection":{...}}` including Go HTML escaping of `<`, `>`, `&`) so Go and Rust pass `store.read()` cross-verification bidirectionally.
-- `HS-RSHELL-003` (`decided`): **Atomic Durable `state.json` Persistence (`sanctuary-store`):** Session state directories MUST enforce `0700` permissions (`state_directory_not_private`) and exclusive `flock(LOCK_EX|LOCK_NB)` on regular `0600` `O_NOFOLLOW` `host.lock` (`host_already_active`). Writes MUST follow `state.pending` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`) + `sync_all` -> temp file (`0600`) + `sync_all` -> atomic `rename` to `state.json` -> parent dir `sync_all` -> unlink `state.pending`. Enforcing `state.json <= 65,536` B MUST remain fail-closed (`state_capacity_exceeded`), and `PendingInteractive` MUST enforce bounded eviction/capacity checks before serialization so a host never bricks its own `state.json`.
+- `HS-RSHELL-003` (`decided`): **Atomic Durable `state.json` Persistence (`sanctuary-store`):** Session state directories MUST enforce `0700` permissions (`state_directory_not_private`) and exclusive `flock(LOCK_EX|LOCK_NB)` on regular `0600` `O_NOFOLLOW` `host.lock` (`host_already_active`). Writes MUST follow `state.pending` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`) + `sync_all` -> temp file (`0600`) + `sync_all` -> atomic `rename` to `state.json` -> parent dir `sync_all` -> unlink `state.pending`. Enforcing `state.json <= 65,536` B MUST remain fail-closed (`state_capacity_exceeded`, non-poisoning before `state.pending` creation). Before persisting any state mutation whose serialized `state.json` (including trailing newline and Go HTML escaping) would exceed `65,536` B, the host MUST compact the minimal leading prefix of terminal `Applied` records gated by `sanctuary_core::compact_applied_batch` (preserving monotonic `sequence`, `epoch`, `GoalChain`, `Reminders`, `WakeHooks`, maximum recent digest dedup window, and zero eviction of `Queued`/`Unknown`/`PendingInteractive` items; forbidden when `notification` is active). When all leading `Applied` records are compacted (`records == []` with `sequence > 0` and `notification == None`), `validate_state`/`store.read` MUST accept the snapshot and preserve monotonic `sequence`. If serialized `state.json` still exceeds `65,536` B with zero evictable `Applied` records, persistence MUST fail closed with `state_capacity_exceeded` without evicting live records or poisoning the host.
 - `HS-RSHELL-004` (`decided`): **Closed 26-Op UDS & TLS 1.3 Wire Parity (`sanctuary-transport`):** `host.sock` MUST enforce `localipc.MaxFrame = 65,536` B single-line NDJSON, strict unknown-field rejection on server inbound decoding (`#[serde(deny_unknown_fields)]`), additive-tolerant response decoding on clients, `32`-slot non-streaming RPC concurrency with immediate slot release on streaming `wait`/`attach`, `16`-slot `wait` subscriber cap with two-phase `WaitDelivery`/`WaitAck`, exact 26 `Request.Op` dispatch (`status`..`unfreeze`), default `0600` same-UID + opt-in `0660` group ACL with kernel `LOCAL_PEERCRED`/`SO_PEERCRED` + NSS group fallback + client anti-squatting `st.Uid == peerUID`, and TLS 1.3 (`rustls`, zero OpenSSL) mutual Ed25519 `authorized_keys` authentication when `access_mode == "remote"`.
 - `HS-RSHELL-005` (`decided`): **Zero FD-Leak & Nested-Safe `--detach` Daemonization:** `haligward-sanctuary start --detach` MUST:
   1. Mark every inherited file descriptor `>= 3` with `FD_CLOEXEC` before spawning the detached daemon child so zero caller pipes or sockets leak across `exec`.
@@ -924,7 +924,7 @@ All 10 theorems (`SanctuaryCore.Proofs.*`, `HS-THM-001`..`HS-THM-010`) MUST comp
 
 ### CONF-007: Thin Rust Shell, Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop Suite (SPEC-011)
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_3zmkp4p3qvopau5coebflw2oqm`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_3zmkp4p3qvopau5coebflw2oqm`)
 - **Grounded On:** `SPEC-011`
 
 # CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)

@@ -1,5 +1,5 @@
 {
-  "board_seq": 593,
+  "board_seq": 595,
   "edges": [
     {
       "kind": "supports",
@@ -263,11 +263,11 @@
       "entity_id": "ent_e3lvv3o6vfq5bhbsv347j56xmu",
       "file": "specs/SPEC-011.md",
       "key": "SPEC-011",
-      "rev_id": "rev_x5772yytupegg46oieec4va66m",
-      "rev_no": 1,
+      "rev_id": "rev_nfz4lazlwgzltaxsw3gnoyw3bi",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop",
+      "title": "SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop",
       "type": "spec"
     },
     {
@@ -374,7 +374,7 @@
       "rev_id": "rev_3zmkp4p3qvopau5coebflw2oqm",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-007: Thin Rust Shell, Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
       "type": "conformance"
     },
