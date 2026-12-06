@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	ap "github.com/relux-works/haligward-sanctuary/internal/sessiondriver"
 	"github.com/relux-works/haligward-sanctuary/internal/localipc"
 	"github.com/relux-works/haligward-sanctuary/internal/runner"
+	ap "github.com/relux-works/haligward-sanctuary/internal/sessiondriver"
 )
 
 // This driver models local metadata/dispatch only. Its declared thread/release
@@ -376,12 +376,147 @@ func TestNotificationJournalByteCapacity(t *testing.T) {
 	if len(before) != localipc.MaxFrame || len(h.state.Records) != MaxRecords-1 {
 		t.Fatal("byte-bound control did not isolate remaining count capacity")
 	}
+	oneByteOver := cloneState(h.state)
+	checkpoint := oneByteOver.Protocol.Checkpoint
+	oneByteOver.Protocol.Checkpoint = append(checkpoint[:len(checkpoint)-1], 'x', '"')
+	if n, ok := serializedStateLen(oneByteOver); !ok || n != localipc.MaxFrame+1 {
+		t.Fatalf("newline boundary fixture has size %d", n)
+	}
+	if err := h.persistLocked(oneByteOver); err != errStateCapacityExceeded {
+		t.Fatalf("accepted snapshot one byte over the limit: %v", err)
+	}
 	journalCall(t, h, q, "refused", "capacity-full")
 	if h.err != nil || !bytes.Equal(before, journalBytes(t, h)) || len(h.state.Records) != MaxRecords-1 {
 		t.Fatal("capacity rejection wrote/fenced")
 	}
 	if _, err := os.Lstat(filepath.Join(h.store.dir, "state.pending")); !os.IsNotExist(err) {
 		t.Fatal("capacity rejection began a transaction")
+	}
+}
+
+func TestCompactMixedWindowWithNotificationAndProtocolReferences(t *testing.T) {
+	for _, mode := range []string{"ordinary", "notification", "pending-action"} {
+		t.Run(mode, func(t *testing.T) {
+			h, q := journalUnit(t, mode == "notification")
+			h.state.Fence = "unknown"
+			for i, state := range []string{"applied", "unknown", "applied", "queued"} {
+				notice := Notice{ID: fmt.Sprintf("retained-%d", i), Reference: q.Binding.WorkflowReference, Prompt: strings.Repeat("x", 14*1024)}
+				record := Record{Notice: notice, Digest: digestNoticeMode(notice, h.state.Selection, WorkReference), Sequence: uint64(i + 1), State: state}
+				if state == "applied" {
+					record.NativeAccepted, record.NativeSession, record.Outcome = true, q.Binding.NativeThread, "completed"
+				}
+				h.state.Records = append(h.state.Records, record)
+			}
+			h.state.Sequence = 4
+			if mode == "notification" {
+				h.state.Notification.Attempts = []notificationIntent{{NoticeID: "retained-0", Sequence: 1}}
+			}
+			if mode == "pending-action" {
+				data := []byte("fixture")
+				h.state.Protocol.WireSequence = 1
+				h.state.Protocol.Pending = []WireAction{{Sequence: 1, Key: "fixture", InputID: "retained-0", Data: data, Digest: wireDigest(data)}}
+			}
+			if err := h.store.write(h.state); err != nil {
+				t.Fatal(err)
+			}
+			before, exists, err := h.store.read()
+			if err != nil || !exists {
+				t.Fatalf("seeded state unreadable: %v", err)
+			}
+			disk := journalBytes(t, h)
+			record, err := h.Enqueue(Notice{ID: "new", Reference: q.Binding.WorkflowReference, Prompt: strings.Repeat("x", 12*1024)})
+			if mode == "ordinary" {
+				if err != nil || record.Sequence != 5 || h.state.Sequence != 5 ||
+					len(h.state.Records) != 4 || !reflect.DeepEqual(h.state.Records[:3], before.Records[1:]) ||
+					h.state.Records[3] != record || h.state.Fence != before.Fence {
+					t.Fatalf("compaction changed the protected suffix: sequence %d, error %v", h.state.Sequence, err)
+				}
+			} else if err != errStateCapacityExceeded || h.err != nil || !reflect.DeepEqual(h.state.Records, before.Records) ||
+				h.state.Sequence != before.Sequence || h.state.Fence != before.Fence || !bytes.Equal(journalBytes(t, h), disk) {
+				t.Fatalf("protected compaction did not fail closed: %v", err)
+			}
+			if _, _, err := h.store.read(); err != nil {
+				t.Fatalf("state unreadable after compaction attempt: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompactEmptyWindowGuardsNotificationAdmission(t *testing.T) {
+	h, q := journalUnit(t, false)
+	h.state.Records = []Record{}
+	h.state.Sequence = 7
+	if err := h.store.write(h.state); err != nil {
+		t.Fatal(err)
+	}
+	before := journalBytes(t, h)
+	if err := h.installNotificationBinding(q.Binding); err != ErrNotificationUnresolved {
+		t.Fatalf("bound a journal to a compacted sequence: %v", err)
+	}
+	if !bytes.Equal(journalBytes(t, h), before) {
+		t.Fatal("refused notification binding changed disk")
+	}
+	bad := cloneState(h.state)
+	bad.Version = notificationStateVersion
+	bad.Notification = &notificationJournal{Binding: q.Binding}
+	if err := h.store.write(bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.store.read(); err == nil || err.Error() != "state_corrupt" {
+		t.Fatalf("accepted an empty notification window past sequence zero: %v", err)
+	}
+}
+
+func TestCompactQueueCapacityProtectsPendingProtocolInput(t *testing.T) {
+	h, q := journalUnit(t, false)
+	for i := 0; i < MaxRecords; i++ {
+		n := Notice{ID: fmt.Sprintf("queued-%d", i), Reference: q.Binding.WorkflowReference}
+		h.state.Records = append(h.state.Records, Record{
+			Notice: n, Digest: digestNoticeMode(n, h.state.Selection, h.state.NoticeMode), Sequence: uint64(i + 1), State: "queued",
+		})
+	}
+	first := &h.state.Records[0]
+	first.State, first.NativeAccepted, first.NativeSession, first.Outcome = "applied", true, q.Binding.NativeThread, "completed"
+	data := []byte("fixture")
+	h.state.Sequence = MaxRecords
+	h.state.Protocol.WireSequence = 1
+	h.state.Protocol.Pending = []WireAction{{Sequence: 1, Key: "fixture", InputID: first.Notice.ID, Data: data, Digest: wireDigest(data)}}
+	if err := h.store.write(h.state); err != nil {
+		t.Fatal(err)
+	}
+	before := journalBytes(t, h)
+	if _, err := h.Enqueue(Notice{ID: "excess", Reference: q.Binding.WorkflowReference}); err == nil || err.Error() != "queue_capacity_exceeded" {
+		t.Fatalf("admission removed protected input: %v", err)
+	}
+	if !bytes.Equal(before, journalBytes(t, h)) {
+		t.Fatal("count refusal changed disk")
+	}
+	if _, _, err := h.store.read(); err != nil {
+		t.Fatalf("pending input failed strict reload: %v", err)
+	}
+}
+
+func TestNotificationUrgentQueueAndRemindersPreserveBoundRecords(t *testing.T) {
+	h, q := journalUnit(t, true)
+	if _, err := h.Enqueue(Notice{ID: "first", Reference: q.Binding.WorkflowReference}); err != nil {
+		t.Fatal(err)
+	}
+	q.NoticeID = "rem-a-1-2"
+	journalCall(t, h, q, "accepted", "")
+	if _, err := h.Enqueue(Notice{ID: "third", Reference: q.Binding.WorkflowReference}); err != nil {
+		t.Fatal(err)
+	}
+	bound := h.state.Records[1]
+	urgent, err := h.Enqueue(Notice{ID: "urgent", Reference: q.Binding.WorkflowReference, Urgent: true})
+	if err != nil || urgent.Sequence != 3 || h.state.Records[0].Notice.ID != "first" || h.state.Records[3].Notice.ID != "third" {
+		t.Fatalf("urgent insertion crossed the bound prefix: %d, %v", urgent.Sequence, err)
+	}
+	reminder, err := h.enqueueCoalescedReminderNotice(Reminder{ID: "a", Prompt: "fixture", FiredCount: 2}, time.Unix(1, 0))
+	if err != nil || reminder.Sequence != 5 || h.state.Records[1] != bound {
+		t.Fatalf("reminder changed a notification-bound sequence: %d, %v", reminder.Sequence, err)
+	}
+	if _, _, err := h.store.read(); err != nil {
+		t.Fatalf("bound window failed strict reload: %v", err)
 	}
 }
 

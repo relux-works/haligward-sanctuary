@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -11,6 +12,8 @@ import (
 	"github.com/relux-works/haligward-sanctuary/internal/admission"
 	"github.com/relux-works/haligward-sanctuary/internal/localipc"
 )
+
+var errStateCapacityExceeded = errors.New("state_capacity_exceeded")
 
 type store struct {
 	dir   string
@@ -92,7 +95,7 @@ func (s *store) read() (State, bool, error) {
 	seen := make(map[string]bool)
 	var maxSequence uint64
 	for i, record := range state.Records {
-		seqOK := (i == 0 && record.Sequence >= 1) || (i > 0 && record.Sequence == maxSequence+1)
+		seqOK := record.Sequence >= 1 && (i == 0 || (maxSequence < math.MaxUint64 && record.Sequence == maxSequence+1))
 		if !validNotice(record.Notice) || seen[record.Notice.ID] || !seqOK ||
 			(record.State != "queued" && record.State != "unknown" && record.State != "applied") || record.Digest != digestNoticeMode(record.Notice, state.Selection, state.NoticeMode) {
 			return State{}, false, errors.New("state_corrupt")
@@ -100,16 +103,25 @@ func (s *store) read() (State, bool, error) {
 		seen[record.Notice.ID] = true
 		maxSequence = record.Sequence
 	}
-	if state.Sequence != maxSequence || !validProtocolState(state) {
+	if (len(state.Records) > 0 && state.Sequence != maxSequence) ||
+		(len(state.Records) == 0 && state.Sequence != 0 && (state.Records == nil || state.Notification != nil)) ||
+		!validProtocolState(state) {
 		return State{}, false, errors.New("state_corrupt")
 	}
 	return state, true, nil
 }
 
-func (s *store) write(state State) error {
+// serializedStateLen includes the snapshot's final newline.
+func serializedStateLen(state State) (int, bool) {
 	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil || len(data) > localipc.MaxFrame {
-		return errors.New("state_capacity_exceeded")
+	return len(data) + 1, err == nil
+}
+
+func (s *store) write(state State) error {
+	state.ProgramStatus = nil
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil || len(data)+1 > localipc.MaxFrame {
+		return errStateCapacityExceeded
 	}
 	// A crash before commit leaves this marker. Do not interpret a complete
 	// but uncommitted snapshot as permission to resume queued effects.

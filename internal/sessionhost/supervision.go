@@ -81,6 +81,8 @@ func (h *Host) SetGoal(spec goal.Spec) (goal.Status, error) {
 }
 
 func (h *Host) SetGoalWithAuth(spec goal.Spec, isSelf bool) (goal.Status, error) {
+	h.goalMu.Lock()
+	defer h.goalMu.Unlock()
 	h.mu.Lock()
 	if h.ctx.Err() != nil || h.err != nil {
 		h.mu.Unlock()
@@ -95,6 +97,7 @@ func (h *Host) SetGoalWithAuth(spec goal.Spec, isSelf bool) (goal.Status, error)
 		return goal.Status{}, ErrAccessLocked
 	}
 	spec.SelfGoal = isSelf || spec.SelfGoal
+	prior := h.goalCtrl.Snapshot()
 	st, err := h.goalCtrl.Set(spec)
 	if err != nil {
 		h.mu.Unlock()
@@ -103,7 +106,10 @@ func (h *Host) SetGoalWithAuth(spec goal.Spec, isSelf bool) (goal.Status, error)
 	next := cloneState(h.state)
 	stCopy := st
 	next.Goal = &stCopy
-	if err := h.persistLocked(next); err != nil {
+	if err := h.persistAdmissionLocked(next); err != nil {
+		if errors.Is(err, errStateCapacityExceeded) {
+			h.goalCtrl.Restore(prior)
+		}
 		h.mu.Unlock()
 		return goal.Status{}, err
 	}
@@ -117,6 +123,8 @@ func (h *Host) ClearGoal() (goal.Status, error) {
 }
 
 func (h *Host) ClearGoalWithAuth(isSelf bool) (goal.Status, error) {
+	h.goalMu.Lock()
+	defer h.goalMu.Unlock()
 	h.mu.Lock()
 	if h.ctx.Err() != nil || h.err != nil {
 		h.mu.Unlock()
@@ -142,6 +150,8 @@ func (h *Host) AdvanceGoal(ctx context.Context) (goal.Status, error) {
 }
 
 func (h *Host) AdvanceGoalWithAuth(ctx context.Context, isSelf bool) (goal.Status, error) {
+	h.goalMu.Lock()
+	defer h.goalMu.Unlock()
 	h.mu.Lock()
 	if h.ctx.Err() != nil || h.err != nil {
 		h.mu.Unlock()
@@ -154,18 +164,23 @@ func (h *Host) AdvanceGoalWithAuth(ctx context.Context, isSelf bool) (goal.Statu
 	workDir := h.cfg.Workspace
 	h.mu.Unlock()
 
+	prior := h.goalCtrl.Snapshot()
 	prompt, shouldNudge, st, err := h.goalCtrl.Advance(ctx, workDir)
 	if err != nil {
 		return st, err
 	}
 	h.mu.Lock()
-	if h.ctx.Err() == nil && h.err == nil {
-		next := cloneState(h.state)
-		stCopy := st
-		next.Goal = &stCopy
-		_ = h.persistLocked(next)
+	next := h.state
+	next.Goal = &st
+	err = h.persistLocked(next)
+	if errors.Is(err, errStateCapacityExceeded) {
+		h.goalCtrl.Restore(prior)
+		st = prior
 	}
 	h.mu.Unlock()
+	if err != nil {
+		return st, err
+	}
 
 	if shouldNudge && prompt != "" {
 		nudgeID := fmt.Sprintf("%s-step-%d", st.Spec.ID, st.CurrentIndex+1)
@@ -175,6 +190,8 @@ func (h *Host) AdvanceGoalWithAuth(ctx context.Context, isSelf bool) (goal.Statu
 }
 
 func (h *Host) GoalStatus() goal.Status {
+	h.goalMu.Lock()
+	defer h.goalMu.Unlock()
 	if h.goalCtrl == nil {
 		return goal.Status{State: goal.StatusInactive}
 	}
@@ -232,19 +249,21 @@ func (h *Host) StepGoal(ctx context.Context) (bool, goal.Status, error) {
 		}
 	}
 
-	cur := h.goalCtrl.Snapshot()
-	if cur.State != goal.StatusActive || !goalEnabled {
+	h.goalMu.Lock()
+	prior := h.goalCtrl.Snapshot()
+	if prior.State != goal.StatusActive || !goalEnabled {
+		h.goalMu.Unlock()
 		if hasHooks && idle {
 			bg := h.goalCtrl.AddBackgroundTask(0) + goal.CountDescendantProcesses(pid)
 			if bg == 0 {
 				h.FireWakeHooks(ctx, WakeEventQuiescent, fmt.Sprintf("quiescent-seq-%d", seq), "idle_no_bg")
 			}
 		}
-		return false, cur, nil
+		return false, prior, nil
 	}
 
-	prevState := cur.State
-	prevIdx := cur.CurrentIndex
+	prevState := prior.State
+	prevIdx := prior.CurrentIndex
 	prompt, shouldNudge, st := h.goalCtrl.Step(ctx, goal.Observation{
 		InputIdle: idle,
 		RunnerPID: pid,
@@ -253,14 +272,19 @@ func (h *Host) StepGoal(ctx context.Context) (bool, goal.Status, error) {
 	})
 
 	h.mu.Lock()
-	if h.ctx.Err() == nil && h.err == nil {
-		next := cloneState(h.state)
-		stCopy := st
-		next.Goal = &stCopy
-		next.BackgroundWork = st.ActiveBackgroundWork
-		_ = h.persistLocked(next)
+	next := h.state
+	next.Goal = &st
+	next.BackgroundWork = st.ActiveBackgroundWork
+	err := h.persistLocked(next)
+	if errors.Is(err, errStateCapacityExceeded) {
+		h.goalCtrl.Restore(prior)
+		st = prior
 	}
 	h.mu.Unlock()
+	h.goalMu.Unlock()
+	if err != nil {
+		return false, st, err
+	}
 
 	if hasHooks {
 		if (st.State == goal.StatusCompleted || st.State == goal.StatusSatisfied) && prevState != st.State {
@@ -590,7 +614,7 @@ func (h *Host) evaluateUnstuck(window, screen string, onlyModal, allowInject boo
 func (h *Host) dispatchUnstuck(ctx context.Context, res unstuck.MatchResult, interactiveActive bool, backend InteractiveBackend, sessID string, counters unstuckCounters) bool {
 	switch {
 	case interactiveActive && res.Action != unstuck.ActionKeys:
-		return h.enqueueUnstuckInteractive(ctx, res.RuleID, strings.TrimSuffix(res.Payload, "\n"), counters)
+		return h.enqueueUnstuckInteractive(ctx, res.RuleID, strings.TrimSuffix(res.Payload, "\n"), counters) == nil
 	case !h.unstuckAdmitted(counters):
 		return false
 	case interactiveActive:
@@ -608,20 +632,20 @@ func (h *Host) dispatchUnstuck(ctx context.Context, res unstuck.MatchResult, int
 
 // enqueueUnstuckInteractive queues an unstuck text/continue prompt bound to
 // the observation counters (HS-WAKE-009) and attempts a flush. It is refused
-// (false) unless unstuckAdmittedLocked still holds under h.mu. A queued copy
+// unless unstuckAdmittedLocked still holds under h.mu. A queued copy
 // from an older observation of the same rule is replaced; a prompt already
 // queued by another source is kept (dedupe).
-func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt string, counters unstuckCounters) bool {
+func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt string, counters unstuckCounters) error {
 	prompt = strings.TrimSpace(prompt)
 	source := unstuckSourcePrefix + ruleID
 	h.mu.Lock()
 	if !h.unstuckAdmittedLocked(counters) {
 		h.mu.Unlock()
-		return false
+		return errors.New("unstuck_observation_stale")
 	}
 	if prompt == "" {
 		h.mu.Unlock()
-		return true
+		return nil
 	}
 	next := cloneState(h.state)
 	q := make([]InteractiveQueueItem, 0, len(next.PendingInteractive)+1)
@@ -633,8 +657,11 @@ func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt str
 		dup = dup || it.Prompt == prompt
 		q = append(q, it)
 	}
-	if h.unstuckBindings == nil {
-		h.unstuckBindings = make(map[string]unstuckBinding)
+	bindings := make(map[string]unstuckBinding, len(h.unstuckBindings)+1)
+	for _, it := range q {
+		if binding, ok := h.unstuckBindings[it.ID]; ok {
+			bindings[it.ID] = binding
+		}
 	}
 	if !dup {
 		item := InteractiveQueueItem{
@@ -644,29 +671,23 @@ func (h *Host) enqueueUnstuckInteractive(ctx context.Context, ruleID, prompt str
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		}
 		q = append(q, item)
-		h.unstuckBindings[item.ID] = unstuckBinding{ruleID: ruleID, counters: counters}
-	}
-	live := make(map[string]struct{}, len(q))
-	for _, it := range q {
-		live[it.ID] = struct{}{}
-	}
-	for id := range h.unstuckBindings {
-		if _, ok := live[id]; !ok {
-			delete(h.unstuckBindings, id)
-		}
+		bindings[item.ID] = unstuckBinding{ruleID: ruleID, counters: counters}
 	}
 	if len(q) == 0 {
 		q = nil
 	}
 	next.PendingInteractive = q
-	err := h.persistLocked(next)
+	err := h.persistAdmissionLocked(next)
+	if err == nil {
+		h.unstuckBindings = bindings
+	}
 	h.mu.Unlock()
 	if err != nil {
-		return true
+		return err
 	}
 	h.notifyWaiters()
 	_, _ = h.FlushInteractiveQueue(ctx)
-	return true
+	return nil
 }
 
 // dropStaleUnstuckItems removes every queued "unstuck:*" item that no longer

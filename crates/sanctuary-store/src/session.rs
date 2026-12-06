@@ -420,6 +420,15 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
                 || !keys.insert(&action.key)
                 || action.data.is_empty()
                 || action.digest != hex::encode(Sha256::digest(&*action.data))
+                || (!action.input_id.is_empty()
+                    && !state.records.iter().any(|record| {
+                        record.notice.id == action.input_id
+                            && matches!(
+                                record.state,
+                                sanctuary_wire::WireRecordState::Unknown
+                                    | sanctuary_wire::WireRecordState::Applied
+                            )
+                    }))
             {
                 return Err(StoreError::StateCorrupt);
             }
@@ -447,10 +456,19 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
         }
         previous = record.sequence;
     }
-    if state.sequence != previous {
+    if (!state.records.is_empty() && state.sequence != previous)
+        || (state.records.is_empty()
+            && state.sequence != 0
+            && (state.records.0.is_none() || state.notification.is_some()))
+    {
         return Err(StoreError::StateCorrupt);
     }
     Ok(())
+}
+
+/// Size of the Go-compatible snapshot on disk, including its final newline.
+pub fn serialized_state_len(state: &State) -> Option<usize> {
+    to_go_json_pretty(state).ok().map(|s| s.len() + 1)
 }
 
 // Opaque admission evidence is retained verbatim; reject incomplete structural envelopes.

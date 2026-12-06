@@ -19,14 +19,14 @@ use sanctuary_core::{
     MailboxState, QuiescenceProbe, ReminderDecision, ReminderState, SessionGuardState,
     WakeDecision, WakeHookState,
 };
-use sanctuary_store::{SessionStore, StoreError};
+use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep,
-    InteractiveQueueItem, MAX_RECORDS, ModelSwitchControl, Notice, Record, Reminder, Request,
-    RunnerRequest, RunnerResponse, Selection, State, UnstuckEvent, WaitDelivery, WakeEvent,
-    WakeHook, WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
-    WireInteractiveBackend, WireMode, WireRecordState, digest_notice_mode, validate_notice,
-    validate_selection,
+    InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice, Record,
+    Reminder, Request, RunnerRequest, RunnerResponse, Selection, State, UnstuckEvent, WaitDelivery,
+    WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState, WireGoalStepState,
+    WireInputState, WireInteractiveBackend, WireMode, WireRecordState, digest_notice_mode,
+    validate_notice, validate_selection,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 /// Bounded Tier-2 queue so `state.json` can never exceed its 64 KiB ceiling.
 pub(crate) const MAX_PENDING_ITEMS: usize = 64;
 pub(crate) const MAX_PENDING_BYTES: usize = 32 * 1024;
+const MAX_ADMISSION_STATE_BYTES: usize = MAX_FRAME_BYTES - 4096;
 const MAX_UNSTUCK_EVENTS: usize = 16;
 const MAX_HOOKS: usize = 64;
 const MAX_REMINDERS: usize = 64;
@@ -200,6 +201,7 @@ struct UnstuckBaseline {
 const UNSTUCK_QUIET_MIN: Duration = Duration::from_millis(750);
 
 /// Observation a queued `unstuck:*` interactive item was derived from.
+#[derive(Clone)]
 struct UnstuckBinding {
     rule_id: String,
     workload_epoch: u64,
@@ -324,7 +326,14 @@ pub(crate) fn mailbox_of(s: &State) -> MailboxState {
     let leading = s
         .records
         .iter()
-        .take_while(|r| r.state == WireRecordState::Applied)
+        .take_while(|r| {
+            r.state == WireRecordState::Applied
+                && !s.protocol.as_ref().is_some_and(|p| {
+                    p.pending
+                        .iter()
+                        .any(|action| !action.input_id.is_empty() && action.input_id == r.notice.id)
+                })
+        })
         .count();
     MailboxState {
         sequence: s.sequence,
@@ -333,6 +342,47 @@ pub(crate) fn mailbox_of(s: &State) -> MailboxState {
         max_records: u32::try_from(MAX_RECORDS).unwrap_or(32),
         notification_active: s.notification.is_some(),
     }
+}
+
+fn compact_applied_to_fit(state: &mut State) -> bool {
+    if fits_admission_budget(state) {
+        return true;
+    }
+    let mailbox = mailbox_of(state);
+    if mailbox.notification_active || mailbox.applied_count == 0 {
+        return false;
+    }
+    let mut candidate = state.clone();
+    let mut fits_after_drop = |drop: u32| {
+        candidate.records = state.records[drop as usize..].to_vec().into();
+        fits_admission_budget(&candidate)
+    };
+    let mut high = mailbox.applied_count;
+    let mut low = 1;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if fits_after_drop(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    if core::compact_applied_batch(mailbox, low).is_err() {
+        return false;
+    }
+    state.records.make_mut().drain(..low as usize);
+    fits_admission_budget(state)
+}
+
+fn fits_admission_budget(state: &State) -> bool {
+    serialized_state_len(state).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitKind {
+    Mandatory,
+    Admission,
+    Startup,
 }
 
 fn unknown_in_flight(s: &State) -> u32 {
@@ -625,12 +675,35 @@ impl Host {
         lock(&self.interactive).is_some()
     }
 
-    /// Applies `f` to a copy of the state and persists it before publishing.
-    /// A refused transition (or capacity refusal) leaves memory and disk
-    /// unchanged; an I/O failure poisons the host (fail closed).
+    /// Applies `f` to a copy of the durable state and publishes it after the
+    /// store write succeeds. An uncertain write poisons the host.
     pub(crate) fn commit<T>(
         &self,
         f: impl FnOnce(&mut Inner, &mut State) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        self.commit_transition(CommitKind::Mandatory, f, |_, _| {})
+    }
+
+    fn commit_admission<T>(
+        &self,
+        f: impl FnOnce(&Inner, &mut State) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        self.commit_admission_then(f, |_, _| {})
+    }
+
+    fn commit_admission_then<T>(
+        &self,
+        f: impl FnOnce(&Inner, &mut State) -> Result<T, TransportError>,
+        publish: impl FnOnce(&mut Inner, &T),
+    ) -> Result<T, TransportError> {
+        self.commit_transition(CommitKind::Admission, |inner, next| f(inner, next), publish)
+    }
+
+    fn commit_transition<T>(
+        &self,
+        kind: CommitKind,
+        f: impl FnOnce(&mut Inner, &mut State) -> Result<T, TransportError>,
+        publish: impl FnOnce(&mut Inner, &T),
     ) -> Result<T, TransportError> {
         let mut inner = self.lock();
         if inner.poisoned {
@@ -638,10 +711,14 @@ impl Host {
         }
         let mut next = inner.state.clone();
         let out = f(&mut inner, &mut next)?;
-        if next != inner.state {
+        if kind == CommitKind::Startup || next != inner.state {
             next.wait_subscribers = 0;
             next.background_work = 0;
             next.program_status = None;
+            let fits = compact_applied_to_fit(&mut next);
+            if kind == CommitKind::Admission && !fits {
+                return Err(StoreError::StateCapacityExceeded.into());
+            }
             let store = lock(&self.store);
             let Some(store) = store.as_ref() else {
                 return Err(coded("host_unavailable"));
@@ -656,9 +733,19 @@ impl Host {
                     inner.poisoned = true;
                     return Err(e.into());
                 }
+                Err(e @ StoreError::StateCapacityExceeded)
+                    if (next.stop_requested && !inner.state.stop_requested)
+                        || (next.security_stopped && !inner.state.security_stopped)
+                        || (next.fence == Some(WireFence::Unknown)
+                            && inner.state.fence != Some(WireFence::Unknown)) =>
+                {
+                    inner.poisoned = true;
+                    return Err(e.into());
+                }
                 Err(e) => return Err(e.into()),
             }
         }
+        publish(&mut inner, &out);
         Ok(out)
     }
 
@@ -794,6 +881,10 @@ impl Host {
     /// Starts the runner (headless) or interactive backend, claims the
     /// runner at the new epoch, reconciles input/fence and persists.
     pub(crate) async fn start(&self) -> Result<(), TransportError> {
+        // Persist the incremented epoch before claiming any surviving runner
+        // so a crash between claim and startup reconciliation cannot leave the
+        // runner one epoch ahead of disk (Go `Open` parity).
+        self.commit_transition(CommitKind::Startup, |_, _| Ok(()), |_, _| {})?;
         let mode = self.lock().state.mode.unwrap_or_default();
         let mut healthy = true;
         if mode == WireMode::Interactive {
@@ -803,36 +894,46 @@ impl Host {
         }
         let explicit_input = self.cfg.input_state;
         let supervisor_hook = self.supervisor_hook();
-        let startup_unknown = self.commit(|_, s| {
-            let mut g = guard_of(s);
-            let in_flight = unknown_in_flight(s);
-            if in_flight > 0 {
-                g = core::mark_fence_unknown(g);
-            } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
-                g = next;
-            }
-            if let Ok(next) = core::reconcile_input_state(g, healthy, in_flight) {
-                g = next;
-            }
-            if let Some(target) = explicit_input {
-                if target == WireInputState::SecurityStop {
-                    g = core::trigger_security_stop(g);
-                } else {
-                    g = core::set_input_state(g, target.into()).map_err(core_err)?;
+        let startup_unknown = self.commit_transition(
+            CommitKind::Startup,
+            |_, s| {
+                let mut g = guard_of(s);
+                let in_flight = unknown_in_flight(s);
+                if in_flight > 0 {
+                    g = core::mark_fence_unknown(g);
+                } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
+                    g = next;
                 }
-            }
-            apply_guard(s, g);
-            if let Some(hook) = supervisor_hook
-                && !s.wake_hooks.iter().any(|h| h.id == hook.id) {
+                if let Ok(next) = core::reconcile_input_state(g, healthy, in_flight) {
+                    g = next;
+                }
+                if let Some(target) = explicit_input {
+                    if target == WireInputState::SecurityStop {
+                        g = core::trigger_security_stop(g);
+                    } else {
+                        g = core::set_input_state(g, target.into()).map_err(core_err)?;
+                    }
+                }
+                apply_guard(s, g);
+                if let Some(hook) = supervisor_hook
+                    && !s.wake_hooks.iter().any(|h| h.id == hook.id)
+                {
                     s.wake_hooks.make_mut().push(hook);
                 }
-            let queued = s
-                .records
-                .iter()
-                .filter(|r| r.state == WireRecordState::Queued)
-                .count();
-            Ok((s.fence == Some(WireFence::Unknown), s.epoch, in_flight, queued))
-        })?;
+                let queued = s
+                    .records
+                    .iter()
+                    .filter(|r| r.state == WireRecordState::Queued)
+                    .count();
+                Ok((
+                    s.fence == Some(WireFence::Unknown),
+                    s.epoch,
+                    in_flight,
+                    queued,
+                ))
+            },
+            |_, _| {},
+        )?;
         let selection = self.lock().state.selection.clone();
         let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
         if startup_unknown.0 {
@@ -1061,7 +1162,7 @@ impl Host {
     fn enqueue_record(&self, notice: Notice) -> Result<Record, TransportError> {
         validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
         let adapter = self.cfg.adapter.clone();
-        self.commit(|_, s| {
+        self.commit_admission(|_, s| {
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
             if let Some(existing) = s.records.iter().find(|r| r.notice.id == notice.id) {
@@ -1498,15 +1599,17 @@ impl Host {
             created_at: util::now_rfc3339(),
             urgent,
         };
-        self.commit(|_, s| {
+        self.commit_admission(|_, s| {
             let q = s.pending_interactive.make_mut();
             let is_reminder = source.starts_with("reminder:");
-            let existing = q.iter().position(|e| {
-                (is_reminder && e.source == source) || e.prompt == prompt
-            });
+            let existing = q
+                .iter()
+                .position(|e| (is_reminder && e.source == source) || e.prompt == prompt);
             let mut item = item;
+            let mut normal_index = q.len();
             if let Some(idx) = existing {
                 let prior = q.remove(idx);
+                normal_index = idx;
                 item.urgent |= prior.urgent;
                 if !is_reminder || prior.source != source {
                     // Identical prompt: keep the queued copy (dedupe).
@@ -1515,17 +1618,13 @@ impl Host {
                         ..prior
                     };
                 }
-                if !item.urgent {
-                    q.insert(idx.min(q.len()), item);
-                    return Ok(());
-                }
             }
-            if item.urgent {
-                let at = q.iter().take_while(|e| e.urgent).count();
-                q.insert(at, item);
+            let index = if item.urgent {
+                q.iter().take_while(|e| e.urgent).count()
             } else {
-                q.push(item);
-            }
+                normal_index
+            };
+            q.insert(index, item);
             let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
             if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                 return Err(coded("queue_capacity_exceeded"));
@@ -1560,31 +1659,47 @@ impl Host {
             created_at: util::now_rfc3339(),
             urgent: false,
         };
-        self.commit(|inner, s| {
-            if !inner.unstuck_admitted(counters) {
-                return Err(coded("unstuck_observation_stale"));
-            }
-            let q = s.pending_interactive.make_mut();
-            q.retain(|e| e.source != source);
-            if !q.iter().any(|e| e.prompt == item.prompt) {
-                q.push(item.clone());
-                let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
-                if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
-                    return Err(coded("queue_capacity_exceeded"));
+        self.commit_admission_then(
+            |inner, s| {
+                if !inner.unstuck_admitted(counters) {
+                    return Err(coded("unstuck_observation_stale"));
                 }
-                inner.unstuck_bindings.insert(
-                    item.id.clone(),
-                    UnstuckBinding {
-                        rule_id: rule_id.to_owned(),
-                        workload_epoch: counters.workload_epoch,
-                        attach_input_seq: counters.attach_input_seq,
-                    },
-                );
-            }
-            let live: HashSet<&str> = q.iter().map(|e| e.id.as_str()).collect();
-            inner.unstuck_bindings.retain(|id, _| live.contains(id.as_str()));
-            Ok(())
-        })?;
+                let q = s.pending_interactive.make_mut();
+                q.retain(|e| e.source != source);
+                let binding = if !q.iter().any(|e| e.prompt == item.prompt) {
+                    q.push(item.clone());
+                    let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                    if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                        return Err(coded("queue_capacity_exceeded"));
+                    }
+                    Some((
+                        item.id.clone(),
+                        UnstuckBinding {
+                            rule_id: rule_id.to_owned(),
+                            workload_epoch: counters.workload_epoch,
+                            attach_input_seq: counters.attach_input_seq,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                Ok(binding)
+            },
+            |inner, binding| {
+                if let Some((id, binding)) = binding {
+                    inner.unstuck_bindings.insert(id.clone(), binding.clone());
+                }
+                let live: HashSet<&str> = inner
+                    .state
+                    .pending_interactive
+                    .iter()
+                    .map(|e| e.id.as_str())
+                    .collect();
+                inner
+                    .unstuck_bindings
+                    .retain(|id, _| live.contains(id.as_str()));
+            },
+        )?;
         self.notify_waiters();
         self.wake.notify_one();
         Ok(())
@@ -1629,11 +1744,18 @@ impl Host {
         if stale.is_empty() {
             return items;
         }
-        let _ = self.commit(|inner, s| {
-            s.pending_interactive.make_mut().retain(|i| !stale.contains(&i.id));
-            inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
-            Ok(())
-        });
+        let _ = self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                s.pending_interactive
+                    .make_mut()
+                    .retain(|i| !stale.contains(&i.id));
+                Ok(())
+            },
+            |inner, _| {
+                inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
+            },
+        );
         items.into_iter().filter(|i| !stale.contains(&i.id)).collect()
     }
 
@@ -1994,12 +2116,16 @@ impl Host {
             return Err(coded("goal_chain_disabled"));
         }
         let status = build_goal(goal, is_self)?;
-        self.commit(|inner, s| {
-            inner.check_result = None;
-            inner.last_nudge = None;
-            s.goal = Some(status.clone());
-            Ok(())
-        })?;
+        self.commit_admission_then(
+            |_, s| {
+                s.goal = Some(status);
+                Ok(())
+            },
+            |inner, ()| {
+                inner.check_result = None;
+                inner.last_nudge = None;
+            },
+        )?;
         self.wake.notify_one();
         Ok(())
     }
@@ -2185,18 +2311,22 @@ impl Host {
         hook.last_fired_at = String::new();
         hook.last_trigger_key = String::new();
         hook.last_delivery_error = String::new();
-        self.commit(|inner, s| {
-            let hooks = s.wake_hooks.make_mut();
-            hooks.retain(|h| h.id != hook.id);
-            if hooks.len() >= MAX_HOOKS {
-                return Err(coded("queue_capacity_exceeded"));
-            }
-            inner.hook_gen_next = inner.hook_gen_next.saturating_add(1);
-            let generation = inner.hook_gen_next;
-            inner.hook_gen.insert(hook.id.clone(), generation);
-            hooks.push(hook);
-            Ok(())
-        })
+        let id = hook.id.clone();
+        self.commit_admission_then(
+            |_, s| {
+                let hooks = s.wake_hooks.make_mut();
+                hooks.retain(|h| h.id != hook.id);
+                if hooks.len() >= MAX_HOOKS {
+                    return Err(coded("queue_capacity_exceeded"));
+                }
+                hooks.push(hook);
+                Ok(())
+            },
+            |inner, ()| {
+                inner.hook_gen_next = inner.hook_gen_next.saturating_add(1);
+                inner.hook_gen.insert(id, inner.hook_gen_next);
+            },
+        )
     }
 
     pub(crate) fn op_hook_remove(&self, id: &str) -> Result<(), TransportError> {
@@ -2257,7 +2387,7 @@ impl Host {
             let armed = core::arm_reminder(rs, util::now_ms()).map_err(core_err)?;
             r.next_fire_at = util::rfc3339_from_ms(armed.next_fire_ms);
         }
-        self.commit(|_, s| {
+        self.commit_admission(|_, s| {
             let list = s.reminders.make_mut();
             list.retain(|x| x.id != r.id);
             if list.len() >= MAX_REMINDERS {
@@ -2634,10 +2764,15 @@ impl Host {
         self.lock().reminders_inflight.remove(&r.id);
     }
 
-    /// Headless latest-wins coalescing: a still-queued `rem-<id>-*` record is
+    /// Headless latest-wins coalescing: a still-queued `rem-<id>-<count>-<time>` record is
     /// replaced in place (keeping its sequence); otherwise a new record.
     fn enqueue_reminder_record(&self, r: &Reminder, now: u64) -> Result<(), TransportError> {
-        let id = format!("rem-{}-{}-{}", r.id, r.fired_count, u128::from(now) * 1_000_000);
+        let id = format!(
+            "rem-{}-{}-{}",
+            r.id,
+            r.fired_count,
+            u128::from(now) * 1_000_000
+        );
         let notice = Notice {
             id: id.clone(),
             reference: id,
@@ -2647,19 +2782,31 @@ impl Host {
         validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
         let prefix = format!("rem-{}-", r.id);
         let adapter = self.cfg.adapter.clone();
-        let replaced = self.commit(|_, s| {
+        let replaced = self.commit_admission(|_, s| {
+            if s.notification.is_some() {
+                return Ok(false);
+            }
+            let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            let Some(index) = s.records.iter().position(|record| {
+                record.state == WireRecordState::Queued
+                    && record
+                        .notice
+                        .id
+                        .strip_prefix(&prefix)
+                        .and_then(|suffix| suffix.split_once('-'))
+                        .is_some_and(|(count, timestamp)| digits(count) && digits(timestamp))
+            }) else {
+                return Ok(false);
+            };
+            let guard = guard_of(s);
+            core::check_not_stop_requested(guard).map_err(core_err)?;
+            core::check_not_security_stopped(guard).map_err(core_err)?;
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
-            let records = s.records.make_mut();
-            if let Some(rec) = records
-                .iter_mut()
-                .find(|x| x.state == WireRecordState::Queued && x.notice.id.starts_with(&prefix))
-            {
-                rec.notice = notice.clone();
-                rec.digest = digest;
-                return Ok(true);
-            }
-            Ok(false)
+            let record = &mut s.records[index];
+            record.notice = notice.clone();
+            record.digest = digest;
+            Ok(true)
         })?;
         if replaced {
             self.wake.notify_one();
@@ -3591,6 +3738,163 @@ fn step_prompt(goal: &GoalStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_headroom_allows_delivery_status_and_unchanged_restarts() -> TestResult {
+        use crate::{ipc, server};
+        use sanctuary_wire::{Osc7501State, ProgramStatus, Response};
+        use std::os::unix::fs::DirBuilderExt;
+        use tokio::{io::BufReader, sync::Semaphore};
+
+        let home = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(home.path(), "headroom")?;
+        cfg.input_state = Some(WireInputState::Idle);
+        cfg.spawn_runner = false;
+        for dir in [&cfg.state_dir, &cfg.runner_socket]
+            .into_iter()
+            .filter_map(|p| p.parent())
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let runner = RunnerServer::start(RunnerConfig {
+            socket: cfg.runner_socket.clone(),
+            execution: cfg.execution.clone(),
+            plan: None,
+            io_timeout: cfg.io_timeout,
+            stop_signal: cfg.stop_signal.clone(),
+        })
+        .await?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg.clone(), store, None)?;
+        host.start().await?;
+        host.op_fence(false).await?;
+        for (id, n) in [("first", 1), ("second", 29_000)] {
+            host.enqueue_record(Notice {
+                id: id.into(),
+                prompt: "x".repeat(n),
+                ..Notice::default()
+            })?;
+        }
+        let mut candidate = host.snapshot();
+        let mut last = Record {
+            notice: Notice {
+                id: "third".into(),
+                prompt: "x".into(),
+                ..Notice::default()
+            },
+            sequence: 3,
+            state: WireRecordState::Queued,
+            ..Record::default()
+        };
+        last.digest =
+            digest_notice_mode(&candidate.notice_mode, &last.notice, &candidate.selection);
+        candidate.sequence = 3;
+        candidate.records.make_mut().push(last.clone());
+        let size = serialized_state_len(&candidate).ok_or("state could not be serialized")?;
+        last.notice.prompt = "x".repeat(1 + MAX_ADMISSION_STATE_BYTES - size);
+        host.enqueue_record(last.notice)?;
+        let path = cfg.state_dir.join("state.json");
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            MAX_ADMISSION_STATE_BYTES as u64
+        );
+        assert!(
+            host.snapshot()
+                .records
+                .iter()
+                .all(|r| r.state == WireRecordState::Queued)
+        );
+        let err = host
+            .enqueue_record(Notice {
+                id: "excess".into(),
+                prompt: "x".into(),
+                ..Notice::default()
+            })
+            .err()
+            .ok_or("admission above the byte limit succeeded")?;
+        assert_eq!(err.code(), "state_capacity_exceeded");
+
+        let msg = "x".repeat(sanctuary_wire::osc7501::MAX_MSG_BYTES);
+        host.lock().program_status = Some(ProgramStatus {
+            state: Osc7501State::Working,
+            msg: msg.clone(),
+            ..ProgramStatus::default()
+        });
+        let status = async || -> Result<Response, Box<dyn std::error::Error>> {
+            let (client, peer) = tokio::net::UnixStream::pair()?;
+            let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
+            let task = tokio::spawn(server::handle(host.clone(), Box::new(peer), permit));
+            let mut wire = BufReader::new(client);
+            ipc::write_frame(
+                wire.get_mut(),
+                &Request {
+                    op: "status".into(),
+                    ..Request::default()
+                },
+            )
+            .await?;
+            let frame = ipc::read_frame(&mut wire)
+                .await?
+                .ok_or("missing status frame")?;
+            task.await?;
+            Ok(ipc::decode(&frame)?)
+        };
+        let held = status().await?;
+        assert_eq!(held.code, "ok");
+        assert_eq!(
+            held.state
+                .program_status
+                .ok_or("missing program status")?
+                .msg,
+            msg
+        );
+
+        host.op_fence(true).await?;
+        assert_eq!(host.snapshot().fence, Some(WireFence::Open));
+        assert!(host.deliver_one().await?);
+        assert!(host.deliver_one().await?);
+        let delivered = status().await?;
+        assert_eq!(delivered.code, "ok");
+        assert_eq!(
+            delivered
+                .state
+                .program_status
+                .ok_or("missing program status")?
+                .msg,
+            msg
+        );
+        assert!(
+            delivered
+                .state
+                .records
+                .iter()
+                .any(|r| r.notice.id == "second" && r.state == WireRecordState::Applied)
+        );
+        host.close().await;
+
+        for epoch in delivered.state.epoch..delivered.state.epoch + 2 {
+            let store = SessionStore::open(&cfg.state_dir)?;
+            let prior = store.read()?.ok_or("missing prior state")?;
+            assert_eq!(prior.epoch, epoch);
+            assert!(prior.program_status.is_none());
+            let host = Host::new(cfg.clone(), store, Some(prior.clone()))?;
+            host.start().await?;
+            host.close().await;
+            let persisted = SessionStore::open(&cfg.state_dir)?.read()?;
+            assert_eq!(
+                persisted,
+                Some(State {
+                    epoch: epoch + 1,
+                    ..prior
+                })
+            );
+        }
+        runner.shutdown().await;
+        Ok(())
+    }
 
     // Claim (HS-WAKE-009): only the classifier's own verdicts are scanned:
     // `modal_menu` / `no_prompt_found` as the modal tail in modal-only mode

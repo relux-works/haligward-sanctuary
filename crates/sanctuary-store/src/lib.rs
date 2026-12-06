@@ -11,4 +11,6 @@ mod session;
 pub use config::*;
 pub use error::StoreError;
 pub use paths::*;
-pub use session::{HostLockGuard, SessionStore, is_lock_held, resolve_home_dir, validate_state};
+pub use session::{
+    HostLockGuard, SessionStore, is_lock_held, resolve_home_dir, serialized_state_len, validate_state,
+};

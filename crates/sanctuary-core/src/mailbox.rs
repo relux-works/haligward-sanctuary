@@ -95,6 +95,24 @@ pub fn compact_one_applied(state: MailboxState) -> Result<MailboxState, CoreErro
     })
 }
 
+/// Evicts a batch of applied records while preserving the sequence and pending count.
+pub fn compact_applied_batch(state: MailboxState, drop: u32) -> Result<MailboxState, CoreError> {
+    check_mailbox_consistent(state)?;
+    if drop == 0 {
+        return Ok(state);
+    }
+    if state.notification_active || drop > state.applied_count {
+        return Err(CoreError::QueueCapacityExceeded);
+    }
+    Ok(MailboxState {
+        sequence: state.sequence,
+        record_count: state.record_count - drop,
+        applied_count: state.applied_count - drop,
+        max_records: state.max_records,
+        notification_active: state.notification_active,
+    })
+}
+
 /// Makes room for one new record: no-op below the bound, otherwise evicts one `Applied` record.
 pub fn make_room(state: MailboxState) -> Result<RoomOutcome, CoreError> {
     if state.record_count < state.max_records {

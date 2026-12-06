@@ -67,7 +67,7 @@ fn rank(m: AccessMode) -> u8 {
 enum MailOp {
     Enqueue,
     MarkApplied,
-    Compact,
+    Compact(u32),
     ToggleNotification,
 }
 
@@ -75,7 +75,7 @@ fn mail_op_s() -> impl Strategy<Value = MailOp> {
     prop_oneof![
         4 => Just(MailOp::Enqueue),
         3 => Just(MailOp::MarkApplied),
-        1 => Just(MailOp::Compact),
+        2 => (0u32..7).prop_map(MailOp::Compact),
         1 => Just(MailOp::ToggleNotification),
     ]
 }
@@ -203,13 +203,40 @@ proptest! {
                 } else {
                     prop_assert_eq!(before.applied_count, before.record_count);
                 },
-                MailOp::Compact => if let Ok(n) = compact_one_applied(s) { s = n },
+                MailOp::Compact(drop) => match compact_applied_batch(s, drop) {
+                    Ok(n) => {
+                        prop_assert!(drop == 0 || (!before.notification_active && drop <= before.applied_count));
+                        prop_assert_eq!(n.record_count + drop, before.record_count);
+                        prop_assert_eq!(n.applied_count + drop, before.applied_count);
+                        prop_assert_eq!(n.max_records, before.max_records);
+                        prop_assert_eq!(n.notification_active, before.notification_active);
+                        s = n;
+                    }
+                    Err(e) => {
+                        prop_assert_eq!(e, CoreError::QueueCapacityExceeded);
+                        prop_assert!(drop > 0 && (before.notification_active || drop > before.applied_count));
+                    }
+                },
                 MailOp::ToggleNotification => s.notification_active = !s.notification_active,
             }
             prop_assert_eq!(s.sequence, next_seq);
             prop_assert!(s.applied_count <= s.record_count && s.record_count <= max);
             prop_assert_eq!(s.record_count - s.applied_count, pending);
         }
+    }
+
+    #[test]
+    fn batch_compaction_matches_repeated_single_drops(
+        sequence in any::<u64>(), applied_count in 0u32..=32,
+        pending in 0u32..=32, notification_active in any::<bool>(), drop in 0u32..=33,
+    ) {
+        let record_count = applied_count + pending;
+        let state = MailboxState {
+            sequence, record_count, applied_count, max_records: 32, notification_active,
+        };
+        let singles = check_mailbox_consistent(state)
+            .and_then(|()| (0..drop).try_fold(state, |current, _| compact_one_applied(current)));
+        prop_assert_eq!(compact_applied_batch(state, drop), singles);
     }
 
     // Claim: `compute_next_fire_ms` equals the wide-integer model `now + secs * 1000` whenever it

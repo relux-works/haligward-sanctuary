@@ -36,6 +36,8 @@ fn actual_go_digest_and_state_round_trip() -> TestResult {
         .ok_or("workspace missing")?;
     let go_state = SessionStore::open(root.join("go-state"))?;
     let rust_state = SessionStore::open(root.join("rust-state"))?;
+    let go_empty = SessionStore::open(root.join("go-empty"))?;
+    let rust_empty = SessionStore::open(root.join("rust-empty"))?;
     let selection = Selection {
         vendor: "fixture".into(),
         model: "tiny".into(),
@@ -68,6 +70,12 @@ fn actual_go_digest_and_state_round_trip() -> TestResult {
         selection,
         goal: Some(GoalStatus::default()),
         ..State::default()
+    })?;
+    let rust_snapshot = rust_state.read()?.ok_or("missing Rust snapshot")?;
+    rust_empty.write(&State {
+        sequence: 42,
+        records: Vec::new().into(),
+        ..rust_snapshot
     })?;
     let source = root.join("reference_test.go");
     fs::write(&source, GO_ORACLE)?;
@@ -119,6 +127,9 @@ fn actual_go_digest_and_state_round_trip() -> TestResult {
         println!("GO_DIGEST {} {mode:?} {expected}", notice.id);
     }
     let state = go_state.read()?.ok_or("Go state missing")?;
+    let empty_window = go_empty.read()?.ok_or("Go empty window missing")?;
+    assert_eq!(empty_window.sequence, 42);
+    assert_eq!(empty_window.records.0, Some(Vec::new()));
     assert_eq!(
         state.goal.as_ref().ok_or("goal missing")?.idle_since,
         GO_ZERO_TIME
@@ -158,7 +169,7 @@ fn actual_go_digest_and_state_round_trip() -> TestResult {
         fs::read_to_string(root.join("selection.env"))?
     );
     println!(
-        "GO_PARITY 8 digest vectors; 18 schemas; Go store.read(Rust state); Rust store.read/write(Go state): passed"
+        "GO_PARITY 8 digest vectors; 18 schemas; regular and empty windows read across both engines: passed"
     );
     Ok(())
 }
@@ -170,6 +181,7 @@ import (
     "fmt"
     "os"
     "path/filepath"
+    "strings"
     "testing"
     "time"
 
@@ -208,6 +220,16 @@ func TestRustWireReference(t *testing.T) {
     write("digests.json", vectors, true)
     restored, ok, err := (&store{dir:filepath.Join(root,"rust-state")}).read()
     if err != nil || !ok || restored.Sequence != 100 { t.Fatalf("Go read Rust state: %v %v %#v", ok, err, restored) }
+    restored, ok, err = (&store{dir:filepath.Join(root,"rust-empty")}).read()
+    if err != nil || !ok || restored.Sequence != 42 || restored.Records == nil || len(restored.Records) != 0 {
+        t.Fatalf("Go read Rust empty window: %v %v %#v", ok, err, restored)
+    }
+    large:=Notice{ID:"terminal", Prompt:strings.Repeat("<", 11000)}
+    compacted:=State{Version:1, Execution:"fixture", Adapter:"json-fixture", Epoch:1, Sequence:42,
+        Selection:selection, Fence:"held", InputState:InputIdle,
+        Records:[]Record{{Notice:large, Digest:digestNoticeMode(large,selection,""), Sequence:42, State:"applied"}}}
+    compactAppliedToFit(&compacted)
+    if err := (&store{dir:filepath.Join(root,"go-empty")}).write(compacted); err != nil { t.Fatal(err) }
     state := State{Version:1, Execution:"go", RunnerInstance:"runner-go", Adapter:"json-fixture",
         Selection:selection, SavedSelection:&selection, RevertOnEvent:"goal_step", Epoch:3, Sequence:34,
         Fence:"held", InputState:InputIdle, Mode:"interactive", AccessMode:AccessLocal,

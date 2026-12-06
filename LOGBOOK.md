@@ -3,6 +3,13 @@
 > Institutional memory. Concise, factual, high-signal.
 > Newest entries first. One block per insight.
 
+## 2026-12-06
+
+### 0348 — DIR-067 mailbox byte capacity
+- ROOT CAUSE: Count-based eviction left sub-32-record snapshots above the 65,536-byte store limit. Go fenced the host on a capacity refusal before disk mutation.
+- FIX: `crates/sanctuary-transport/src/host.rs:338` and `internal/sessionhost/host.go:687` measure the encoded snapshot and remove the smallest fitting applied prefix. Preserve sequence, pending records, and journal references.
+- VALIDATION: Seven Rust transport regressions, 24 CONF-006 vectors, the Go store round-trip oracle, and the Go race filter passed. Workspace Clippy emitted zero warnings.
+
 ## 2026-12-04
 
 ### 0423 — Rust CLI and conformance harness verification

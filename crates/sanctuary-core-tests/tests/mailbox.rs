@@ -86,6 +86,23 @@ fn compaction_keeps_sequence_and_pending_records() {
     assert_eq!(compact_one_applied(mb(77, 5, 2, false)), Ok(mb(77, 4, 1, false)));
 }
 
+#[test]
+fn batch_compaction_keeps_sequence_and_pending_records() {
+    assert_eq!(compact_applied_batch(mb(77, 5, 3, false), 2), Ok(mb(77, 3, 1, false)));
+    assert_eq!(compact_applied_batch(mb(MAX_U64, 3, 3, false), 3), Ok(mb(MAX_U64, 0, 0, false)));
+    assert_eq!(enqueue_record(mb(77, 0, 0, false)).map(|o| o.assigned_sequence), Ok(78));
+}
+
+#[test]
+fn batch_compaction_checks_consistency_and_notification() {
+    let active = mb(77, 5, 3, true);
+    assert_eq!(compact_applied_batch(active, 0), Ok(active));
+    assert_eq!(compact_applied_batch(active, 1), Err(CoreError::QueueCapacityExceeded));
+    assert_eq!(compact_applied_batch(mb(77, 5, 3, false), 4), Err(CoreError::QueueCapacityExceeded));
+    assert_eq!(compact_applied_batch(mb(77, 3, 5, true), 0), Err(CoreError::InvalidCompaction));
+    assert_eq!(compact_applied_batch(mb(77, 33, 5, true), 1), Err(CoreError::InvalidCompaction));
+}
+
 // Claim: `mark_applied` converts one non-applied record and refuses once every record is applied.
 #[test]
 fn mark_applied_bounds() {

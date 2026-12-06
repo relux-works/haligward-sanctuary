@@ -293,8 +293,8 @@ func TestFlushDiscardsStaleUnstuckPastes(t *testing.T) {
 		fake := &guardBackend{}
 		h := guardHost(t, fake, "")
 		fake.set(streamDropPane, func() { tc.move(h) })
-		if !h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()) {
-			t.Fatalf("%s: fresh observation refused at enqueue", tc.name)
+		if err := h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()); err != nil {
+			t.Fatalf("%s: fresh observation refused at enqueue: %v", tc.name, err)
 		}
 		if _, pastes := fake.sent(); len(pastes) != 0 {
 			t.Fatalf("%s: pasted %q", tc.name, pastes)
@@ -322,11 +322,11 @@ func TestFlushDiscardsStaleUnstuckPastes(t *testing.T) {
 
 	stale := h.unstuckCountersNow()
 	h.noteAttachInput()
-	if h.enqueueUnstuckInteractive(ctx, rule, "continue", stale) {
+	if h.enqueueUnstuckInteractive(ctx, rule, "continue", stale) == nil {
 		t.Fatal("stale observation queued")
 	}
 	h.editState(func(s *State) { s.SecurityStopped = true })
-	if h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()) {
+	if h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()) == nil {
 		t.Fatal("observation queued on a security-stopped host")
 	}
 	h.editState(func(s *State) { s.SecurityStopped = false })
@@ -345,7 +345,7 @@ func TestFlushDiscardsStaleUnstuckPastes(t *testing.T) {
 	h.editState(func(s *State) { s.PendingInteractive = nil })
 
 	fake.set(streamDropPane, nil)
-	if !h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()) {
+	if h.enqueueUnstuckInteractive(ctx, rule, "continue", h.unstuckCountersNow()) != nil {
 		t.Fatal("positive control refused")
 	}
 	if _, pastes := fake.sent(); len(pastes) != 1 || pastes[0] != "continue" {
@@ -353,6 +353,22 @@ func TestFlushDiscardsStaleUnstuckPastes(t *testing.T) {
 	}
 	if src := pendingSources(h); len(src) != 0 || len(h.unstuckBindings) != 0 {
 		t.Fatalf("positive control: queue %v bindings %v", src, h.unstuckBindings)
+	}
+}
+
+func TestUnstuckCapacityRefusalKeepsPriorBinding(t *testing.T) {
+	h := guardHost(t, &guardBackend{}, "")
+	const rule = "fixture"
+	counters := h.unstuckCountersNow()
+	h.state.PendingInteractive = []InteractiveQueueItem{{ID: "prior", Source: unstuckSourcePrefix + rule, Prompt: "old"}}
+	h.unstuckBindings = map[string]unstuckBinding{"prior": {ruleID: rule, counters: counters}}
+	if err := h.store.write(h.state); err != nil {
+		t.Fatal(err)
+	}
+	err := h.enqueueUnstuckInteractive(context.Background(), rule, strings.Repeat("x", MAX_ADMISSION_STATE_BYTES), counters)
+	if err != errStateCapacityExceeded || len(h.unstuckBindings) != 1 || h.unstuckBindings["prior"].ruleID != rule ||
+		len(h.state.PendingInteractive) != 1 || h.state.PendingInteractive[0].ID != "prior" || h.err != nil {
+		t.Fatalf("capacity refusal changed the prior binding: %v", err)
 	}
 }
 

@@ -1,6 +1,6 @@
 # Executable conformance and benchmarks
 
-`sanctuary-conformance` executes all 18 CONF-006 FSM vectors directly against
+`sanctuary-conformance` executes all 24 CONF-006 FSM vectors directly against
 `sanctuary-core`, and CONF-007 wire/store checks against their real libraries.
 Live process vectors run only when executable binaries are supplied. Missing
 backends print `SKIP [backend=mock]`, never a passing mock result. Every `VECTOR`

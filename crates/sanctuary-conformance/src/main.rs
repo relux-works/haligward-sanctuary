@@ -26,7 +26,11 @@ fn run() -> Result<bool> {
     let dir = resolve_vectors(opts.vectors.as_deref())?;
     let mut counts = [[0usize; 3]; 2];
     if opts.suite != "shell" {
-        for v in load_suite(&dir, "CONF-006", "CONF-006-core-fsm.json", 18, "CORE")?.vectors {
+        for v in load_suite(
+            &dir, "CONF-006", "CONF-006-core-fsm.json", core_vectors::VECTOR_COUNT, "CORE",
+        )?
+        .vectors
+        {
             report(&v.id, Backend::Live, core_vectors::check(&v), &mut counts);
         }
     }

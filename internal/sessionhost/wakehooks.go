@@ -362,7 +362,7 @@ func (h *Host) AddWakeHook(hook WakeHook) (WakeHook, error) {
 	if !replaced {
 		next.WakeHooks = append(next.WakeHooks, hook)
 	}
-	if err := h.persistLocked(next); err != nil {
+	if err := h.persistAdmissionLocked(next); err != nil {
 		return WakeHook{}, err
 	}
 	return hook, nil

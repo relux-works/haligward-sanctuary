@@ -189,18 +189,105 @@ fn exact_frame_capacity_includes_the_final_newline() -> TestResult {
     let initial = to_go_json_pretty(&state)?.len() + 1;
     state.pending_interactive[0].prompt = "x".repeat(MAX_FRAME_BYTES - initial + 1);
     store.write(&state)?;
+    assert_eq!(serialized_state_len(&state), Some(MAX_FRAME_BYTES));
     assert_eq!(
         fs::metadata(store.state_dir().join("state.json"))?.len(),
         MAX_FRAME_BYTES as u64
     );
     assert_eq!(store.read()?, Some(state.clone()));
     state.pending_interactive[0].prompt.push('x');
+    assert_eq!(serialized_state_len(&state), Some(MAX_FRAME_BYTES + 1));
     code(store.write(&state), "state_capacity_exceeded");
     assert!(!store.state_dir().join("state.pending").exists());
     assert_eq!(
         fs::metadata(store.state_dir().join("state.json"))?.len(),
         MAX_FRAME_BYTES as u64
     );
+    Ok(())
+}
+
+#[test]
+fn empty_compacted_window_preserves_sequence_without_notification() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let dir = temporary.path().join("state");
+    let store = SessionStore::open(&dir)?;
+    let mut state = fixture();
+    state.records.make_mut().clear();
+    store.write(&state)?;
+    drop(store);
+    let store = SessionStore::open(&dir)?;
+    assert_eq!(store.read()?, Some(state.clone()));
+
+    state.version = 4;
+    state.notice_mode = "work-reference".into();
+    state.protocol = Some(ProtocolState::default());
+    state.notification = Some(GoRawJson::new("{}".into())?);
+    assert_eq!(validate_state(&State { sequence: 0, ..state.clone() }).ok(), Some(()));
+    code(store.write(&state), "state_corrupt");
+
+    let mut mismatched = fixture();
+    mismatched.sequence += 1;
+    code(store.write(&mismatched), "state_corrupt");
+    for invalid in [state, mismatched] {
+        put(&dir.join("state.json"), to_go_json_pretty(&invalid)?.as_bytes(), 0o600)?;
+        code(store.read(), "state_corrupt");
+    }
+    Ok(())
+}
+
+#[test]
+fn nonzero_empty_window_requires_an_explicit_array() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let store = SessionStore::open(temporary.path().join("state"))?;
+    let path = temporary.path().join("state/state.json");
+    for sequence in [0, 5] {
+        for records in [",\"records\":[]", "", ",\"records\":null"] {
+            let raw = format!(
+                r#"{{"version":1,"execution":"fixture","epoch":1,"fence":"held","input_state":"idle","sequence":{sequence}{records}}}"#
+            );
+            put(&path, raw.as_bytes(), 0o600)?;
+            if sequence == 0 || records.ends_with("[]") {
+                let state = store.read()?.ok_or("missing state")?;
+                assert_eq!(state.sequence, sequence);
+                assert!(state.records.is_empty());
+            } else {
+                code(store.read(), "state_corrupt");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_protocol_input_requires_a_retained_unknown_or_applied_record() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let mut state = fixture();
+    let data = b"fixture".to_vec();
+    state.protocol = Some(ProtocolState {
+        wire_sequence: 1,
+        pending: vec![WireAction {
+            sequence: 1,
+            key: "fixture".into(),
+            input_id: state.records[0].notice.id.clone(),
+            digest: hex::encode(Sha256::digest(&data)),
+            data: data.into(),
+            ..WireAction::default()
+        }]
+        .into(),
+        ..ProtocolState::default()
+    });
+    validate_state(&state)?;
+    state.records[0].state = WireRecordState::Unknown;
+    validate_state(&state)?;
+    state.records[0].state = WireRecordState::Queued;
+    code(validate_state(&state), "state_corrupt");
+    state.records = Vec::new().into();
+    code(validate_state(&state), "state_corrupt");
+    state.protocol.as_mut().ok_or("missing protocol")?.pending[0]
+        .input_id
+        .clear();
+    validate_state(&state)?;
     Ok(())
 }
 

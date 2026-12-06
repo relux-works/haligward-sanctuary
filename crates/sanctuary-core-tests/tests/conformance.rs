@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 const CONF_006: &str = include_str!("../../../docs/conformance/CONF-006-core-fsm.json");
 const CHECK_AXIOMS: &str = include_str!("../../../lean/SanctuaryCore/CheckAxioms.lean");
 const PROOFS: &str = include_str!("../../../lean/SanctuaryCore/Proofs.lean");
+const VECTOR_COUNT: usize = 24;
 
 fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, String> {
     input.get(key).ok_or_else(|| format!("missing input field `{key}`"))
@@ -163,27 +164,42 @@ fn goal_outcome(r: Result<GoalStepOutcome, CoreError>) -> Value {
     }
 }
 
+fn mailbox_state(input: &Value) -> Result<MailboxState, String> {
+    Ok(MailboxState {
+        sequence: u64_of(input, "sequence")?,
+        record_count: u32_of(input, "record_count")?,
+        applied_count: u32_of(input, "applied_count")?,
+        max_records: u32_of(input, "max_records")?,
+        notification_active: bool_of(input, "notification_active")?,
+    })
+}
+
 /// Executes one vector and returns every observable value it produced.
 pub fn observe(op: &str, input: &Value) -> Result<Value, String> {
     match op {
-        "mailbox_enqueue" => {
-            let s = MailboxState {
-                sequence: u64_of(input, "sequence")?,
-                record_count: u32_of(input, "record_count")?,
-                applied_count: u32_of(input, "applied_count")?,
-                max_records: u32_of(input, "max_records")?,
-                notification_active: bool_of(input, "notification_active")?,
-            };
-            Ok(match enqueue_record(s) {
-                Ok(o) => json!({
-                    "ok": true,
-                    "next_sequence": o.assigned_sequence,
-                    "record_count": o.state.record_count,
-                    "evicted": o.evicted_applied,
-                }),
-                Err(e) => refusal(e),
-            })
-        }
+        "mailbox_enqueue" => Ok(match enqueue_record(mailbox_state(input)?) {
+            Ok(o) => json!({
+                "ok": true,
+                "next_sequence": o.assigned_sequence,
+                "record_count": o.state.record_count,
+                "evicted": o.evicted_applied,
+            }),
+            Err(e) => refusal(e),
+        }),
+        "mailbox_compact_applied_batch" => Ok(match compact_applied_batch(
+            mailbox_state(input)?,
+            u32_of(input, "drop")?,
+        ) {
+            Ok(s) => json!({
+                "ok": true,
+                "sequence": s.sequence,
+                "record_count": s.record_count,
+                "applied_count": s.applied_count,
+                "max_records": s.max_records,
+                "notification_active": s.notification_active,
+            }),
+            Err(e) => refusal(e),
+        }),
         "admit_delivery" => Ok(match admit_delivery(guard_state(input)?) {
             Ok(()) => json!({ "ok": true }),
             Err(e) => refusal(e),
@@ -338,7 +354,7 @@ fn vectors(suite: &Value) -> Result<&Vec<Value>, String> {
         .ok_or_else(|| "`vectors` missing".to_string())
 }
 
-// Claim: all 18 CONF-006 vectors (CORE-V01..CORE-V18) execute against sanctuary-core and every
+// Claim: all CONF-006 vectors execute against sanctuary-core and every
 // expectation matches; all failures are reported together, not only the first.
 #[test]
 fn conf_006_all_vectors_pass() -> Result<(), String> {
@@ -352,8 +368,8 @@ fn conf_006_all_vectors_pass() -> Result<(), String> {
         }
         ids.push(id);
     }
-    let want: Vec<String> = (1..=18).map(|n| format!("CORE-V{n:02}")).collect();
-    assert_eq!(ids, want, "CONF-006 must carry exactly CORE-V01..CORE-V18 in order");
+    let want: Vec<String> = (1..=VECTOR_COUNT).map(|n| format!("CORE-V{n:02}")).collect();
+    assert_eq!(ids, want, "CONF-006 must carry every vector in order");
     assert!(failures.is_empty(), "failing vectors:\n{}", failures.join("\n"));
     Ok(())
 }
@@ -384,7 +400,7 @@ fn runner_rejects_tampered_expectations() -> Result<(), String> {
             caught += 1;
         }
     }
-    assert_eq!(caught, 18, "every tampered vector must fail");
+    assert_eq!(caught, VECTOR_COUNT, "every tampered vector must fail");
     Ok(())
 }
 
@@ -420,14 +436,26 @@ fn conf_006_lean_theorems_are_gated() -> Result<(), String> {
         .get("lean_required_theorems")
         .and_then(Value::as_array)
         .ok_or_else(|| "lean_required_theorems missing".to_string())?;
-    assert_eq!(names.len(), 10);
-    for n in names {
-        let full = n.as_str().ok_or_else(|| "theorem name not a string".to_string())?;
+    let names = names
+        .iter()
+        .map(|n| n.as_str().ok_or("theorem name not a string"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let gated = CHECK_AXIOMS
+        .split("``")
+        .skip(1)
+        .filter_map(|part| part.split(|c: char| c.is_whitespace() || c == ']').next())
+        .filter(|name| name.starts_with("SanctuaryCore.Proofs."))
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 11);
+    assert_eq!(names, gated);
+    for full in names {
         let short = full
             .strip_prefix("SanctuaryCore.Proofs.")
             .ok_or_else(|| format!("{full} is outside SanctuaryCore.Proofs"))?;
-        assert!(CHECK_AXIOMS.contains(&format!("``{full}")), "{full} not gated");
-        assert!(PROOFS.contains(&format!("theorem {short} ")), "{full} not defined");
+        assert!(
+            PROOFS.contains(&format!("theorem {short} ")),
+            "{full} not defined"
+        );
     }
     Ok(())
 }

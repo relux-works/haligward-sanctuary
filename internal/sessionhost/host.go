@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -20,12 +21,14 @@ import (
 
 	"github.com/relux-works/haligward-sanctuary/internal/admission"
 	"github.com/relux-works/haligward-sanctuary/internal/goal"
+	"github.com/relux-works/haligward-sanctuary/internal/localipc"
 	"github.com/relux-works/haligward-sanctuary/internal/runner"
 	ap "github.com/relux-works/haligward-sanctuary/internal/sessiondriver"
 	"github.com/relux-works/haligward-sanctuary/internal/unstuck"
 )
 
 const MaxRecords = 32
+const MAX_ADMISSION_STATE_BYTES = localipc.MaxFrame - 4096
 
 const (
 	SyntheticNotice = "synthetic"
@@ -152,6 +155,7 @@ type State struct {
 	FrozenPIDs         []int                  `json:"frozen_pids,omitempty"`
 	PreFreezeFence     string                 `json:"pre_freeze_fence,omitempty"`
 	WaitSubscribers    int                    `json:"wait_subscribers,omitempty"`
+	ProgramStatus      json.RawMessage        `json:"program_status,omitempty"`
 }
 
 type Config struct {
@@ -211,7 +215,10 @@ type Host struct {
 	runnerPID           int
 	selfToken           string
 	unstuckEngine       *unstuck.Engine
+	goalMu              sync.Mutex
 	goalCtrl            *goal.Controller
+	reminderMu          sync.Mutex
+	programStatus       json.RawMessage // Transient status, guarded by mu.
 	outputOffset           uint64
 	runnerReadOffset       uint64
 	consumedOffset         uint64
@@ -503,6 +510,7 @@ func Open(cfg Config) (*Host, error) {
 	if state.Fence != "unknown" {
 		state.Fence = "held"
 	}
+	compactAppliedToFit(&state)
 	if err := store.write(state); err != nil {
 		store.close()
 		return nil, err
@@ -550,6 +558,7 @@ func Open(cfg Config) (*Host, error) {
 				failed.Failed = true
 				state.Admission = &failed
 			}
+			compactAppliedToFit(&state)
 			persistErr := store.write(state)
 			client.Close()
 			store.close()
@@ -594,6 +603,7 @@ func Open(cfg Config) (*Host, error) {
 		// finite version a changed epoch requires a separately admitted handover.
 		state.Fence = "unknown"
 	}
+	compactAppliedToFit(&state)
 	if err := store.write(state); err != nil {
 		client.Close()
 		store.close()
@@ -680,7 +690,60 @@ func closeIfCloser(v any) {
 	}
 }
 
+func compactableAppliedPrefix(state State) int {
+	if state.Notification != nil {
+		return 0
+	}
+	for i, record := range state.Records {
+		if record.State != "applied" || (state.Protocol != nil && slices.ContainsFunc(state.Protocol.Pending, func(action WireAction) bool {
+			return action.InputID != "" && action.InputID == record.Notice.ID
+		})) {
+			return i
+		}
+	}
+	return len(state.Records)
+}
+
+func fitsAdmissionBudget(state State) bool {
+	n, ok := serializedStateLen(state)
+	return ok && n <= MAX_ADMISSION_STATE_BYTES
+}
+
+func compactAppliedToFit(state *State) bool {
+	if fitsAdmissionBudget(*state) {
+		return true
+	}
+	applied := compactableAppliedPrefix(*state)
+	if applied == 0 || len(state.Records) > MaxRecords {
+		return false
+	}
+	fitsAfterDrop := func(drop int) bool {
+		candidate := *state
+		candidate.Records = state.Records[drop:]
+		return fitsAdmissionBudget(candidate)
+	}
+	low, high := 1, applied
+	for low < high {
+		mid := low + (high-low)/2
+		if fitsAfterDrop(mid) {
+			high = mid
+		} else {
+			low = mid + 1
+		}
+	}
+	state.Records = append([]Record{}, state.Records[low:]...)
+	return fitsAdmissionBudget(*state)
+}
+
 func (h *Host) persistLocked(next State) error {
+	return h.persistStateLocked(next, false)
+}
+
+func (h *Host) persistAdmissionLocked(next State) error {
+	return h.persistStateLocked(next, true)
+}
+
+func (h *Host) persistStateLocked(next State, admission bool) error {
 	if next.DebugAttach != h.state.DebugAttach {
 		return errors.New("attach_admission_conflict")
 	}
@@ -690,7 +753,20 @@ func (h *Host) persistLocked(next State) error {
 	if h.err != nil {
 		return errors.New("host_storage_unavailable")
 	}
+	if fits := compactAppliedToFit(&next); admission && !fits {
+		return errStateCapacityExceeded
+	}
 	if err := h.store.write(next); err != nil {
+		if errors.Is(err, errStateCapacityExceeded) {
+			if !admission && ((next.SecurityStopped && !h.state.SecurityStopped) ||
+				(next.Fence == "unknown" && h.state.Fence != "unknown") ||
+				(next.StopRequested && !h.state.StopRequested)) {
+				h.err = err
+				h.state.Fence = "unknown"
+				h.invalidateManagedNotificationLocked()
+			}
+			return err
+		}
 		h.err = err
 		h.state.Fence = "unknown"
 		h.invalidateManagedNotificationLocked()
@@ -714,6 +790,7 @@ func (h *Host) Snapshot() State {
 	pub := debugPublicState(cloneState(h.state), now)
 	pub.WaitSubscribers = h.WaitSubscriberCount()
 	pub.InteractiveBackend = h.effectiveInteractiveBackendLocked()
+	pub.ProgramStatus = bytes.Clone(h.programStatus)
 	return pub
 }
 
@@ -758,40 +835,32 @@ func (h *Host) enqueueNotice(notice Notice, internal bool) (Record, error) {
 		return Record{}, errors.New("security_stopped")
 	}
 	next := h.state
-	records := slices.Clone(next.Records)
-	if len(records) >= MaxRecords {
-		// Compact oldest already-applied records so long-lived sessions never hit
-		// queue_capacity_exceeded once 32 lifetime notices have been applied, while
-		// still capping active/queued/unknown records strictly at MaxRecords (and
-		// leaving work-reference Notification journals untouched since they index
-		// attempts by immutable sequence).
-		if next.Notification == nil {
-			// Compact ONLY leading already-applied records so remaining sequences
-			// stay strictly contiguous and monotonic (runner rejects repeated sequences!).
-			dropCount := 0
-			needDrop := len(records) - MaxRecords + 1
-			for dropCount < needDrop && dropCount < len(records) && records[dropCount].State == "applied" {
-				dropCount++
-			}
-			if dropCount > 0 {
-				records = slices.Clone(records[dropCount:])
-			}
-		}
-		if len(records) >= MaxRecords {
-			return Record{}, errors.New("queue_capacity_exceeded")
-		}
+	if next.Sequence == math.MaxUint64 {
+		return Record{}, errors.New("sequence_exhausted")
 	}
+	drop := max(0, len(next.Records)-MaxRecords+1)
+	if drop > 0 && drop > compactableAppliedPrefix(next) {
+		return Record{}, errors.New("queue_capacity_exceeded")
+	}
+	records := slices.Clone(next.Records[drop:])
 	var record Record
 	if notice.Urgent {
 		// Insert urgent notices ahead of queued normal notices (preserving FIFO
 		// among urgent items) while keeping applied/unknown sequences immutable
 		// and renumbering only never-issued queued records monotonically.
+		var boundThrough uint64
+		if next.Notification != nil {
+			for _, attempt := range next.Notification.Attempts {
+				boundThrough = max(boundThrough, attempt.Sequence)
+			}
+		}
 		insertIdx := len(records)
-		for i, r := range records {
-			if r.State == "queued" && !r.Notice.Urgent {
-				insertIdx = i
+		for i := len(records) - 1; i >= 0; i-- {
+			r := records[i]
+			if r.Sequence <= boundThrough || r.State != "queued" || r.Notice.Urgent {
 				break
 			}
+			insertIdx = i
 		}
 		var baseSeq uint64
 		if insertIdx > 0 {
@@ -813,7 +882,7 @@ func (h *Host) enqueueNotice(notice Notice, internal bool) (Record, error) {
 		record = Record{Notice: notice, Digest: digest, Sequence: next.Sequence, State: "queued"}
 		next.Records = append(records, record)
 	}
-	if err := h.persistLocked(next); err != nil {
+	if err := h.persistAdmissionLocked(next); err != nil {
 		return Record{}, err
 	}
 	h.wake()

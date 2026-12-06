@@ -149,7 +149,7 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
 }
 
 /// One control connection (UDS after peer ACL, or authenticated TLS).
-async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePermit) {
+pub(super) async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePermit) {
     let timeout = io_timeout(&host);
     let (r, mut w) = tokio::io::split(io);
     let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
@@ -178,7 +178,10 @@ async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePermit) {
             serve_attach(host, reader, w, req).await;
         }
         _ => {
-            let resp = execute(&host, &req).await;
+            let mut resp = execute(&host, &req).await;
+            if resp.state.program_status.is_some() && ipc::encode(&resp).is_err() {
+                resp.state.program_status = None;
+            }
             send(&mut w, &resp, timeout).await;
             drop(permit);
         }

@@ -333,6 +333,78 @@ theorem mailbox_compaction_zero_loss (s c : mailbox.MailboxState) (o : mailbox.E
     simp [mailbox.enqueue_record, mailbox.check_sequence_available, hseq, hcons, mailbox.make_room,
       hnlt3, mailbox.compact_one_applied, hcomp, try_branch_ok, try_branch_err, from_residual_err]
 
+/-! ## 11. `mailbox_batch_compaction_zero_loss` (`HS-THM-011`) -/
+
+/-- Batch compaction evicts exactly `drop` applied records while preserving `sequence`,
+    the non-applied (`Queued` / `Unknown`) count, and mailbox well-formedness; any positive
+    `drop` is refused with `QueueCapacityExceeded` whenever a notification is active or fewer
+    than `drop` applied records exist. -/
+theorem mailbox_batch_compaction_zero_loss (s c : mailbox.MailboxState) (drop : Std.U32) :
+    (mailbox.compact_applied_batch s drop = ok (core.result.Result.Ok c) →
+      s.applied_count.val ≤ s.record_count.val ∧ s.record_count.val ≤ s.max_records.val ∧
+      (drop.val = 0 ∨ (s.notification_active = false ∧ drop.val ≤ s.applied_count.val)) ∧
+      c.sequence = s.sequence ∧ c.max_records = s.max_records ∧
+      c.notification_active = s.notification_active ∧
+      c.record_count.val + drop.val = s.record_count.val ∧
+      c.applied_count.val + drop.val = s.applied_count.val ∧
+      c.record_count.val - c.applied_count.val = s.record_count.val - s.applied_count.val ∧
+      c.applied_count.val ≤ c.record_count.val ∧ c.record_count.val ≤ c.max_records.val) ∧
+    (s.applied_count.val ≤ s.record_count.val →
+      s.record_count.val ≤ s.max_records.val →
+      0 < drop.val →
+      (s.notification_active = true ∨ s.applied_count.val < drop.val) →
+      mailbox.compact_applied_batch s drop =
+        ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)) := by
+  refine ⟨?_, ?_⟩
+  · intro h
+    unfold mailbox.compact_applied_batch at h
+    obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
+    cases r0 with
+    | Err e => simp [try_branch_err, from_residual_err] at h
+    | Ok u =>
+      cases u
+      have hc := check_consistent_ok hr0
+      simp only [try_branch_ok, bind_ok] at h
+      by_cases hd0 : drop = 0#u32
+      · simp only [hd0, ↓reduceIte, Result.ok.injEq, core.result.Result.Ok.injEq] at h
+        subst h
+        have hdv : drop.val = 0 := by rw [hd0]; rfl
+        refine ⟨hc.1, hc.2, Or.inl hdv, rfl, rfl, rfl, ?_, ?_, rfl, hc.1, hc.2⟩ <;> omega
+      · simp only [hd0, ↓reduceIte] at h
+        cases hna : s.notification_active
+        · simp only [hna, Bool.false_eq_true, ↓reduceIte] at h
+          by_cases hgt : drop > s.applied_count
+          · simp [hgt] at h
+          · simp only [hgt, ↓reduceIte] at h
+            obtain ⟨i, hi, h⟩ := result_bind_eq_ok h
+            obtain ⟨i1, hi1, h⟩ := result_bind_eq_ok h
+            simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
+            subst h
+            have hiv := usub_ok_val hi
+            have hi1v := usub_ok_val hi1
+            simp only [gt_iff_lt, UScalar.lt_equiv, not_lt] at hgt
+            refine ⟨hc.1, hc.2, Or.inr ⟨rfl, hgt⟩, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩ <;>
+              simp only <;> omega
+        · simp [hna] at h
+  · intro hac hrm hpos hno
+    have hnlt1 : ¬ (s.applied_count > s.record_count) := by
+      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hac
+    have hnlt2 : ¬ (s.record_count > s.max_records) := by
+      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hrm
+    have hcons : mailbox.check_mailbox_consistent s = ok (core.result.Result.Ok ()) := by
+      simp [mailbox.check_mailbox_consistent, hnlt1, hnlt2]
+    have hne0 : drop ≠ 0#u32 := by
+      intro hz
+      have : drop.val = 0 := by rw [hz]; rfl
+      omega
+    unfold mailbox.compact_applied_batch
+    simp only [hcons, try_branch_ok, bind_ok, hne0, ↓reduceIte]
+    rcases hno with hna | hlt
+    · simp [hna]
+    · have hgt : drop > s.applied_count := by
+        simp only [gt_iff_lt, UScalar.lt_equiv]; exact hlt
+      cases hna : s.notification_active <;> simp [hgt]
+
 /-! ## 10. `freeze_unfreeze_fence_roundtrip` (`HS-THM-010`) -/
 
 /-- `freeze` refuses an already-frozen session and `unfreeze` a non-frozen one; an admitted

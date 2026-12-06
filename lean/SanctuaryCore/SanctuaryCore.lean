@@ -1350,8 +1350,36 @@ def mailbox.compact_one_applied
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       mailbox.MailboxState (core.convert.FromSame types.CoreError) residual
 
+/-- [sanctuary_core::mailbox::compact_applied_batch]:
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 99:0-114:1
+    Visibility: public -/
+def mailbox.compact_applied_batch
+  (state : mailbox.MailboxState) (drop : Std.U32) :
+  Result (core.result.Result mailbox.MailboxState types.CoreError)
+  := do
+  let r ← mailbox.check_mailbox_consistent state
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    if drop = 0#u32
+    then ok (core.result.Result.Ok state)
+    else
+      if state.notification_active
+      then ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)
+      else
+        if drop > state.applied_count
+        then ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)
+        else
+          let i ← state.record_count - drop
+          let i1 ← state.applied_count - drop
+          ok (core.result.Result.Ok
+            { state with record_count := i, applied_count := i1 })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      mailbox.MailboxState (core.convert.FromSame types.CoreError) residual
+
 /-- [sanctuary_core::mailbox::make_room]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 99:0-112:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 117:0-130:1
     Visibility: public -/
 def mailbox.make_room
   (state : mailbox.MailboxState) :
@@ -1370,7 +1398,7 @@ def mailbox.make_room
         mailbox.RoomOutcome (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::enqueue_record]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 124:0-140:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 142:0-158:1
     Visibility: public -/
 def mailbox.enqueue_record
   (state : mailbox.MailboxState) :
@@ -1408,7 +1436,7 @@ def mailbox.enqueue_record
       mailbox.EnqueueOutcome (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::mark_applied]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 146:0-158:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 164:0-176:1
     Visibility: public -/
 def mailbox.mark_applied
   (state : mailbox.MailboxState) :

@@ -3,6 +3,9 @@ use anyhow::{Context, Result, bail, ensure};
 use sanctuary_core as c;
 use sanctuary_wire::{WireAccessMode, WireFence, WireGoalState, WireInputState};
 use serde_json::{Value, json};
+
+pub const VECTOR_COUNT: usize = 24;
+
 fn n(v: &Value, k: &str) -> Result<u64> {
     v[k].as_u64()
         .with_context(|| format!("missing unsigned input {k}"))
@@ -50,18 +53,34 @@ fn verdict<T>(
         Err(e) => json!({"ok":false,"code":e.as_code()}),
     }
 }
+
+fn mailbox(v: &Value) -> Result<c::MailboxState> {
+    Ok(c::MailboxState {
+        sequence: n(v, "sequence")?,
+        record_count: u(v, "record_count")?,
+        applied_count: u(v, "applied_count")?,
+        max_records: u(v, "max_records")?,
+        notification_active: b(v, "notification_active")?,
+    })
+}
+
 pub fn execute(vector: &Vector) -> Result<Value> {
     let v = &vector.input;
     let out = match vector.op.as_str() {
         "mailbox_enqueue" => verdict(
-            c::enqueue_record(c::MailboxState {
-                sequence: n(v, "sequence")?,
-                record_count: u(v, "record_count")?,
-                applied_count: u(v, "applied_count")?,
-                max_records: u(v, "max_records")?,
-                notification_active: b(v, "notification_active")?,
-            }),
+            c::enqueue_record(mailbox(v)?),
             |o| json!({"ok":true,"next_sequence":o.assigned_sequence,"record_count":o.state.record_count,"evicted":o.evicted_applied}),
+        ),
+        "mailbox_compact_applied_batch" => verdict(
+            c::compact_applied_batch(mailbox(v)?, u(v, "drop")?),
+            |s| json!({
+                "ok": true,
+                "sequence": s.sequence,
+                "record_count": s.record_count,
+                "applied_count": s.applied_count,
+                "max_records": s.max_records,
+                "notification_active": s.notification_active,
+            }),
         ),
         "admit_delivery" => verdict(c::admit_delivery(guard(v)?), |()| json!({"ok":true})),
         "reconcile_input_state" => verdict(
@@ -191,10 +210,11 @@ pub fn check(vector: &Vector) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn all_18_vectors_and_wrong_expectation_control() -> Result<()> {
+    fn all_core_vectors_and_wrong_expectation_control() -> Result<()> {
         let dir = crate::harness::resolve_vectors(None)?;
-        let suite =
-            crate::harness::load_suite(&dir, "CONF-006", "CONF-006-core-fsm.json", 18, "CORE")?;
+        let suite = crate::harness::load_suite(
+            &dir, "CONF-006", "CONF-006-core-fsm.json", VECTOR_COUNT, "CORE",
+        )?;
         for v in &suite.vectors {
             check(v)?;
         }

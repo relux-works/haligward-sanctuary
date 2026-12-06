@@ -1,7 +1,6 @@
 package sessionhost
 
 import (
-	"encoding/json"
 	"strconv"
 	"time"
 
@@ -71,6 +70,10 @@ func (h *Host) installNotificationBindingLocked(b NotificationBinding) error {
 			return ErrNotificationUnresolved
 		}
 	} else {
+		// Journal attempts index the retained window by their original sequence.
+		if h.state.Sequence != uint64(len(h.state.Records)) {
+			return ErrNotificationUnresolved
+		}
 		next := cloneState(h.state)
 		next.Version = notificationStateVersion
 		next.Notification = &notificationJournal{Binding: b, Attempts: []notificationIntent{}}
@@ -117,8 +120,8 @@ func (h *Host) loseNotificationBinding() {
 }
 
 func notificationStateFits(s State) bool {
-	b, err := json.MarshalIndent(s, "", "  ")
-	return err == nil && len(b)+1 <= localipc.MaxFrame
+	n, ok := serializedStateLen(s)
+	return ok && n <= localipc.MaxFrame
 }
 
 func (h *Host) notificationRecordLocked(id string) (Record, bool) {

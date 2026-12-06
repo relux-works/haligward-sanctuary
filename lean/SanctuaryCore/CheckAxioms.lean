@@ -18,6 +18,7 @@ private def allowedAxioms : List Name :=
 private def requiredTheorems : List Name :=
   [ ``SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic
   , ``SanctuaryCore.Proofs.mailbox_compaction_zero_loss
+  , ``SanctuaryCore.Proofs.mailbox_batch_compaction_zero_loss
   , ``SanctuaryCore.Proofs.fence_delivery_safety
   , ``SanctuaryCore.Proofs.security_stop_and_locked_irreversible
   , ``SanctuaryCore.Proofs.input_state_reconcile_soundness

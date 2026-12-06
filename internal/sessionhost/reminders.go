@@ -247,7 +247,6 @@ func ExtractModalTailWindow(pane string) string {
 	return strings.Join(window, "\n")
 }
 
-
 // EnqueueInteractive appends a prompt to the session's PendingInteractive queue
 // and immediately wakes live wait subscribers (Tier 1) or attempts Tier 2 flush.
 func (h *Host) EnqueueInteractive(ctx context.Context, source, prompt string) (bool, error) {
@@ -258,14 +257,22 @@ func (h *Host) EnqueueInteractive(ctx context.Context, source, prompt string) (b
 // Urgent items are placed ahead of all normal items (FIFO among urgent items)
 // and immediately wake live Tier 1 `wait` subscribers.
 func (h *Host) EnqueueInteractiveWithPriority(ctx context.Context, source, prompt string, urgent bool) (bool, error) {
+	if err := h.enqueueInteractive(source, prompt, urgent); err != nil {
+		return false, err
+	}
+	h.notifyWaiters()
+	return h.FlushInteractiveQueue(ctx)
+}
+
+func (h *Host) enqueueInteractive(source, prompt string, urgent bool) error {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
-		return false, errors.New("empty_prompt")
+		return errors.New("empty_prompt")
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.ctx.Err() != nil || h.err != nil {
-		h.mu.Unlock()
-		return false, errors.New("host_unavailable")
+		return errors.New("host_unavailable")
 	}
 	isReminder := strings.HasPrefix(source, "reminder:")
 	for idx, existing := range h.state.PendingInteractive {
@@ -292,13 +299,7 @@ func (h *Host) EnqueueInteractiveWithPriority(ctx context.Context, source, promp
 			} else {
 				next.PendingInteractive[idx] = updated
 			}
-			if err := h.persistLocked(next); err != nil {
-				h.mu.Unlock()
-				return false, err
-			}
-			h.mu.Unlock()
-			h.notifyWaiters()
-			return h.FlushInteractiveQueue(ctx)
+			return h.persistAdmissionLocked(next)
 		}
 		if existing.Prompt == prompt {
 			if urgent && !existing.Urgent {
@@ -311,14 +312,9 @@ func (h *Host) EnqueueInteractiveWithPriority(ctx context.Context, source, promp
 					insertAt++
 				}
 				next.PendingInteractive = slices.Insert(q, insertAt, promoted)
-				if err := h.persistLocked(next); err != nil {
-					h.mu.Unlock()
-					return false, err
-				}
+				return h.persistAdmissionLocked(next)
 			}
-			h.mu.Unlock()
-			h.notifyWaiters()
-			return h.FlushInteractiveQueue(ctx)
+			return nil
 		}
 	}
 	item := InteractiveQueueItem{
@@ -340,13 +336,7 @@ func (h *Host) EnqueueInteractiveWithPriority(ctx context.Context, source, promp
 		q = append(q, item)
 	}
 	next.PendingInteractive = q
-	if err := h.persistLocked(next); err != nil {
-		h.mu.Unlock()
-		return false, err
-	}
-	h.mu.Unlock()
-	h.notifyWaiters()
-	return h.FlushInteractiveQueue(ctx)
+	return h.persistAdmissionLocked(next)
 }
 
 // FlushInteractiveQueue delivers PendingInteractive items via Tier 1 out-of-band
@@ -497,7 +487,7 @@ func (h *Host) AddReminder(rem Reminder, now time.Time) ([]Reminder, error) {
 	if !replaced {
 		next.Reminders = append(slices.Clone(next.Reminders), rem)
 	}
-	if err := h.persistLocked(next); err != nil {
+	if err := h.persistAdmissionLocked(next); err != nil {
 		return nil, err
 	}
 	return slices.Clone(h.state.Reminders), nil
@@ -551,18 +541,21 @@ func (h *Host) ListReminders() []Reminder {
 // delivers them via the input-safe interactive queue (in interactive tmux mode)
 // or via enqueueNotice (in headless mode).
 func (h *Host) StepReminders(ctx context.Context, now time.Time, triggerEvent string) int {
+	h.reminderMu.Lock()
+	defer h.reminderMu.Unlock()
 	h.mu.Lock()
 	if h.ctx.Err() != nil || h.err != nil || len(h.state.Reminders) == 0 || h.state.Frozen {
 		h.mu.Unlock()
 		return 0
 	}
 	interactiveActive := h.isInteractiveActiveLocked()
-	next := cloneState(h.state)
-	var fired []Reminder
-	var kept []Reminder
-	for _, r := range next.Reminders {
+	reminders := slices.Clone(h.state.Reminders)
+	h.mu.Unlock()
+
+	fired := 0
+	queuedInteractive := false
+	for _, r := range reminders {
 		if !r.Enabled {
-			kept = append(kept, r)
 			continue
 		}
 		due := false
@@ -574,43 +567,59 @@ func (h *Host) StepReminders(ctx context.Context, now time.Time, triggerEvent st
 			}
 		}
 		if !due {
-			kept = append(kept, r)
 			continue
 		}
-		r.FiredCount++
-		r.LastFiredAt = now.UTC().Format(time.RFC3339)
-		fired = append(fired, r)
-		if !r.Once && r.EverySeconds > 0 {
-			r.NextFireAt = now.UTC().Add(time.Duration(r.EverySeconds) * time.Second).Format(time.RFC3339)
-			kept = append(kept, r)
-		}
-	}
-	if len(fired) == 0 {
-		h.mu.Unlock()
-		return 0
-	}
-	next.Reminders = kept
-	_ = h.persistLocked(next)
-	h.mu.Unlock()
-
-	for _, r := range fired {
+		settled := r
+		settled.FiredCount++
+		settled.LastFiredAt = now.UTC().Format(time.RFC3339)
 		if interactiveActive || h.HasWaitSubscribers() {
-			_, _ = h.EnqueueInteractive(ctx, "reminder:"+r.ID, r.Prompt)
-		} else {
-			_, _ = h.enqueueCoalescedReminderNotice(r, now)
+			if err := h.enqueueInteractive("reminder:"+r.ID, r.Prompt, false); err != nil {
+				continue
+			}
+			queuedInteractive = true
+		} else if _, err := h.enqueueCoalescedReminderNotice(settled, now); err != nil {
+			continue
 		}
+
+		h.mu.Lock()
+		if idx := slices.Index(h.state.Reminders, r); idx >= 0 {
+			next := cloneState(h.state)
+			if r.Once || (r.EverySeconds <= 0 && (r.AfterSeconds > 0 || r.TriggerEvent == "")) {
+				next.Reminders = slices.Delete(next.Reminders, idx, idx+1)
+			} else {
+				if r.EverySeconds > 0 {
+					settled.NextFireAt = now.UTC().Add(time.Duration(r.EverySeconds) * time.Second).Format(time.RFC3339)
+				}
+				next.Reminders[idx] = settled
+			}
+			if h.persistLocked(next) == nil {
+				fired++
+			}
+		}
+		h.mu.Unlock()
 	}
-	return len(fired)
+	if queuedInteractive {
+		h.notifyWaiters()
+		_, _ = h.FlushInteractiveQueue(ctx)
+	}
+	return fired
+}
+
+func matchesReminderNotice(id, prefix string) bool {
+	suffix, matches := strings.CutPrefix(id, prefix)
+	count, timestamp, separated := strings.Cut(suffix, "-")
+	digits := func(part string) bool {
+		return part != "" && strings.IndexFunc(part, func(r rune) bool { return r < '0' || r > '9' }) == -1
+	}
+	return matches && separated && digits(count) && digits(timestamp)
 }
 
 // enqueueCoalescedReminderNotice enqueues a headless reminder notice using
 // latest-wins coalescing: if an unapplied queued record for the same reminder
-// ID ("rem-<id>-*") is already waiting in state.Records, it is replaced in
-// place with the latest notice (and any older queued duplicates are dropped)
-// so a blocked, fenced, or crashed-and-revived agent receives only the single
-// latest pending firing.
+// ID ("rem-<id>-<count>-<time>") is already waiting in state.Records, it is replaced in
+// place with the latest notice, keeping its assigned sequence.
 func (h *Host) enqueueCoalescedReminderNotice(r Reminder, now time.Time) (Record, error) {
-	noticeID := fmt.Sprintf("rem-%s-%d-%d", r.ID, r.FiredCount, now.UnixNano())
+	noticeID := fmt.Sprintf("rem-%s-%d-%d", r.ID, uint64(r.FiredCount), uint64(now.UnixNano()))
 	notice := Notice{ID: noticeID, Reference: noticeID, Prompt: r.Prompt}
 	if !validNotice(notice) {
 		return Record{}, errors.New("invalid_notice")
@@ -637,9 +646,11 @@ func (h *Host) enqueueCoalescedReminderNotice(r Reminder, now time.Time) (Record
 		return Record{}, errors.New("security_stopped")
 	}
 	matchIdx := -1
-	for i, rec := range h.state.Records {
-		if rec.State == "queued" && strings.HasPrefix(rec.Notice.ID, prefix) {
-			matchIdx = i
+	if h.state.Notification == nil {
+		for i, rec := range h.state.Records {
+			if rec.State == "queued" && matchesReminderNotice(rec.Notice.ID, prefix) {
+				matchIdx = i
+			}
 		}
 	}
 	if matchIdx < 0 {
@@ -648,26 +659,11 @@ func (h *Host) enqueueCoalescedReminderNotice(r Reminder, now time.Time) (Record
 	}
 	digest := digestNoticeMode(notice, h.state.Selection, h.state.NoticeMode)
 	next := cloneState(h.state)
-	filtered := make([]Record, 0, len(next.Records))
-	var updated Record
-	for i, rec := range next.Records {
-		if rec.State == "queued" && strings.HasPrefix(rec.Notice.ID, prefix) {
-			if i == matchIdx {
-				updated = Record{
-					Notice:   notice,
-					Digest:   digest,
-					Sequence: uint64(len(filtered) + 1),
-					State:    "queued",
-				}
-				filtered = append(filtered, updated)
-			}
-			continue
-		}
-		rec.Sequence = uint64(len(filtered) + 1)
-		filtered = append(filtered, rec)
-	}
-	next.Records = filtered
-	if err := h.persistLocked(next); err != nil {
+	updated := next.Records[matchIdx]
+	updated.Notice = notice
+	updated.Digest = digest
+	next.Records[matchIdx] = updated
+	if err := h.persistAdmissionLocked(next); err != nil {
 		h.mu.Unlock()
 		return Record{}, err
 	}

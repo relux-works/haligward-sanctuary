@@ -41,7 +41,7 @@ if grep -rnE 'const[[:space:]].*=.*<<' "$ROOT_DIR/crates/sanctuary-core/src/" --
   exit 1
 fi
 
-echo "==> [4/4] Verifying all 10 Lean 4 safety theorems & CheckAxioms gate via lake build"
+echo "==> [4/4] Verifying all 11 Lean 4 safety theorems & CheckAxioms gate via lake build"
 (
   cd "$ROOT_DIR/lean"
   if [ ! -e ".lake/packages" ] && [ -n "$LAKE_CACHE" ] && [ -d "$LAKE_CACHE" ]; then
@@ -56,4 +56,4 @@ echo "==> [4/4] Verifying all 10 Lean 4 safety theorems & CheckAxioms gate via l
   fi
   lake build
 )
-echo "OK: sanctuary-core extracted and all 10 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"
+echo "OK: sanctuary-core extracted and all 11 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"
