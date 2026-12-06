@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -293,6 +296,86 @@ func TestControllerFenceAndDeduplication(t *testing.T) {
 	if string(read.Data) != "one\n" || !read.Exited || read.ExitCode != 0 || first.PID != read.PID {
 		t.Fatalf("unexpected fixture result: %+v", read)
 	}
+}
+
+// A fresh runner adopts the host's monotonic base on its very first write
+// (a resumed host keeps its persisted sequence); sequence 0 is never
+// accepted, and once a write exists only the next sequence is (a gap or a
+// rewind after the adopted base is refused).
+func TestFreshRunnerAdoptsSequenceBaseOnce(t *testing.T) {
+	cfg := testConfig(t, "echo")
+	server, err := startTestRunner(t, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	owner := testClient(t, cfg)
+	call(t, owner, Request{Op: "claim", Execution: cfg.Execution, Epoch: 3}, "ok")
+	write := func(seq uint64, data string) Request {
+		return Request{Op: "write", Execution: cfg.Execution, Epoch: 3, Sequence: seq, Data: []byte(data)}
+	}
+	call(t, owner, write(0, "zero\n"), "write_refused")
+	call(t, owner, write(5, "five\n"), "written")
+	call(t, owner, write(7, "gap\n"), "write_refused")
+	call(t, owner, write(4, "rewind\n"), "write_refused")
+	call(t, owner, write(6, "six\n"), "written")
+	if got := call(t, owner, write(6, "six\n"), "written"); got.Writes != 2 {
+		t.Fatalf("idempotent replay repeated the effect: %+v", got)
+	}
+}
+
+// Claim: a resumed host's sequence IDs past MaxWrites (200, 201) are written
+// and their receipts are found by the accepted ID (never invalid_receipt);
+// an unknown ID is write_missing and a changed digest sequence_conflict. At
+// the top of the ID space the write at math.MaxUint64 is accepted once, its
+// successor never wraps to an accepted 0, and a rewind is refused.
+func TestResumedSequenceBoundaries(t *testing.T) {
+	digest := func(data string) string {
+		sum := sha256.Sum256([]byte(data))
+		return hex.EncodeToString(sum[:])
+	}
+	cfg := testConfig(t, "echo")
+	server, err := startTestRunner(t, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	owner := testClient(t, cfg)
+	call(t, owner, Request{Op: "claim", Execution: cfg.Execution, Epoch: 2}, "ok")
+	write := func(seq uint64, data string) Request {
+		return Request{Op: "write", Execution: cfg.Execution, Epoch: 2, Sequence: seq, Data: []byte(data)}
+	}
+	receipt := func(seq uint64, data string) Request {
+		return Request{Op: "write-receipt", Execution: cfg.Execution, Epoch: 2, Sequence: seq, Digest: digest(data)}
+	}
+	call(t, owner, write(200, "two hundred\n"), "written")
+	call(t, owner, write(201, "next\n"), "written")
+	call(t, owner, receipt(200, "two hundred\n"), "written")
+	call(t, owner, receipt(201, "next\n"), "written")
+	call(t, owner, receipt(202, "never\n"), "write_missing")
+	call(t, owner, receipt(200, "other\n"), "sequence_conflict")
+	call(t, owner, Request{Op: "write-receipt", Execution: cfg.Execution, Epoch: 2, Sequence: 0, Digest: digest("x")}, "invalid_receipt")
+
+	top := testConfig(t, "echo")
+	topServer, err := startTestRunner(t, top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { topServer.Close() })
+	topOwner := testClient(t, top)
+	call(t, topOwner, Request{Op: "claim", Execution: top.Execution, Epoch: 2}, "ok")
+	topWrite := func(seq uint64, data string) Request {
+		return Request{Op: "write", Execution: top.Execution, Epoch: 2, Sequence: seq, Data: []byte(data)}
+	}
+	call(t, topOwner, topWrite(math.MaxUint64-1, "penultimate\n"), "written")
+	call(t, topOwner, topWrite(math.MaxUint64, "last\n"), "written")
+	call(t, topOwner, topWrite(0, "wrapped\n"), "write_refused")
+	call(t, topOwner, topWrite(math.MaxUint64-1, "rewind\n"), "sequence_conflict")
+	call(t, topOwner, topWrite(1, "rewind\n"), "write_refused")
+	if got := call(t, topOwner, topWrite(math.MaxUint64, "last\n"), "written"); got.Writes != 2 {
+		t.Fatalf("top-of-range replay repeated the effect: %+v", got)
+	}
+	call(t, topOwner, Request{Op: "write-receipt", Execution: top.Execution, Epoch: 2, Sequence: math.MaxUint64, Digest: digest("last\n")}, "written")
 }
 
 // Closing a host connection leaves the same runner child alive; the next

@@ -232,6 +232,9 @@ func execute(ctx context.Context, timeout time.Duration, host *Host, request Req
 		if err == nil && result.Code != "stopped" {
 			err = errors.New("stop_unknown")
 		}
+		if err == nil {
+			err = host.StopOwnedInteractive(callCtx)
+		}
 	case GoalSet:
 		isSelf := host.VerifySelfToken(request.SelfToken)
 		if request.Goal == nil {

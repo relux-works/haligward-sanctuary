@@ -76,6 +76,9 @@ struct RunnerState {
     pid: i64,
     closed: bool,
     internal_line: Vec<u8>,
+    /// Set by `stop_workload`: the workload is being stopped, so whatever
+    /// outlives the group leader is killed before the leader is reaped.
+    stopping: bool,
 }
 
 pub(crate) struct RunnerShared {
@@ -207,6 +210,7 @@ impl RunnerServer {
             pid: i64::from(std::process::id()),
             closed: false,
             internal_line: Vec::new(),
+            stopping: false,
         };
         let mut tasks = Vec::new();
         let mut child_parts = None;
@@ -224,6 +228,10 @@ impl RunnerServer {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
+                    // Own process group: `stop` signals the whole workload
+                    // tree (a non-`exec` wrapper and its children), never
+                    // only the direct child.
+                    .process_group(0)
                     .kill_on_drop(true);
                 for entry in plan.env.iter() {
                     if let Some((k, v)) = entry.split_once('=') {
@@ -316,18 +324,41 @@ async fn collect(shared: Arc<RunnerShared>, mut stdout: tokio::process::ChildStd
     shared.changed.notify_waiters();
 }
 
+/// Waits for the owned child. Every poll of `child.wait()` (which is where
+/// tokio's `waitpid` reaps it) runs inside the state lock, and the poll that
+/// reaps it also sets `exited` before releasing that lock; [`signal_child`]
+/// holds the same lock and refuses once `exited` is set. So a signal is never
+/// sent to the leader's PID or process group after it was reaped (when the
+/// PID could be recycled). While a stop is in progress a wake is the
+/// leader's exit (pidfd readiness on Linux; on other systems a SIGCHLD that
+/// may also come from another child, which then only shortens the SIGTERM
+/// grace of a workload already being stopped): group members that outlived
+/// the leader are then SIGKILLed while the still-unreaped leader pins the
+/// PGID, and only then is the leader reaped.
 async fn reap(shared: Arc<RunnerShared>, mut child: tokio::process::Child) {
-    let status = child.wait().await;
-    let code = status
-        .ok()
-        .and_then(|s| s.code())
-        .map(i64::from)
-        .unwrap_or(-1);
-    let mut st = shared.lock();
-    st.exited = true;
-    st.exit_code = code;
-    st.blocked = true;
-    drop(st);
+    use std::{future::Future, task::Poll};
+    let wait = child.wait();
+    tokio::pin!(wait);
+    std::future::poll_fn(|cx| {
+        let mut st = shared.lock();
+        if st.stopping {
+            kill_group_locked(&st, nix::sys::signal::Signal::SIGKILL);
+        }
+        match wait.as_mut().poll(cx) {
+            Poll::Ready(status) => {
+                st.exited = true;
+                st.exit_code = status
+                    .ok()
+                    .and_then(|s| s.code())
+                    .map(i64::from)
+                    .unwrap_or(-1);
+                st.blocked = true;
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await;
     shared.changed.notify_waiters();
     let _ = shared.exited_tx.send(true);
 }
@@ -736,21 +767,21 @@ async fn stop_workload(shared: &Arc<RunnerShared>) -> &'static str {
         return "stopped";
     }
     let mut exited = shared.exited_tx.subscribe();
-    let pid = {
-        let st = shared.lock();
+    {
+        let mut st = shared.lock();
         if st.exited {
             return "stopped";
         }
-        st.pid
-    };
+        st.stopping = true;
+    }
     let grace = shared.cfg.io_timeout;
     if shared.cfg.stop_signal == "term" {
-        signal_child(shared, pid, nix::sys::signal::Signal::SIGTERM);
+        signal_child(shared, nix::sys::signal::Signal::SIGTERM);
     } else {
         *shared.effects.lock().await = Sink::Closed;
     }
     if tokio::time::timeout(grace, exited.wait_for(|e| *e)).await.is_err() {
-        signal_child(shared, pid, nix::sys::signal::Signal::SIGKILL);
+        signal_child(shared, nix::sys::signal::Signal::SIGKILL);
         if tokio::time::timeout(grace, exited.wait_for(|e| *e))
             .await
             .is_err()
@@ -761,15 +792,30 @@ async fn stop_workload(shared: &Arc<RunnerShared>) -> &'static str {
     "stopped"
 }
 
-/// Signals only the still-unreaped owned child (never a PID from persisted state).
-fn signal_child(shared: &RunnerShared, pid: i64, signal: nix::sys::signal::Signal) {
+/// Signals the process group led by the still-unreaped owned child (never a
+/// PID from persisted state). The child was spawned with `process_group(0)`,
+/// so while it is unreaped its PID is also its group ID and cannot be
+/// recycled; the group signal reaches wrapper descendants too. The direct
+/// child is signalled as well in case it left its group. The check and the
+/// signal happen under the state lock that [`reap`] holds while reaping.
+fn signal_child(shared: &RunnerShared, signal: nix::sys::signal::Signal) -> bool {
     let st = shared.lock();
-    if st.exited || pid <= 1 {
-        return;
+    kill_group_locked(&st, signal)
+}
+
+/// [`signal_child`] with the state lock already held; false (nothing sent)
+/// once the leader was reaped, for the in-process runner or an invalid PID.
+fn kill_group_locked(st: &RunnerState, signal: nix::sys::signal::Signal) -> bool {
+    if st.exited || st.pid <= 1 || st.pid == i64::from(std::process::id()) {
+        return false;
     }
-    if let Ok(raw) = i32::try_from(pid) {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), signal);
-    }
+    let Ok(raw) = i32::try_from(st.pid) else {
+        return false;
+    };
+    let pid = nix::unistd::Pid::from_raw(raw);
+    let _ = nix::sys::signal::killpg(pid, signal);
+    let _ = nix::sys::signal::kill(pid, signal);
+    true
 }
 
 /// Host-side runner connection (one owned controller connection).
@@ -838,5 +884,93 @@ pub(crate) fn run_nop_runner() -> Result<(), TransportError> {
             stdout.write_all(&out)?;
             stdout.flush()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn alive(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    async fn start_shell(dir: &Path, script: &str, io_timeout: Duration) -> Result<RunnerServer, TransportError> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        RunnerServer::start(RunnerConfig {
+            socket: dir.join("r.sock"),
+            execution: "group-test".to_owned(),
+            plan: Some(RunnerPlan {
+                binary: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()].into(),
+                cwd: dir.display().to_string(),
+                env: vec!["PATH=/usr/bin:/bin".to_owned()].into(),
+            }),
+            io_timeout,
+            stop_signal: "term".to_owned(),
+        })
+        .await
+    }
+
+    // Claim: a stop whose group leader exits on SIGTERM within the grace
+    // still kills a group member that ignores SIGTERM and outlives the
+    // leader (SIGKILL to the PGID before the leader is reaped), and reports
+    // stopped. Limit: one TERM-ignoring member; timing bounds are generous.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_kills_group_members_that_outlive_the_leader() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("rgrp-").tempdir_in("/tmp")?;
+        let pid_file = dir.path().join("member.pid");
+        // The member is its own sh (same process group) that writes its PID
+        // only after its TERM trap is installed.
+        let script = "/bin/sh -c 'trap \"\" TERM; echo $$ > member.pid; while :; do /bin/sleep 0.1; done' & trap 'exit 0' TERM; while :; do /bin/sleep 0.1; done";
+        let server = start_shell(dir.path(), script, Duration::from_secs(3)).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let member = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                break pid;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("member never started".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let leader = server.shared.lock().pid;
+        assert_eq!(nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(member)))?.as_raw(), i32::try_from(leader)?);
+        let began = std::time::Instant::now();
+        assert_eq!(stop_workload(&server.shared).await, "stopped");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while alive(member) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let survived = alive(member);
+        if survived && nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(member))).is_ok_and(|g| i64::from(g.as_raw()) == leader) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(member), nix::sys::signal::Signal::SIGKILL);
+        }
+        assert!(!survived, "TERM-ignoring group member outlived the stop");
+        assert!(began.elapsed() < Duration::from_secs(3), "leader exited on TERM, so no full grace: {:?}", began.elapsed());
+        server.shutdown().await;
+        Ok(())
+    }
+
+    // Claim: once the reap has recorded the leader's exit, signal_child
+    // sends nothing (the PID may be recycled), while it does signal the live
+    // unreaped child (positive control). Limit: shows the exited gate, not a
+    // forced interleaving; the reap/exited atomicity is structural (same
+    // lock critical section).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_signal_after_reap() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("rreap-").tempdir_in("/tmp")?;
+        let server = start_shell(dir.path(), "trap 'exit 0' USR1; while :; do /bin/sleep 0.1; done", Duration::from_secs(2)).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut exited = server.exited();
+        assert!(signal_child(&server.shared, nix::sys::signal::Signal::SIGUSR1), "live child not signalled");
+        tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|e| *e)).await??;
+        assert!(server.shared.lock().exited);
+        assert!(!signal_child(&server.shared, nix::sys::signal::Signal::SIGKILL), "signalled a reaped PID");
+        server.shutdown().await;
+        Ok(())
     }
 }

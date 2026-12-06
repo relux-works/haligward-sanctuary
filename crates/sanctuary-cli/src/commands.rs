@@ -454,6 +454,100 @@ pub(crate) fn provider(f: &Flags) -> Option<String> {
         (!env.is_empty()).then_some(env)
     })
 }
+/// Initial wait for a piped `up` request on stdin.
+const UP_STDIN_PROBE: Duration = Duration::from_millis(50);
+/// Once request bytes arrive, how long split writes may take to complete.
+const UP_STDIN_COMPLETE: Duration = Duration::from_millis(500);
+
+/// True when stdin is a pipe/FIFO (never a TTY, `/dev/null` or a file) that
+/// starts delivering within [`UP_STDIN_PROBE`] and then, within
+/// [`UP_STDIN_COMPLETE`] and at most `MAX_RUNTIME_PROVIDER_RESPONSE` bytes,
+/// a JSON object with a `launch_specs` key: the structured request
+/// `haligward up` sends.
+fn piped_launch_specs_request() -> bool {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let file = std::fs::File::from(fd);
+    if !file.metadata().is_ok_and(|m| m.file_type().is_fifo()) {
+        return false;
+    }
+    // O_NONBLOCK lives on the open file description shared with stdin: a
+    // read after `poll` can then never block (another reader may drain the
+    // pipe in between). The caller's mode is restored afterwards.
+    let Some(restore) = set_nonblocking(&file) else {
+        return false;
+    };
+    let raw = read_pipe_window(&file, UP_STDIN_PROBE, UP_STDIN_COMPLETE, MAX_RUNTIME_PROVIDER_RESPONSE);
+    restore_flags(&file, restore);
+    serde_json::from_slice::<Value>(&raw)
+        .is_ok_and(|v| v.as_object().is_some_and(|o| o.contains_key("launch_specs")))
+}
+
+/// Sets `O_NONBLOCK` on `file` and returns its previous status flags.
+fn set_nonblocking(file: &std::fs::File) -> Option<nix::fcntl::OFlag> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::os::fd::AsRawFd;
+    let flags = OFlag::from_bits_truncate(fcntl(file.as_raw_fd(), FcntlArg::F_GETFL).ok()?);
+    fcntl(file.as_raw_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).ok()?;
+    Some(flags)
+}
+
+/// Restores status flags saved by [`set_nonblocking`].
+fn restore_flags(file: &std::fs::File, flags: nix::fcntl::OFlag) {
+    use std::os::fd::AsRawFd;
+    let _ = nix::fcntl::fcntl(file.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(flags));
+}
+
+/// Reads a pipe on the calling thread without ever blocking past its
+/// windows: every `read` follows a `poll` that reported the pipe readable
+/// (data or hang-up), and on a non-blocking descriptor a read that finds
+/// the pipe drained after all (`WouldBlock`) goes back to the
+/// deadline-bounded `poll`, so an open but silent pipe leaves no blocked
+/// reader behind. Nothing within `probe` yields no bytes; after the first
+/// bytes the window becomes `complete` (split writes) and EOF ends it early.
+/// More than `cap` bytes yields no bytes.
+pub(crate) fn read_pipe_window(file: &std::fs::File, probe: Duration, complete: Duration, cap: usize) -> Vec<u8> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut deadline = std::time::Instant::now() + probe;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let wait = PollTimeout::from(u16::try_from(left.as_millis()).unwrap_or(u16::MAX));
+        let mut fds = [PollFd::new(file.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, wait) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+        let ready = fds
+            .first()
+            .and_then(|fd| fd.revents())
+            .is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP));
+        if !ready {
+            break;
+        }
+        match (&*file).read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.is_empty() {
+                    deadline = std::time::Instant::now() + complete;
+                }
+                raw.extend_from_slice(buf.get(..n).unwrap_or_default());
+                if raw.len() > cap {
+                    return Vec::new();
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => continue,
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
 async fn up(args: &[String]) -> Result<u8> {
     let f = Flags::parse(
         args,
@@ -471,11 +565,13 @@ async fn up(args: &[String]) -> Result<u8> {
     if f.boolean("all", false) && !seats.is_empty() {
         return Err(CliError::args("invalid_seat_selection"));
     }
-    if f.has("haligward-bin") {
-        return Err(CliError::args(
-            "unsupported_haligward_bin: use --runtime-provider",
-        ));
-    }
+    // `--runtime-provider` is accepted as a compatibility no-op: seats always
+    // launch `haligward run`, never a provider's `up --once`.
+    let json = if f.has("json") {
+        f.boolean("json", false)
+    } else {
+        piped_launch_specs_request()
+    };
     let home_dir = home(&f);
     let dry_run = f.boolean("dry-run", false);
     let results = transport::run_up(UpOptions {
@@ -488,12 +584,18 @@ async fn up(args: &[String]) -> Result<u8> {
             .map(|b| enum_flag(&b, "unsupported_interactive_backend"))
             .transpose()?,
         restart: f.boolean("restart", false),
-        dry_run: f.boolean("dry-run", false),
+        dry_run,
         timeout: timeout(&f, "500ms", false)?,
-        runtime_provider: provider(&f),
+        haligward_bin: f.get("haligward-bin").map(str::to_owned),
     })
-    .await?;
-    if f.boolean("json", false) {
+    .await
+    .map_err(|e| match e.code() {
+        "invalid_haligward_bin" | "invalid_seat_name" | "invalid_request" => {
+            CliError::args(e.to_string())
+        }
+        _ => e.into(),
+    })?;
+    if json {
         #[derive(Serialize)]
         struct UpReport<'a> {
             home_dir: &'a std::path::Path,
@@ -517,11 +619,21 @@ async fn up(args: &[String]) -> Result<u8> {
         }
         for r in &results {
             if !r.ok {
-                eprintln!("[ERROR] {}: {}", r.seat, r.message);
+                eprintln!(
+                    "[ERROR] {}: {}{}",
+                    r.seat,
+                    r.code,
+                    if r.message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", r.message)
+                    }
+                );
             } else {
                 let label = match r.action.as_str() {
                     "already_running" | "running" => "RUNNING",
                     "dry_run" | "dry-run" => "DRY-RUN",
+                    "restarted" => "RESTARTED",
                     _ => "STARTED",
                 };
                 println!(

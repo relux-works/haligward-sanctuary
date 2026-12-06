@@ -219,8 +219,14 @@ use only `propext`, `Classical.choice` and `Quot.sound`.
   happened after it was queued, when the capture is blank or not an empty
   prompt, when a workspace-trust prompt is visible, or when its rule no
   longer matches the prompt's status window;
-- `--detach` daemonization with no file-descriptor leaks, `list`, `doctor`,
-  `up` and `runtime-provider/v1` delegation.
+- `--detach` daemonization with no file-descriptor leaks, `list`, `doctor`
+  and `runtime-provider/v1` delegation;
+- `up`: declarative seats from `sessions/<seat>/launch.json`, each launched
+  with the canonical `haligward run ... --no-save` (native PTY, tmux or
+  headless runner plan), strict `launch-spec/v1` validation and POSIX
+  single-quoting. The executable comes from `--haligward-bin`, `HALIGWARD_BIN`,
+  `PATH` or `~/.local/bin/haligward`. Contract:
+  [`docs/SESSION_HOST_PORTABILITY.md` section 3.6](docs/SESSION_HOST_PORTABILITY.md#36-declarative-seats-launchjson-and-up).
 
 Its integration tests (`crates/sanctuary-transport/tests/`) run only inside
 fresh `/tmp/sanctuary-test-*` homes. They drive real hosts in-process or
@@ -331,6 +337,7 @@ a clean tree must show no diff afterwards. It needs the pinned
 | macOS ps | `/bin/ps -p PID -o stat=` in `TestOwnedKernelChildLifecycle` | Non-reaping state observation of the explicitly owned child; no process discovery |
 | Rust (Edition 2024) / cargo | `rust-test --remote HOST lint\|test\|prop` (see `rust-testing.toml`) | Clippy, nextest, doctest and proptest verdicts as JSON/compact reports; build output in the host's cargo target directory |
 | Remote TLS pinning tests | `cargo test -p sanctuary-transport --test tls_pinning`; `cargo test -p sanctuary-transport tls::`; `cargo test -p sanctuary-cli --test cli_tls_pinning`; `go test -count=1 -run 'RemoteTLS\|HostIdentity\|HostPub\|HostHome\|HostKeyHome\|KnownHosts\|ServerKey\|ResolveServerPins\|RotatingHostCert\|VerifyEd25519Leaf\|Identity\|EmptyPin\|TLSHostPublicKey\|LeafIO' ./internal/sessionhost`; `go test -count=1 -run RemotePins ./internal/sanctuarycli` | Rogue-server/MITM, expiry, forged-signature, resumption, identity-vector, leaf-hygiene and known_hosts verdicts on stdout; private temporary homes only |
+| Declarative `up` tests | `cargo test -p sanctuary-cli --test blackbox_up`; `cargo test -p sanctuary-wire --test contracts`; `cargo test -p sanctuary-transport ops::tests`; `cargo test -p sanctuary-transport --test ops`; `go test -race -count=1 ./internal/launchspec ./internal/sanctuarycli` (the end-to-end tests build `./cmd/haligward-sanctuary`; the tmux case needs `tmux`); `go test -race -count=1 -run 'PlanUp\|ShellQuote\|ResolveHaligward\|RunnerPlanEnv\|ResumeStopped\|StopStaysStopped' ./internal/sessionhost`; `go test -race -count=1 -run FreshRunnerAdoptsSequenceBaseOnce ./internal/runner` | Dry-run plans, validation refusals, shell-injection, restart/resume, tmux ownership and headless verdicts on stdout; private `/tmp` homes, a fake `haligward` and a private tmux server (`TMUX_TMPDIR`) only |
 | Workspace-trust precedence and anti-spoofing tests (`HS-WAKE-009`) | `cargo test -p sanctuary-transport --test unstuck_trust`; `cargo test -p sanctuary-transport unstuck`; `go test -count=1 ./internal/unstuck`; `go test -count=1 -run 'WorkspaceTrust\|MixedPane\|Spoof\|WithoutPrompt\|GenerationIndicator\|HeadlessProtocolStdout\|HeadlessTicker\|SecurityStopBlocksUnstuck\|IdenticalRedraw\|FullScreenTrust\|StaticModal\|UnstuckAdmitted\|UnstuckBaseline\|SuperviseInteractive\|EvaluateUnstuck\|FlushDiscards' ./internal/sessionhost` | Notify-only and zero-keystroke verdicts on stdout, including the live supervision tick, native-PTY redraws and the headless ticker |
 | Shell conformance | `cargo build -p sanctuary-cli -p sanctuary-conformance`; `target/debug/sanctuary-conformance --suite shell --rust-bin target/debug/haligward-sanctuary --go-bin GO_BIN` | Per-vector PASS/FAIL lines on stdout (`SHELL-V05` covers TLS pinning) |
 | Charon + Aeneas | `scripts/verify-lean.sh` (`charon cargo --preset=aeneas -- --no-default-features`; `aeneas -backend lean`) | `lean/sanctuary_core.llbc` (ignored) and the generated `lean/SanctuaryCore/SanctuaryCore.lean` |

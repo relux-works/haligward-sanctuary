@@ -17,7 +17,11 @@ mod util;
 mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
-pub use ops::{build_up_start_args, resolve_runtime_provider, runtime_provider_call};
+pub use ops::{
+    HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION, UpLaunch,
+    build_haligward_run_args, build_up_launch, resolve_haligward_bin, resolve_runtime_provider,
+    runner_plan_env, runner_plan_env_with, runtime_provider_call, shell_join, shell_quote_arg,
+};
 pub use tls::{
     AUTHORIZED_KEYS_FILE, HOST_KEY_FILE, HOST_PUB_FILE, HostKeyInfo, KNOWN_HOSTS_FILE, KnownHost,
     ServerPinSource, ed25519_fingerprint, format_authorized_key, generate_identity_file,
@@ -299,6 +303,10 @@ pub struct HostConfig {
     pub supervisor_socket: Option<PathBuf>,
     pub auto_supervisor_hook: bool,
     pub fresh: bool,
+    /// Opt-in (`--resume-stopped`, emitted by `up`): reopen a seat whose
+    /// persisted state carries an ordinary `stop` latch. Never overrides a
+    /// security stop or an unknown fence; `false` keeps the stop latch.
+    pub resume_stopped: bool,
     pub plan: Option<RunnerPlan>,
     pub spawn_runner: bool,
     pub runtime_provider: Option<String>,
@@ -344,6 +352,7 @@ impl HostConfig {
             supervisor_socket: None,
             auto_supervisor_hook: false,
             fresh: false,
+            resume_stopped: false,
             plan: None,
             spawn_runner: true,
             runtime_provider: None,
@@ -384,20 +393,25 @@ pub async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, TransportEr
     ops::run_doctor(opts).await
 }
 
-#[derive(Clone, Debug)]
+/// `up` selection and launch options. Seats launch the canonical
+/// `haligward run` (see [`build_haligward_run_args`]).
+#[derive(Clone, Debug, Default)]
 pub struct UpOptions {
     pub home_dir: PathBuf,
     pub seats: Vec<String>,
     pub all: bool,
     pub tag: Option<String>,
+    /// Interactive backend override; ignored for headless seats.
     pub backend: Option<WireInteractiveBackend>,
     pub restart: bool,
     pub dry_run: bool,
     pub timeout: Duration,
-    pub runtime_provider: Option<String>,
+    /// Explicit `--haligward-bin`; `Some("")` fails closed (see
+    /// [`resolve_haligward_bin`]).
+    pub haligward_bin: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpSeatResult {
     pub seat: String,
     pub action: String,
@@ -406,6 +420,17 @@ pub struct UpSeatResult {
     pub code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sanctuary_args: Vec<String>,
+    /// `haligward run ...` argv without the binary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub haligward_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tmux_command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_plan: Option<RunnerPlan>,
 }
 
 pub async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, TransportError> {

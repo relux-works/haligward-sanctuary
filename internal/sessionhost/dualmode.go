@@ -561,6 +561,21 @@ func (h *Host) interactiveSessionIDForLocked(backendName string) string {
 	return "sanctuary-" + h.state.Execution
 }
 
+// StopOwnedInteractive terminates the host-owned native PTY session of an
+// interactive seat (Rust `op_stop` parity) so the host loop exits after a
+// `stop`. Tmux sessions are not owned by the host and are left untouched.
+func (h *Host) StopOwnedInteractive(ctx context.Context) error {
+	h.mu.Lock()
+	if h.state.Mode != ModeInteractive || h.effectiveInteractiveBackendLocked() != BackendNative {
+		h.mu.Unlock()
+		return nil
+	}
+	backend := h.interactiveBackendLocked()
+	sessionID := h.interactiveSessionIDForLocked(BackendNative)
+	h.mu.Unlock()
+	return backend.Stop(ctx, sessionID)
+}
+
 func (h *Host) InteractiveSessionID() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()

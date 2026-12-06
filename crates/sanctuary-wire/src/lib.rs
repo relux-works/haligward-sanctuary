@@ -6,6 +6,7 @@
 
 mod codec;
 mod enums;
+mod launch;
 mod model;
 mod notice;
 pub mod osc7501;
@@ -13,6 +14,7 @@ mod rpc;
 
 pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, to_go_json, to_go_json_pretty};
 pub use enums::*;
+pub use launch::*;
 pub use model::*;
 pub use notice::{NoticeError, digest_notice_mode, is_scalar, validate_notice, validate_selection};
 pub use osc7501::{

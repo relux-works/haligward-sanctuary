@@ -460,6 +460,13 @@ pub struct LaunchSpec {
     pub backend: String,
     #[serde(skip_serializing_if = "GoSlice::is_empty")]
     pub tags: GoSlice<String>,
+    /// `""` (interactive), `"interactive"` or `"headless"`; omitted when empty
+    /// so specs without it keep the exact 13-field JSON shape.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    /// Forwarded verbatim after `--` to `haligward run`; omitted when empty.
+    #[serde(skip_serializing_if = "GoSlice::is_empty")]
+    pub extra_args: GoSlice<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

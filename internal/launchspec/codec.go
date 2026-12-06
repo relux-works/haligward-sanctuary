@@ -7,11 +7,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// DecodeSpec strictly parses JSON into a validated LaunchSpec, rejecting
-// unknown fields (including any attempt to store raw shell commands).
+// DecodeSpec strictly parses JSON into a validated LaunchSpec (Rust serde
+// parity): unknown fields (including any attempt to store raw shell
+// commands), duplicate keys, keys differing only in case and null for a
+// string field are refused.
 func DecodeSpec(raw []byte) (LaunchSpec, error) {
+	if err := checkStrictObject(raw, specFieldKinds); err != nil {
+		return LaunchSpec{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var spec LaunchSpec
@@ -22,28 +28,31 @@ func DecodeSpec(raw []byte) (LaunchSpec, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return LaunchSpec{}, fmt.Errorf("%w: trailing JSON tokens", ErrInvalidSpec)
 	}
-	spec = spec.Normalize()
 	if err := spec.Validate(); err != nil {
 		return LaunchSpec{}, err
 	}
-	return spec, nil
+	return spec.Normalize(), nil
 }
 
-// LoadSpec reads and validates seats/<name>/launch.json from path.
+// LoadSpec reads (see ReadSeatFile) and validates seats/<name>/launch.json.
 func LoadSpec(path string) (LaunchSpec, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := ReadSeatFile(path)
 	if err != nil {
 		return LaunchSpec{}, err
 	}
 	return DecodeSpec(raw)
 }
 
-// SaveSpec validates and atomically writes LaunchSpec to path with 0600 mode.
+// SaveSpec validates and atomically writes LaunchSpec to path with 0600 mode,
+// defaulting an empty Version to CurrentVersion.
 func SaveSpec(path string, spec LaunchSpec) error {
-	spec = spec.Normalize()
+	if strings.TrimSpace(spec.Version) == "" {
+		spec.Version = CurrentVersion
+	}
 	if err := spec.Validate(); err != nil {
 		return err
 	}
+	spec = spec.Normalize()
 	data, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return err
@@ -52,8 +61,12 @@ func SaveSpec(path string, spec LaunchSpec) error {
 	return writeFileAtomic0600(path, data)
 }
 
-// DecodeRuntime strictly parses a RuntimeSnapshot from JSON.
+// DecodeRuntime strictly parses a RuntimeSnapshot from JSON with the same
+// key rules as DecodeSpec; the version must be exactly CurrentRuntimeVersion.
 func DecodeRuntime(raw []byte) (RuntimeSnapshot, error) {
+	if err := checkStrictObject(raw, runtimeFieldKinds); err != nil {
+		return RuntimeSnapshot{}, fmt.Errorf("%w: %v", ErrInvalidRuntime, err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var rt RuntimeSnapshot
@@ -64,18 +77,16 @@ func DecodeRuntime(raw []byte) (RuntimeSnapshot, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return RuntimeSnapshot{}, fmt.Errorf("%w: trailing JSON tokens", ErrInvalidRuntime)
 	}
-	if rt.Version == "" {
-		rt.Version = CurrentRuntimeVersion
-	}
 	if rt.Version != CurrentRuntimeVersion {
 		return RuntimeSnapshot{}, fmt.Errorf("%w: unsupported version %q", ErrInvalidRuntime, rt.Version)
 	}
 	return rt, nil
 }
 
-// LoadRuntime reads runtime.json if present; returns os.ErrNotExist if absent.
+// LoadRuntime reads runtime.json (see ReadSeatFile) if present; an absent
+// file returns an error matching os.ErrNotExist.
 func LoadRuntime(path string) (RuntimeSnapshot, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := ReadSeatFile(path)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}

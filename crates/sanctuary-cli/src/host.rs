@@ -18,7 +18,7 @@ pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
         "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider",
-        "auto-supervisor-hook detach fresh __detached-child",
+        "auto-supervisor-hook detach fresh resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;
     Ok(flags)
@@ -199,10 +199,21 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         supervisor_socket: f.optional("supervisor-socket").map(PathBuf::from),
         auto_supervisor_hook: f.boolean("auto-supervisor-hook", true),
         fresh: f.boolean("fresh", false),
+        resume_stopped: f.boolean("resume-stopped", false),
         plan,
         spawn_runner: command == "start",
         runtime_provider,
     })
+}
+/// Interactive `start` without `--plan` drives either a native PTY command
+/// (`--cmd`) or a managed tmux session (`--tmux-session`): its runner is the
+/// internal no-op runner, never a plan read from stdin.
+fn uses_nop_runner(cfg: &HostConfig) -> bool {
+    cfg.mode == WireMode::Interactive
+        && match cfg.interactive_backend {
+            WireInteractiveBackend::Native => cfg.cmd.is_some(),
+            WireInteractiveBackend::Tmux => cfg.tmux_session.is_some(),
+        }
 }
 pub(crate) fn needs_provider_bridge(f: &Flags) -> bool {
     f.optional("native-release").is_some() || f.optional("codex-policy").is_some()
@@ -211,13 +222,10 @@ fn read_plan(f: &Flags, cfg: &HostConfig) -> Result<(Option<RunnerPlan>, Option<
     if !cfg.spawn_runner {
         return Ok((None, None));
     }
-    if f.optional("plan").is_none()
-        && cfg.mode == WireMode::Interactive
-        && cfg.interactive_backend == WireInteractiveBackend::Native
-        && cfg.cmd.is_some()
-    {
-        // Keep the control runner alive independently of the native PTY,
-        // matching Go's useNopRunner path. No stdin read is needed here.
+    if f.optional("plan").is_none() && uses_nop_runner(cfg) {
+        // Keep the control runner alive independently of the native PTY or
+        // the managed tmux session, matching Go's useNopRunner path. No
+        // stdin read is needed here.
         return Ok((
             Some(RunnerPlan {
                 binary: std::env::current_exe()?.to_string_lossy().into_owned(),
@@ -334,6 +342,37 @@ mod tests {
         assert_eq!(plan.args.as_slice(), &["__nop-runner"]);
         assert_eq!(plan.cwd, cfg.workspace.to_string_lossy());
         assert!(stdin_plan.is_none());
+        Ok(())
+    }
+
+    // Claim: an interactive tmux `start` with `--tmux-session` and no
+    // `--plan` uses the no-op control runner without reading stdin (a fresh
+    // `up` tmux seat needs no runner plan), and `--resume-stopped` defaults
+    // to false and is parsed when given.
+    #[test]
+    fn tmux_session_uses_nop_plan_and_resume_flag_parses() -> Result<()> {
+        let home = tempfile::Builder::new()
+            .prefix("scli-")
+            .tempdir_in("/tmp")?;
+        let base = vec![
+            "--home".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+            "--execution=pane".to_owned(),
+            "--mode=interactive".to_owned(),
+            "--interactive-backend=tmux".to_owned(),
+            "--tmux-session=pane".to_owned(),
+            "--adapter=json-fixture".to_owned(),
+        ];
+        let parsed = flags(&base)?;
+        let cfg = config("start", &parsed, None)?;
+        assert!(!cfg.resume_stopped);
+        let (plan, stdin_plan) = read_plan(&parsed, &cfg)?;
+        let plan = plan.ok_or_else(|| CliError::runtime("missing tmux control plan"))?;
+        assert_eq!(plan.args.as_slice(), &["__nop-runner"]);
+        assert!(stdin_plan.is_none());
+        let mut resumed = base.clone();
+        resumed.push("--resume-stopped=true".to_owned());
+        assert!(config("start", &flags(&resumed)?, None)?.resume_stopped);
         Ok(())
     }
 }

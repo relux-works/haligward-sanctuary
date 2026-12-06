@@ -280,6 +280,34 @@ pub(crate) fn guard_of(s: &State) -> SessionGuardState {
     }
 }
 
+/// `--resume-stopped`: clears an ordinary persisted `stop` latch so a
+/// restarted seat accepts and delivers notices again. Goals, reminders,
+/// WakeHooks, records and the sequence are untouched; the caller still
+/// advances the epoch. A security stop (either field), an unknown fence or an
+/// unknown pre-freeze fence is never overridden; a frozen seat stays frozen
+/// and only its saved fence is reopened. Only fixture adapters reach this
+/// (`Host::new` refuses others), so the synthetic input state is reset to
+/// `idle`. Returns whether the latch was cleared.
+pub(crate) fn resume_stopped_state(s: &mut State) -> bool {
+    let fence = s.fence.unwrap_or(WireFence::Unknown);
+    if !s.stop_requested
+        || s.security_stopped
+        || s.input_state == Some(WireInputState::SecurityStop)
+        || fence == WireFence::Unknown
+        || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown)
+    {
+        return false;
+    }
+    s.stop_requested = false;
+    if s.frozen {
+        s.pre_freeze_fence = Some(WireFence::Open);
+    } else {
+        s.fence = Some(WireFence::Open);
+    }
+    s.input_state = Some(WireInputState::Idle);
+    true
+}
+
 pub(crate) fn apply_guard(s: &mut State, g: SessionGuardState) {
     s.fence = Some(g.fence.into());
     s.pre_freeze_fence = g.frozen.then(|| g.pre_freeze_fence.into());
@@ -661,12 +689,15 @@ impl Host {
             return Err(coded("unsupported_adapter"));
         }
         let mut state = match prior {
-            Some(prior) => {
+            Some(mut prior) => {
                 if prior.execution != cfg.execution {
                     return Err(coded("stored_plan_conflict"));
                 }
                 if prior.adapter != cfg.adapter {
                     return Err(coded("stored_plan_conflict"));
+                }
+                if cfg.resume_stopped {
+                    resume_stopped_state(&mut prior);
                 }
                 prior
             }
@@ -4113,5 +4144,54 @@ mod tests {
             "security_stopped must suppress OSC 7501 intervention hooks"
         );
         Ok(())
+    }
+
+    // Claim (`--resume-stopped`): an ordinary stop latch on an open or held
+    // fence is cleared, the fence reopened and the fixture input reset to
+    // idle while goals/hooks/records/sequence stay untouched (positive
+    // control); a frozen seat keeps its freeze and only its saved fence
+    // reopens. A security stop (either field), an unknown fence, an unknown
+    // pre-freeze fence and a state without a stop latch are never changed.
+    #[test]
+    fn resume_stopped_state_clears_only_ordinary_stop() {
+        let stopped = |fence: WireFence| State {
+            fence: Some(fence),
+            input_state: Some(WireInputState::Busy),
+            stop_requested: true,
+            sequence: 7,
+            wake_hooks: GoSlice::from(vec![WakeHook { id: "keep".into(), ..WakeHook::default() }]),
+            ..open_state()
+        };
+        for fence in [WireFence::Open, WireFence::Held] {
+            let mut s = stopped(fence);
+            assert!(resume_stopped_state(&mut s), "{fence:?}");
+            assert!(!s.stop_requested);
+            assert_eq!((s.fence, s.input_state), (Some(WireFence::Open), Some(WireInputState::Idle)));
+            assert_eq!((s.sequence, s.wake_hooks.len()), (7, 1));
+        }
+        let mut frozen = State { frozen: true, pre_freeze_fence: Some(WireFence::Held), ..stopped(WireFence::Held) };
+        assert!(resume_stopped_state(&mut frozen));
+        assert!(frozen.frozen && !frozen.stop_requested);
+        assert_eq!((frozen.fence, frozen.pre_freeze_fence), (Some(WireFence::Held), Some(WireFence::Open)));
+
+        type Edit = fn(&mut State);
+        let refused: [(&str, Edit); 6] = [
+            ("security_stopped", |s| s.security_stopped = true),
+            ("security_input", |s| s.input_state = Some(WireInputState::SecurityStop)),
+            ("unknown", |s| s.fence = Some(WireFence::Unknown)),
+            ("missing", |s| s.fence = None),
+            ("frozen_unknown", |s| {
+                s.frozen = true;
+                s.pre_freeze_fence = Some(WireFence::Unknown);
+            }),
+            ("not_stopped", |s| s.stop_requested = false),
+        ];
+        for (name, edit) in refused {
+            let mut s = stopped(WireFence::Held);
+            edit(&mut s);
+            let before = s.clone();
+            assert!(!resume_stopped_state(&mut s), "{name}");
+            assert_eq!(s, before, "{name} must leave the state untouched");
+        }
     }
 }

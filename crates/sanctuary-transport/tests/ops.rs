@@ -66,40 +66,180 @@ async fn doctor_findings() -> TestResult {
 fn up(home: &std::path::Path) -> UpOptions {
     UpOptions {
         home_dir: home.to_path_buf(),
-        seats: Vec::new(),
-        all: false,
-        tag: None,
-        backend: None,
-        restart: false,
         dry_run: true,
         timeout: Duration::from_millis(300),
-        runtime_provider: Some("fixture-provider".to_owned()),
+        haligward_bin: Some("/opt/fixture/bin/haligward".to_owned()),
+        ..UpOptions::default()
     }
 }
 
-// Claim: `up --dry-run` plans argv (no shell string from launch.json) for
-// matching seats, honours `--tag`, rejects ambiguous selectors and reports a
-// seat/directory mismatch as an error instead of starting it.
+// Claim: `up --dry-run` plans the canonical `haligward run ... --no-save`
+// argv for matching seats (never a provider `up --once`), honours `--tag`,
+// rejects ambiguous selectors, and reports a seat/directory mismatch and a
+// non-`launch-spec/v1` version as errors instead of starting them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_dry_run_plans_seats() -> TestResult {
     let home = tmp_home()?;
-    for (dir, seat, tag) in [("alpha", "alpha", "core"), ("beta", "beta", "edge"), ("gamma", "not-gamma", "core")] {
+    for (dir, seat, tag, version) in [
+        ("alpha", "alpha", "core", "launch-spec/v1"),
+        ("beta", "beta", "edge", "launch-spec/v1"),
+        ("gamma", "not-gamma", "core", "launch-spec/v1"),
+        ("delta", "delta", "core", "1"),
+    ] {
         let d = home.path().join("sessions").join(dir);
         std::fs::create_dir_all(&d)?;
-        std::fs::write(d.join("launch.json"), serde_json::json!({"version": "1", "seat": seat, "harness": "codex", "tags": [tag]}).to_string())?;
+        std::fs::write(d.join("launch.json"), serde_json::json!({"version": version, "seat": seat, "harness": "codex", "tags": [tag]}).to_string())?;
     }
     let mut ambiguous = up(home.path());
     ambiguous.all = true;
     ambiguous.seats = vec!["alpha".to_owned()];
     assert_eq!(run_up(ambiguous).await.err().map(|e| e.code().to_owned()).as_deref(), Some("invalid_request"));
     let mut tagged = up(home.path());
-    tagged.tag = Some("core".to_owned());
+    tagged.tag = Some("CORE".to_owned());
     let plan = run_up(tagged).await?;
     let alpha = plan.iter().find(|r| r.seat == "alpha").ok_or("alpha not planned")?;
     assert_eq!(alpha.action, "dry_run");
-    assert!(alpha.message.contains("--execution alpha") && alpha.message.contains(" up alpha --once"));
+    assert_eq!(
+        alpha.haligward_args,
+        ["run", "codex_cli", "--seat", "alpha", "--no-save"].map(str::to_owned)
+    );
+    let cmd = alpha.sanctuary_args.last().ok_or("missing --cmd value")?;
+    assert_eq!(cmd, "/opt/fixture/bin/haligward run codex_cli --seat alpha --no-save");
+    assert!(!alpha.message.contains(" up ") && !alpha.message.contains("--once"), "{}", alpha.message);
+    assert!(!alpha.sanctuary_args.iter().any(|a| a == "--fresh"));
     assert!(plan.iter().all(|r| r.seat != "beta"));
     assert!(plan.iter().any(|r| r.seat == "gamma" && !r.ok && r.code == "invalid_seat_launch_spec"));
+    let delta = plan.iter().find(|r| r.seat == "delta").ok_or("delta not reported")?;
+    assert!(!delta.ok && delta.code == "invalid_seat_launch_spec" && delta.message.contains("version"), "{delta:?}");
+    Ok(())
+}
+
+// Claim: a `sessions` path that exists but cannot be listed (here a regular
+// file, ENOTDIR) fails list/doctor/up closed with `sessions_unreadable`
+// instead of looking like an empty fleet, while an absent `sessions`
+// directory is an empty fleet (positive control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_sessions_dir_propagates() -> TestResult {
+    let home = tmp_home()?;
+    assert!(list_sessions(home.path(), false, Duration::from_secs(1)).await?.is_empty());
+    let mut all = up(home.path());
+    all.all = true;
+    assert!(run_up(all.clone()).await?.is_empty());
+    std::fs::write(home.path().join("sessions"), b"not a directory")?;
+    let code = |r: Result<(), sanctuary_transport::TransportError>| r.err().map(|e| e.code().to_owned());
+    assert_eq!(
+        code(list_sessions(home.path(), false, Duration::from_secs(1)).await.map(|_| ())).as_deref(),
+        Some("sessions_unreadable")
+    );
+    assert_eq!(code(run_up(all).await.map(|_| ())).as_deref(), Some("sessions_unreadable"));
+    let doctor = run_doctor(DoctorOptions {
+        home_dir: home.path().to_path_buf(),
+        execution: None,
+        active_only: false,
+        check_clis: false,
+        runtime_provider: None,
+        timeout: Duration::from_secs(1),
+    })
+    .await;
+    assert_eq!(code(doctor.map(|_| ())).as_deref(), Some("sessions_unreadable"));
+    Ok(())
+}
+
+// Claim: planning refuses, before any stop or spawn, a symlinked seat
+// directory, a symlinked launch.json, a present-but-invalid runtime.json
+// (corrupt, foreign seat, option-like conversation ID) and a headless runner
+// plan whose JSON exceeds 65536 bytes, each as `invalid_seat_launch_spec`;
+// the same seat with no runtime.json is planned (positive control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
+    let home = tmp_home()?;
+    let sessions = home.path().join("sessions");
+    let seat = |name: &str, spec: serde_json::Value| -> TestResult {
+        let d = sessions.join(name);
+        std::fs::create_dir_all(&d)?;
+        std::fs::write(d.join("launch.json"), spec.to_string())?;
+        Ok(())
+    };
+    seat("ok", serde_json::json!({"version": "launch-spec/v1", "seat": "ok", "harness": "codex", "resume": "last"}))?;
+    let mut opts = up(home.path());
+    opts.seats = vec!["ok".to_owned()];
+    let planned = run_up(opts.clone()).await?;
+    assert!(planned.first().is_some_and(|r| r.ok && r.haligward_args.contains(&"--continue".to_owned())), "{planned:?}");
+    let rt = sessions.join("ok").join("runtime.json");
+    for bad in [
+        "{corrupt",
+        r#"{"version":"seat-runtime/v1","seat":"other","last_conversation_id":"c"}"#,
+        r#"{"version":"seat-runtime/v1","seat":"ok","last_conversation_id":"--exec"}"#,
+    ] {
+        std::fs::write(&rt, bad)?;
+        let r = run_up(opts.clone()).await?;
+        assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("runtime.json")), "{bad}: {r:?}");
+    }
+    std::fs::remove_file(&rt)?;
+
+    std::os::unix::fs::symlink(sessions.join("ok"), sessions.join("linked"))?;
+    opts.seats = vec!["linked".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("symlink")), "{r:?}");
+
+    std::fs::create_dir_all(sessions.join("lj"))?;
+    std::os::unix::fs::symlink(sessions.join("ok").join("launch.json"), sessions.join("lj").join("launch.json"))?;
+    opts.seats = vec!["lj".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("symlink")), "{r:?}");
+
+    let big: Vec<String> = (0..20).map(|i| format!("{i}{}", "x".repeat(4000))).collect();
+    seat("huge", serde_json::json!({"version": "launch-spec/v1", "seat": "huge", "harness": "codex", "mode": "headless", "extra_args": big}))?;
+    opts.seats = vec!["huge".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("65536")), "{r:?}");
+    seat("small", serde_json::json!({"version": "launch-spec/v1", "seat": "small", "harness": "codex", "mode": "headless", "extra_args": ["x"]}))?;
+    opts.seats = vec!["small".to_owned()];
+    let r = run_up(opts).await?;
+    assert!(r.first().is_some_and(|r| r.ok && r.action == "dry_run"), "{r:?}");
+    Ok(())
+}
+
+// Claim: run_up never plans or starts a seat whose host is indeterminate:
+// with a regular file at host.sock it reports host_unavailable (and
+// restart_stop_failed under --restart), for a dry run and for a real run
+// (which then spawns nothing: no host.log appears); a positional-array
+// launch.json is invalid_seat_launch_spec; the same seat with host.sock
+// removed plans normally (positive control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_fails_closed_on_indeterminate_host() -> TestResult {
+    let home = tmp_home()?;
+    let dir = home.path().join("sessions").join("p");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(dir.join("launch.json"), serde_json::json!({"version": "launch-spec/v1", "seat": "p", "harness": "codex"}).to_string())?;
+    std::fs::write(dir.join("host.sock"), b"not a socket")?;
+    for (dry_run, restart, code) in [
+        (true, false, "host_unavailable"),
+        (true, true, "restart_stop_failed"),
+        (false, false, "host_unavailable"),
+        (false, true, "restart_stop_failed"),
+    ] {
+        let mut opts = up(home.path());
+        opts.seats = vec!["p".to_owned()];
+        opts.dry_run = dry_run;
+        opts.restart = restart;
+        let r = run_up(opts).await?;
+        assert!(
+            r.first().is_some_and(|r| !r.ok && r.code == code && r.message.contains("not a socket")),
+            "dry_run={dry_run} restart={restart}: {r:?}"
+        );
+    }
+    assert!(!dir.join("host.log").exists(), "an indeterminate seat was started");
+    std::fs::write(dir.join("launch.json"), r#"["launch-spec/v1","p","","codex"]"#)?;
+    let mut opts = up(home.path());
+    opts.seats = vec!["p".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec"), "{r:?}");
+    std::fs::write(dir.join("launch.json"), serde_json::json!({"version": "launch-spec/v1", "seat": "p", "harness": "codex"}).to_string())?;
+    std::fs::remove_file(dir.join("host.sock"))?;
+    let r = run_up(opts).await?;
+    assert!(r.first().is_some_and(|r| r.ok && r.action == "dry_run"), "{r:?}");
     Ok(())
 }
 

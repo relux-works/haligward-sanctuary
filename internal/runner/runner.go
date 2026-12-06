@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -557,7 +558,9 @@ func (s *Server) receipt(conn *net.UnixConn, req Request) Response {
 		return s.snapshotLocked("stale_controller")
 	}
 	digest, err := hex.DecodeString(req.Digest)
-	if err != nil || len(digest) != sha256.Size || req.Sequence == 0 || req.Sequence > MaxWrites || len(req.Data) != 0 || req.Offset != 0 {
+	// Receipts are looked up by the accepted sequence ID: a resumed host
+	// writes past MaxWrites in ID space while retaining at most MaxWrites.
+	if err != nil || len(digest) != sha256.Size || req.Sequence == 0 || len(req.Data) != 0 || req.Offset != 0 {
 		return s.snapshotLocked("invalid_receipt")
 	}
 	prior, ok := s.writes[req.Sequence]
@@ -586,7 +589,15 @@ func (s *Server) write(conn *net.UnixConn, req Request) Response {
 		}
 		return s.snapshotLocked(prior.code)
 	}
-	if s.blocked || s.exited || req.Sequence != s.seq+1 || len(req.Data) == 0 || len(req.Data) > MaxWrite || len(s.writes) >= MaxWrites {
+	// Strictly monotonic: the next sequence, or a fresh runner adopting the
+	// host's monotonic base on its very first write (Rust runner parity), so
+	// a host resumed onto a new runner instance keeps its persisted sequence.
+	// Sequence 0 is never accepted and the successor of math.MaxUint64 never
+	// wraps to 0. MaxWrites bounds the retained writes of this runner, not
+	// the sequence ID value.
+	monotonic := req.Sequence != 0 &&
+		((s.seq != math.MaxUint64 && req.Sequence == s.seq+1) || (len(s.writes) == 0 && req.Sequence > s.seq))
+	if s.blocked || s.exited || !monotonic || len(req.Data) == 0 || len(req.Data) > MaxWrite || len(s.writes) >= MaxWrites {
 		defer s.mu.Unlock()
 		return s.snapshotLocked("write_refused")
 	}

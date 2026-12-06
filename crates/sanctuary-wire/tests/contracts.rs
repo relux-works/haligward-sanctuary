@@ -287,3 +287,195 @@ fn free_form_wake_events_and_request_strings() -> TestResult {
     assert_eq!(request.notice, Notice::default());
     Ok(())
 }
+
+const LAUNCH_13: &str = r#"{"version":"launch-spec/v1","seat":"s","environment":"e","harness":"fixture","model":"m","effort":"low","permissions":"p","cwd":"/tmp","workspaces":["/tmp/a"],"resume":"r","supervisor":"sup","backend":"native","tags":["tag"]}"#;
+
+// Claim: a LaunchSpec without mode/extra_args keeps the exact 13-field Go
+// JSON (byte-identical round trip), and the two new optional fields are
+// appended in Go declaration order only when non-empty.
+#[test]
+fn launch_spec_keeps_13_field_shape() -> TestResult {
+    round_trip::<LaunchSpec>(LAUNCH_13)?;
+    let mut spec: LaunchSpec = serde_json::from_str(LAUNCH_13)?;
+    spec.extra_args = GoSlice::from(Vec::new());
+    assert_eq!(to_go_json(&spec)?, LAUNCH_13);
+    spec.mode = "headless".into();
+    spec.extra_args = GoSlice::from(vec!["--x".to_owned()]);
+    let full = to_go_json(&spec)?;
+    assert!(full.ends_with(r#""tags":["tag"],"mode":"headless","extra_args":["--x"]}"#), "{full}");
+    round_trip::<LaunchSpec>(&full)?;
+    assert!(serde_json::from_str::<LaunchSpec>(r#"{"version":"launch-spec/v1","cmd":"rm -rf /"}"#).is_err());
+    Ok(())
+}
+
+fn launch(json: serde_json::Value) -> Result<LaunchSpec, Box<dyn std::error::Error>> {
+    let mut base = serde_json::json!({"version": "launch-spec/v1", "seat": "cto", "harness": "claude"});
+    if let (Some(b), Some(o)) = (base.as_object_mut(), json.as_object()) {
+        for (k, v) in o {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(serde_json::from_value(base)?)
+}
+
+// Claim: validate() accepts a maximal valid spec (positive control) and
+// normalizes aliases/case, while each single-field violation of the closed
+// launch-spec/v1 contract is refused with a field-specific message.
+#[test]
+fn launch_spec_validation_table() -> TestResult {
+    let ok = launch(serde_json::json!({
+        "environment": "lead.v2", "model": "m-1", "effort": "xhigh", "permissions": "YOLO",
+        "cwd": "/w d", "workspaces": [" /a "], "resume": "Continue", "supervisor": "boss",
+        "backend": "Tmux", "tags": ["x", " x "], "mode": "Interactive",
+        "extra_args": ["--flag", "-x", "$(touch m)", "it's"]
+    }))?
+    .validate()?;
+    assert_eq!(
+        (ok.harness.as_str(), ok.permissions.as_str(), ok.backend.as_str(), ok.mode.as_str()),
+        ("claude_code", "yolo", "tmux", "interactive")
+    );
+    assert_eq!(ok.tags.as_slice(), ["x"]);
+    assert_eq!(ok.workspaces.as_slice(), ["/a"]);
+    assert_eq!(ok.extra_args.as_slice(), ["--flag", "-x", "$(touch m)", "it's"]);
+    for (alias, canonical) in [("codex", "codex_cli"), ("agy", "antigravity"), ("kimi", "kimi_code"), ("fixture", "fixture")] {
+        assert_eq!(launch(serde_json::json!({"harness": alias}))?.validate()?.harness, canonical);
+    }
+    let headless = launch(serde_json::json!({"mode": "HEADLESS"}))?.validate()?;
+    assert_eq!(headless.effective_mode(), LAUNCH_MODE_HEADLESS);
+
+    for (patch, needle) in [
+        (serde_json::json!({"version": "1"}), "version"),
+        (serde_json::json!({"version": ""}), "version"),
+        (serde_json::json!({"version": " launch-spec/v1"}), "version"),
+        (serde_json::json!({"version": "launch-spec/v1 "}), "version"),
+        (serde_json::json!({"version": "LAUNCH-SPEC/V1"}), "version"),
+        (serde_json::json!({"seat": "../x"}), "seat"),
+        (serde_json::json!({"seat": "a..b"}), "seat"),
+        (serde_json::json!({"seat": "-a"}), "seat"),
+        (serde_json::json!({"seat": "a/b"}), "seat"),
+        (serde_json::json!({"seat": "a".repeat(65)}), "seat"),
+        (serde_json::json!({"harness": ""}), "harness"),
+        (serde_json::json!({"harness": "Claude"}), "harness"),
+        (serde_json::json!({"harness": "-x"}), "harness"),
+        (serde_json::json!({"harness": "a/b"}), "harness"),
+        (serde_json::json!({"harness": "a b"}), "harness"),
+        (serde_json::json!({"harness": "a\tb"}), "harness"),
+        (serde_json::json!({"environment": "../e"}), "environment"),
+        (serde_json::json!({"model": "-m"}), "model"),
+        (serde_json::json!({"model": "m\n"}), "model"),
+        (serde_json::json!({"effort": "--high"}), "effort"),
+        (serde_json::json!({"effort": "h\u{7f}"}), "effort"),
+        (serde_json::json!({"resume": "-r"}), "resume"),
+        (serde_json::json!({"permissions": "root"}), "permissions"),
+        (serde_json::json!({"mode": "batch"}), "mode"),
+        (serde_json::json!({"backend": "screen"}), "backend"),
+        (serde_json::json!({"mode": "headless", "backend": "native"}), "backend"),
+        (serde_json::json!({"supervisor": "a..b"}), "supervisor"),
+        (serde_json::json!({"cwd": "relative/dir"}), "cwd"),
+        (serde_json::json!({"cwd": "/a\nb"}), "cwd"),
+        (serde_json::json!({"workspaces": ["rel"]}), "workspace"),
+        (serde_json::json!({"workspaces": ["/a\u{1b}"]}), "workspaces"),
+        (serde_json::json!({"tags": ["t\r"]}), "tags"),
+        (serde_json::json!({"extra_args": ["ok", "x\u{0}"]}), "extra_args"),
+    ] {
+        let err = launch(patch.clone())?.validate().err().ok_or(format!("accepted {patch}"))?;
+        assert!(err.0.contains(needle), "{patch} -> {err}");
+    }
+    Ok(())
+}
+
+// Claim: resume_args maps ""/new to no flags, last/continue to the recorded
+// valid conversation (else --continue), and anything else to --resume <v>;
+// an unsafe recorded ID is ignored rather than forwarded.
+#[test]
+fn resume_args_resolution() {
+    let spec = |resume: &str| LaunchSpec { resume: resume.into(), ..LaunchSpec::default() };
+    let rt = |id: &str| RuntimeSnapshot {
+        version: SEAT_RUNTIME_VERSION.into(),
+        seat: "s".into(),
+        last_conversation_id: id.into(),
+        ..RuntimeSnapshot::default()
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(resume_args(&spec(""), Some(&rt("c1"))), none);
+    assert_eq!(resume_args(&spec("NEW"), Some(&rt("c1"))), none);
+    for r in ["last", "LAST", "continue", "Continue"] {
+        assert_eq!(resume_args(&spec(r), Some(&rt(" c1 "))), ["--resume", "c1"]);
+        assert_eq!(resume_args(&spec(r), None), ["--continue"]);
+        for bad in ["", "-c1", "c\n1", "   "] {
+            assert_eq!(resume_args(&spec(r), Some(&rt(bad))), ["--continue"], "{bad:?}");
+        }
+    }
+    assert_eq!(resume_args(&spec("conv-9"), Some(&rt("c1"))), ["--resume", "conv-9"]);
+    assert!(rt("x").is_valid_for("s"));
+    assert!(!rt("x").is_valid_for("other"));
+    assert!(!RuntimeSnapshot { version: "1".into(), seat: "s".into(), ..RuntimeSnapshot::default() }.is_valid_for("s"));
+}
+
+// Claim: launch.json and runtime.json decoding is strict: a duplicate key, a
+// key that differs only in case and `null` for a string field are refused
+// (Go `launchspec.DecodeSpec`/`DecodeRuntime` parity), while the same
+// document without the defect decodes (positive control).
+#[test]
+fn launch_and_runtime_decoding_is_strict() {
+    let ok = r#"{"version":"launch-spec/v1","seat":"s","harness":"codex"}"#;
+    assert!(serde_json::from_str::<LaunchSpec>(ok).is_ok());
+    for bad in [
+        r#"{"version":"launch-spec/v1","seat":"s","seat":"t","harness":"codex"}"#,
+        r#"{"version":"launch-spec/v1","Seat":"s","harness":"codex"}"#,
+        r#"{"version":"launch-spec/v1","seat":null,"harness":"codex"}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex","tags":[null]}"#,
+    ] {
+        assert!(serde_json::from_str::<LaunchSpec>(bad).is_err(), "{bad}");
+    }
+    let rt_ok = r#"{"version":"seat-runtime/v1","seat":"s","last_conversation_id":"c"}"#;
+    assert!(serde_json::from_str::<RuntimeSnapshot>(rt_ok).is_ok());
+    for bad in [
+        r#"{"version":"seat-runtime/v1","seat":"s","seat":"t"}"#,
+        r#"{"version":"seat-runtime/v1","SEAT":"s"}"#,
+        r#"{"version":"seat-runtime/v1","seat":"s","last_conversation_id":null}"#,
+    ] {
+        assert!(serde_json::from_str::<RuntimeSnapshot>(bad).is_err(), "{bad}");
+    }
+}
+
+/// One field mutation applied to a valid snapshot.
+type RuntimePatch = dyn Fn(&mut RuntimeSnapshot);
+
+// Claim: RuntimeSnapshot::validate_for accepts a current, seat-owned snapshot
+// (positive control) and refuses a padded or foreign version, a foreign seat,
+// control characters in any string field and an option-like conversation ID.
+#[test]
+fn runtime_snapshot_validate_for_is_strict() {
+    let rt = |patch: &dyn Fn(&mut RuntimeSnapshot)| {
+        let mut rt = RuntimeSnapshot {
+            version: SEAT_RUNTIME_VERSION.into(),
+            seat: "s".into(),
+            last_conversation_id: "conv-1".into(),
+            profile_rev: "r1".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ..RuntimeSnapshot::default()
+        };
+        patch(&mut rt);
+        rt
+    };
+    assert_eq!(rt(&|_| {}).validate_for("s"), Ok(()));
+    assert_eq!(rt(&|r| r.last_conversation_id.clear()).validate_for("s"), Ok(()));
+    let cases: [(&str, &RuntimePatch); 9] = [
+        ("version", &|r| r.version = " seat-runtime/v1".into()),
+        ("version", &|r| r.version = "seat-runtime/v2".into()),
+        ("seat", &|r| r.seat = "other".into()),
+        ("seat", &|r| r.seat = "s\n".into()),
+        ("last_conversation_id", &|r| r.last_conversation_id = "-x".into()),
+        ("last_conversation_id", &|r| r.last_conversation_id = "  --resume".into()),
+        ("last_conversation_id", &|r| r.last_conversation_id = "c\u{1b}1".into()),
+        ("profile_rev", &|r| r.profile_rev = "r\n".into()),
+        ("started_at", &|r| r.started_at = "t\u{7f}".into()),
+    ];
+    for (needle, patch) in cases {
+        let snapshot = rt(patch);
+        let err = snapshot.validate_for("s").err();
+        assert!(err.as_ref().is_some_and(|e| e.0.contains(needle)), "{snapshot:?} -> {err:?}");
+        assert!(!snapshot.is_valid_for("s"));
+    }
+}

@@ -99,6 +99,177 @@ func runNopRunner() int {
 	}
 }
 
+// maxDetachedLogReport bounds the host log excerpt reported on a failed
+// detached start.
+const maxDetachedLogReport = 4096
+
+// detachedStopGrace is how long a detached child that never became ready
+// gets after SIGTERM to close its runner and sockets before SIGKILL.
+const detachedStopGrace = time.Second
+
+// openAttemptLog opens host.log for one detached start attempt (append,
+// 0600, never through a symlink, regular file only) and returns it with its
+// size at open time. The same descriptor is the child's stdout/stderr and
+// the only handle the parent reads diagnostics through.
+func openAttemptLog(path string) (*os.File, int64, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, errors.New("host.log is not a regular file")
+	}
+	return f, info.Size(), nil
+}
+
+// attemptLogLines returns what a failed detached child appended to its
+// attempt log after offset start, read through the attempt's own descriptor
+// (pread on the same open file, never a reopen by pathname): at most the
+// final maxDetachedLogReport bytes, trimmed and joined with "; ", or "host
+// did not become ready" when it wrote nothing. Lines from earlier runs are
+// never reported.
+func attemptLogLines(f *os.File, start int64) string {
+	const fallback = "host did not become ready"
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= start {
+		return fallback
+	}
+	from := start
+	if info.Size()-start > maxDetachedLogReport {
+		from = info.Size() - maxDetachedLogReport
+	}
+	raw, _ := io.ReadAll(io.NewSectionReader(f, from, info.Size()-from))
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return fallback
+	}
+	return strings.Join(lines, "; ")
+}
+
+// stopUnreadyChild ends a detached child that did not become ready: SIGTERM
+// first, so it can close its runner and sockets, then SIGKILL once grace
+// passes; it returns only after the child has been reaped (exited closed).
+func stopUnreadyChild(p *os.Process, exited <-chan struct{}, grace time.Duration) {
+	_ = p.Signal(syscall.SIGTERM)
+	select {
+	case <-exited:
+		return
+	case <-time.After(grace):
+	}
+	_ = p.Kill()
+	<-exited
+}
+
+// awaitDetachedHost waits until socket answers status "ok" from the
+// detached child itself: the child must still be running and the socket
+// peer PID (LOCAL_PEERPID / SO_PEERCRED) must equal childPID, so a host
+// already listening on the socket is never mistaken for the new one.
+func awaitDetachedHost(socket string, childPID int, exited <-chan struct{}, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return false
+		default:
+		}
+		if pid, code, err := peerStatus(socket, 200*time.Millisecond); err == nil && code == "ok" && pid == childPID {
+			select {
+			case <-exited:
+				return false
+			default:
+				return true
+			}
+		}
+		select {
+		case <-exited:
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return false
+}
+
+// peerStatus sends one status request over a fresh connection and returns
+// the PID of the process that accepted it together with the response code.
+func peerStatus(socket string, timeout time.Duration) (int, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	if err != nil {
+		return 0, "", err
+	}
+	defer conn.Close()
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0, "", errors.New("not a unix socket")
+	}
+	if err := localipc.VerifyClientPeer(socket, unixConn); err != nil {
+		return 0, "", err
+	}
+	pid, err := socketPeerPID(unixConn)
+	if err != nil {
+		return 0, "", err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if err := localipc.Write(conn, sessionhost.Request{Op: "status"}); err != nil {
+		return 0, "", err
+	}
+	var response sessionhost.Response
+	if err := localipc.ReadCompat(bufio.NewReaderSize(conn, localipc.MaxFrame), &response); err != nil {
+		return 0, "", err
+	}
+	return pid, response.Code, nil
+}
+
+// maxDetachedPlanBytes bounds a runner plan forwarded to a detached host.
+const maxDetachedPlanBytes = 65536
+
+// detachedPlanStdin copies a piped (non-terminal) runner plan into an
+// unlinked private temporary file positioned at its start, so the detached
+// child reads it as stdin after this process exits. It returns nil for a
+// terminal stdin (nothing to forward). The file is unlinked before any plan
+// byte is written; if the unlink fails nothing is written and the start
+// fails closed.
+func detachedPlanStdin(in *os.File) (*os.File, error) {
+	return detachedPlanStdinWith(in, os.Remove)
+}
+
+func detachedPlanStdinWith(in *os.File, remove func(string) error) (*os.File, error) {
+	info, err := in.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice != 0 {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(in, maxDetachedPlanBytes+1))
+	if err != nil || len(raw) > maxDetachedPlanBytes {
+		return nil, errors.New("invalid_fixture_plan")
+	}
+	f, err := os.CreateTemp("", ".sanctuary-plan-*")
+	if err != nil {
+		return nil, errors.New("detach_start_failed")
+	}
+	if err := remove(f.Name()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, errors.New("detach_start_failed")
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return nil, errors.New("detach_start_failed")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, errors.New("detach_start_failed")
+	}
+	return f, nil
+}
+
 func splitCommandArgs(s string) ([]string, error) {
 	var out []string
 	var cur strings.Builder
@@ -236,6 +407,7 @@ func serve(args []string, withRunner bool) int {
 	flags.BoolVar(&autoSupHook, "auto-supervisor-hook", true, "automatically attach repeatable supervisor WakeHook on startup when --supervisor / parent HALIGWARD_SESSION_EXECUTION is present")
 	flags.BoolVar(&detach, "detach", false, "detach session-host into a background setsid daemon and wait until host.sock is ready")
 	flags.BoolVar(&fresh, "fresh", false, "remove stale state.json/host.lock/sockets in session directory before starting")
+	flags.BoolVar(&cfg.ResumeStopped, "resume-stopped", false, "clear an ordinary persisted stop latch and rebind to the new runner (never a security stop or unknown fence)")
 	flags.StringVar(&adapter, "adapter", "", "json-fixture, line-fixture, claude or codex")
 	flags.StringVar(&cfg.Mode, "mode", "", "headless or interactive")
 	flags.StringVar(&interactiveBackend, "interactive-backend", "", "interactive backend override: tmux or native (defaults to global feature toggle)")
@@ -310,6 +482,12 @@ func serve(args []string, withRunner bool) int {
 			inputState = string(sessionhost.InputIdle)
 		}
 	}
+	// A managed tmux seat runs the harness inside tmux; the host supervises a
+	// nop runner exactly like a native --cmd seat (Rust `uses_nop_runner`).
+	tmuxNop := withRunner && planPath == "" && cfg.Mode == sessionhost.ModeInteractive &&
+		resolvedBackend == sessionhost.BackendTmux && strings.TrimSpace(cfg.TmuxSession) != ""
+	nativeNop := withRunner && planPath == "" && cfg.Mode == sessionhost.ModeInteractive &&
+		resolvedBackend == sessionhost.BackendNative && interactiveCmd != ""
 	if workspace == "" {
 		if cwd, err := os.Getwd(); err == nil {
 			workspace = cwd
@@ -348,49 +526,62 @@ func serve(args []string, withRunner bool) int {
 		}
 	}
 	if detach && sessionhost.FirstEnv("HALIGWARD_SANCTUARY_DETACHED", "ARCHON_SANCTUARY_DETACHED") != "1" {
+		// Every detached host must prove readiness from its own PID on its
+		// own socket, so execution, socket and state directory are required
+		// before anything is opened or spawned.
+		if strings.TrimSpace(cfg.Execution) == "" || socket == "" || cfg.StateDir == "" {
+			fail("detach_requires_execution", 2)
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			fail("executable_lookup_failed", 1)
 		}
-		logPath := os.DevNull
-		if cfg.StateDir != "" {
-			logPath = filepath.Join(cfg.StateDir, "host.log")
-		}
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		logFile, logStart, err := openAttemptLog(filepath.Join(cfg.StateDir, "host.log"))
 		if err != nil {
 			fail("host_log_open_failed", 1)
 		}
+		defer logFile.Close()
 		devNull, _ := os.Open(os.DevNull)
 		cmd := exec.Command(exe, append([]string{name}, args...)...)
 		cmd.Env = append(os.Environ(), "HALIGWARD_SANCTUARY_DETACHED=1")
 		cmd.Stdin = devNull
+		// Forward a piped runner plan to the detached host, which reads its
+		// plan from stdin exactly like a foreground `start`.
+		if withRunner && planPath == "" && !nativeNop && !tmuxNop {
+			planFile, perr := detachedPlanStdin(os.Stdin)
+			if perr != nil {
+				fail(perr.Error(), 2)
+			}
+			if planFile != nil {
+				defer planFile.Close()
+				cmd.Stdin = planFile
+			}
+		}
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
-			_ = logFile.Close()
 			if devNull != nil {
 				_ = devNull.Close()
 			}
 			fail("detach_start_failed", 1)
 		}
-		_ = logFile.Close()
 		if devNull != nil {
 			_ = devNull.Close()
 		}
 		pid := cmd.Process.Pid
-		_ = cmd.Process.Release()
-		if socket != "" {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				cctx, ccancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-				resp, cerr := sessionhost.Call(cctx, socket, sessionhost.Request{Op: "status"})
-				ccancel()
-				if cerr == nil && resp.Code == "ok" {
-					break
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
+		exited := make(chan struct{})
+		go func() {
+			_, _ = cmd.Process.Wait()
+			close(exited)
+		}()
+		if !awaitDetachedHost(socket, pid, exited, 5*time.Second) {
+			// Rust `spawn_detached` parity: never report a host that did
+			// not answer status from its own process as started, and never
+			// leave that child running.
+			stopUnreadyChild(cmd.Process, exited, detachedStopGrace)
+			fmt.Fprintln(os.Stderr, "daemon_start_failed: "+attemptLogLines(logFile, logStart))
+			return 1
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"code": "ok", "execution": cfg.Execution, "host_pid": pid, "detached": true, "interactive_backend": resolvedBackend, "socket": socket})
 		return 0
@@ -456,7 +647,9 @@ func serve(args []string, withRunner bool) int {
 	if withRunner {
 		var plan runner.Plan
 		useNopRunner := false
-		if cfg.Mode == sessionhost.ModeInteractive && resolvedBackend == sessionhost.BackendNative && interactiveCmd != "" && planPath == "" {
+		if tmuxNop {
+			useNopRunner = true
+		} else if nativeNop {
 			argv, serr := splitCommandArgs(interactiveCmd)
 			if serr != nil || len(argv) == 0 {
 				fmt.Fprintln(os.Stderr, "invalid_interactive_command")
@@ -580,7 +773,9 @@ func serve(args []string, withRunner bool) int {
 				}
 			}
 		}()
-	} else if withRunner && cfg.Mode != sessionhost.ModeInteractive && cfg.Socket != "" {
+	} else if withRunner && (cfg.Mode != sessionhost.ModeInteractive || tmuxNop) && cfg.Socket != "" {
+		// The host exits once its runner has exited: a headless child, or
+		// the nop runner a tmux seat's stop terminates.
 		go func() {
 			t := time.NewTicker(time.Second)
 			defer t.Stop()

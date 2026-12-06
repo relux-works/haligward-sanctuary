@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -23,8 +24,19 @@ const (
 	// ResumeLast resumes the recorded runtime conversation ID if present,
 	// falling back to harness --continue / resume --last.
 	ResumeLast = "last"
+	// ResumeContinue is an alias of ResumeLast.
+	ResumeContinue = "continue"
 	// ResumeNew starts a fresh session without continuing or resuming.
 	ResumeNew = "new"
+
+	// ModeInteractive (the default) attaches the seat to an interactive backend.
+	ModeInteractive = "interactive"
+	// ModeHeadless runs `haligward run` directly as the runner child.
+	ModeHeadless = "headless"
+
+	// MaxFileBytes bounds launch.json, runtime.json and piped `up` requests
+	// (equal to the Rust MAX_RUNTIME_PROVIDER_RESPONSE).
+	MaxFileBytes = 262144
 
 	// BackendNative is the first-class default interactive Sanctuary backend.
 	BackendNative = "native"
@@ -51,23 +63,16 @@ var (
 	ErrInvalidRuntime = errors.New("launchspec: invalid runtime snapshot")
 )
 
-var validSeatPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var (
+	validSeatPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validHarnessPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+)
 
 var canonicalHarnessAliases = map[string]string{
 	"claude": "claude_code",
 	"codex":  "codex_cli",
 	"agy":    "antigravity",
 	"kimi":   "kimi_code",
-}
-
-var canonicalSystemAliases = map[string]string{
-	"claude":      "claude-code",
-	"claude_code": "claude-code",
-	"codex_cli":   "codex",
-	"agy":         "antigravity",
-	"kimi_code":   "kimi",
-	"gemini":      "gemini-cli",
-	"qwen":        "qwen-code",
 }
 
 // LaunchSpec is the declarative configuration persisted at seats/<name>/launch.json.
@@ -86,6 +91,11 @@ type LaunchSpec struct {
 	Supervisor  string   `json:"supervisor,omitempty"`
 	Backend     string   `json:"backend,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
+	// Mode is "", "interactive" or "headless"; omitted when empty so specs
+	// without it keep the exact 13-field JSON shape.
+	Mode string `json:"mode,omitempty"`
+	// ExtraArgs are forwarded verbatim after `--` to `haligward run`.
+	ExtraArgs []string `json:"extra_args,omitempty"`
 }
 
 // RuntimeSnapshot records the mutable runtime state of a seat at seats/<name>/runtime.json.
@@ -113,6 +123,7 @@ type Overrides struct {
 	Backend     *string
 	Tags        []string
 	SetTags     bool
+	Mode        *string
 }
 
 // CanonicalHarnessID normalizes short CLI aliases to canonical harness IDs.
@@ -124,45 +135,45 @@ func CanonicalHarnessID(raw string) string {
 	return trimmed
 }
 
-func validSystemID(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if mapped, ok := canonicalSystemAliases[trimmed]; ok {
-		trimmed = mapped
-	}
-	if trimmed == "" {
-		return false
-	}
-	lowered := strings.ToLower(trimmed)
-	for _, seg := range strings.Split(lowered, "-") {
-		if seg == "" {
-			return false
-		}
-		for _, r := range seg {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-				continue
-			}
-			return false
+// HasASCIIControl reports whether value contains a byte < 0x20 or 0x7f.
+func HasASCIIControl(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if b := value[i]; b < 0x20 || b == 0x7f {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// ValidOptionValue reports whether value is safe as one opaque argv value:
+// no ASCII control character and no leading '-'.
+func ValidOptionValue(value string) bool {
+	return !HasASCIIControl(value) && !strings.HasPrefix(value, "-")
+}
+
+// ValidHarnessID reports whether id is a canonical lowercase system ID.
+func ValidHarnessID(id string) bool {
+	return validHarnessPattern.MatchString(id)
+}
+
+func validSeatName(seat string) bool {
+	return validSeatPattern.MatchString(seat) && !strings.Contains(seat, "..")
 }
 
 // ValidateSeatName rejects empty, oversized, or path-traversing seat names.
 func ValidateSeatName(seat string) error {
-	s := strings.TrimSpace(seat)
-	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") || !validSeatPattern.MatchString(s) {
+	if s := strings.TrimSpace(seat); !validSeatName(s) {
 		return fmt.Errorf("%w: %q", ErrInvalidSeat, seat)
 	}
 	return nil
 }
 
-// Normalize canonicalizes whitespace, defaults Version, and normalizes Harness.
+// Normalize trims whitespace, canonicalizes Harness aliases and lowercases
+// Permissions, Backend and Mode. ExtraArgs are preserved verbatim. Version is
+// trimmed but never defaulted (SaveSpec defaults it before writing).
 func (s LaunchSpec) Normalize() LaunchSpec {
 	out := s
 	out.Version = strings.TrimSpace(out.Version)
-	if out.Version == "" {
-		out.Version = CurrentVersion
-	}
 	out.Seat = strings.TrimSpace(out.Seat)
 	out.Environment = strings.TrimSpace(out.Environment)
 	out.Harness = CanonicalHarnessID(out.Harness)
@@ -173,6 +184,7 @@ func (s LaunchSpec) Normalize() LaunchSpec {
 	out.Resume = strings.TrimSpace(out.Resume)
 	out.Supervisor = strings.TrimSpace(out.Supervisor)
 	out.Backend = strings.ToLower(strings.TrimSpace(out.Backend))
+	out.Mode = strings.ToLower(strings.TrimSpace(out.Mode))
 	if len(out.Workspaces) > 0 {
 		ws := make([]string, 0, len(out.Workspaces))
 		for _, w := range out.Workspaces {
@@ -204,6 +216,14 @@ func (s LaunchSpec) EffectiveBackend() string {
 	return b
 }
 
+// EffectiveMode returns ModeHeadless when selected, else ModeInteractive.
+func (s LaunchSpec) EffectiveMode() string {
+	if strings.EqualFold(strings.TrimSpace(s.Mode), ModeHeadless) {
+		return ModeHeadless
+	}
+	return ModeInteractive
+}
+
 // EffectivePermissions returns the normalized permission posture ("native" or "yolo").
 func (s LaunchSpec) EffectivePermissions() string {
 	p := strings.ToLower(strings.TrimSpace(s.Permissions))
@@ -227,34 +247,73 @@ func (s LaunchSpec) HasTag(tag string) bool {
 	return false
 }
 
-// Validate enforces the closed LaunchSpec contract.
+// Validate enforces the closed LaunchSpec contract (Rust
+// `LaunchSpec::validate` parity). Control characters are refused on the raw
+// values so trimming never launders a trailing newline into a valid value.
 func (s LaunchSpec) Validate() error {
-	n := s.Normalize()
-	if n.Version != CurrentVersion {
-		return fmt.Errorf("%w: unsupported version %q (want %q)", ErrInvalidSpec, n.Version, CurrentVersion)
+	for _, f := range []struct{ name, value string }{
+		{"version", s.Version}, {"seat", s.Seat}, {"environment", s.Environment},
+		{"harness", s.Harness}, {"model", s.Model}, {"effort", s.Effort},
+		{"permissions", s.Permissions}, {"cwd", s.Cwd}, {"resume", s.Resume},
+		{"supervisor", s.Supervisor}, {"backend", s.Backend}, {"mode", s.Mode},
+	} {
+		if HasASCIIControl(f.value) {
+			return fmt.Errorf("%w: control characters are forbidden in %s", ErrInvalidSpec, f.name)
+		}
 	}
+	for _, f := range []struct {
+		name   string
+		values []string
+	}{{"workspaces", s.Workspaces}, {"tags", s.Tags}, {"extra_args", s.ExtraArgs}} {
+		if slices.ContainsFunc(f.values, HasASCIIControl) {
+			return fmt.Errorf("%w: control characters are forbidden in %s", ErrInvalidSpec, f.name)
+		}
+	}
+	// The version is compared raw: a padded or re-cased value is not
+	// launch-spec/v1.
+	if s.Version != CurrentVersion {
+		return fmt.Errorf("%w: unsupported version %q (want %q)", ErrInvalidSpec, s.Version, CurrentVersion)
+	}
+	n := s.Normalize()
 	if err := ValidateSeatName(n.Seat); err != nil {
 		return err
 	}
 	if n.Harness == "" {
 		return fmt.Errorf("%w: harness is required", ErrInvalidSpec)
 	}
-	if !validSystemID(n.Harness) {
+	if !ValidHarnessID(n.Harness) {
 		return fmt.Errorf("%w: invalid harness %q", ErrInvalidSpec, n.Harness)
+	}
+	if n.Environment != "" && !validSeatName(n.Environment) {
+		return fmt.Errorf("%w: invalid environment %q", ErrInvalidSpec, n.Environment)
+	}
+	for _, f := range []struct{ name, value string }{{"model", n.Model}, {"effort", n.Effort}, {"resume", n.Resume}} {
+		if f.value != "" && !ValidOptionValue(f.value) {
+			return fmt.Errorf("%w: invalid %s %q", ErrInvalidSpec, f.name, f.value)
+		}
 	}
 	if n.Permissions != "" && n.Permissions != PermissionModeNative && n.Permissions != PermissionModeYolo {
 		return fmt.Errorf("%w: invalid permissions %q (want %s or %s)", ErrInvalidSpec, n.Permissions, PermissionModeNative, PermissionModeYolo)
 	}
+	if n.Mode != "" && n.Mode != ModeInteractive && n.Mode != ModeHeadless {
+		return fmt.Errorf("%w: invalid mode %q (want %s or %s)", ErrInvalidSpec, n.Mode, ModeInteractive, ModeHeadless)
+	}
 	if n.Backend != "" && n.Backend != BackendNative && n.Backend != BackendTmux {
 		return fmt.Errorf("%w: invalid backend %q (want %s or %s)", ErrInvalidSpec, n.Backend, BackendNative, BackendTmux)
 	}
-	if n.Supervisor != "" {
-		if err := ValidateSeatName(n.Supervisor); err != nil {
-			return fmt.Errorf("%w: invalid supervisor %q", ErrInvalidSpec, n.Supervisor)
-		}
+	if n.Mode == ModeHeadless && n.Backend != "" {
+		return fmt.Errorf("%w: backend applies only to interactive seats (mode is headless)", ErrInvalidSpec)
 	}
-	if strings.ContainsAny(n.Model, "\r\n\x00") || strings.ContainsAny(n.Effort, "\r\n\x00") || strings.ContainsAny(n.Resume, "\r\n\x00") {
-		return fmt.Errorf("%w: control characters are forbidden in launch spec fields", ErrInvalidSpec)
+	if n.Supervisor != "" && !validSeatName(n.Supervisor) {
+		return fmt.Errorf("%w: invalid supervisor %q", ErrInvalidSpec, n.Supervisor)
+	}
+	if n.Cwd != "" && !strings.HasPrefix(n.Cwd, "/") {
+		return fmt.Errorf("%w: cwd must be an absolute path: %q", ErrInvalidSpec, n.Cwd)
+	}
+	for _, w := range n.Workspaces {
+		if !strings.HasPrefix(w, "/") {
+			return fmt.Errorf("%w: workspace must be an absolute path: %q", ErrInvalidSpec, w)
+		}
 	}
 	return nil
 }
@@ -297,6 +356,9 @@ func ApplyOverrides(base LaunchSpec, ov Overrides) (LaunchSpec, bool) {
 	if ov.SetTags {
 		out.Tags = slices.Clone(ov.Tags)
 	}
+	if ov.Mode != nil {
+		out.Mode = strings.ToLower(strings.TrimSpace(*ov.Mode))
+	}
 	out = out.Normalize()
 	changed := out.Version != before.Version ||
 		out.Seat != before.Seat ||
@@ -309,26 +371,86 @@ func ApplyOverrides(base LaunchSpec, ov Overrides) (LaunchSpec, bool) {
 		out.Resume != before.Resume ||
 		out.Supervisor != before.Supervisor ||
 		out.Backend != before.Backend ||
+		out.Mode != before.Mode ||
+		!slices.Equal(out.ExtraArgs, before.ExtraArgs) ||
 		!slices.Equal(out.Workspaces, before.Workspaces) ||
 		!slices.Equal(out.Tags, before.Tags)
 	return out, changed
 }
 
+// ValidateFor enforces the runtime snapshot contract for seat (Rust
+// `RuntimeSnapshot::validate_for` parity): the raw version is exactly
+// CurrentRuntimeVersion, no string field carries a control character, the
+// snapshot belongs to seat and the recorded conversation ID cannot be read as
+// an option (no leading '-', even after whitespace).
+func (rt RuntimeSnapshot) ValidateFor(seat string) error {
+	if rt.Version != CurrentRuntimeVersion {
+		return fmt.Errorf("%w: unsupported version %q (want %q)", ErrInvalidRuntime, rt.Version, CurrentRuntimeVersion)
+	}
+	for _, f := range []struct{ name, value string }{
+		{"seat", rt.Seat}, {"last_conversation_id", rt.LastConversationID},
+		{"profile_rev", rt.ProfileRev}, {"started_at", rt.StartedAt},
+	} {
+		if HasASCIIControl(f.value) {
+			return fmt.Errorf("%w: control characters are forbidden in %s", ErrInvalidRuntime, f.name)
+		}
+	}
+	if rt.Seat != seat {
+		return fmt.Errorf("%w: seat %q does not match %q", ErrInvalidRuntime, rt.Seat, seat)
+	}
+	if strings.HasPrefix(strings.TrimLeftFunc(rt.LastConversationID, unicode.IsSpace), "-") {
+		return fmt.Errorf("%w: last_conversation_id must not start with '-'", ErrInvalidRuntime)
+	}
+	return nil
+}
+
+// ValidFor reports whether the snapshot is honoured for seat (ValidateFor
+// succeeds).
+func (rt RuntimeSnapshot) ValidFor(seat string) bool {
+	return rt.ValidateFor(seat) == nil
+}
+
+func recordedConversation(rt *RuntimeSnapshot) (string, bool) {
+	if rt == nil || HasASCIIControl(rt.LastConversationID) {
+		return "", false
+	}
+	id := strings.TrimSpace(rt.LastConversationID)
+	if id == "" || !ValidOptionValue(id) {
+		return "", false
+	}
+	return id, true
+}
+
 // ResolveResume resolves spec.Resume against an optional RuntimeSnapshot into
-// (continueSession, resumeID, displayLabel).
+// (continueSession, resumeID, displayLabel). "last" and "continue" resume the
+// recorded conversation when it is a valid ID, else continue; "" and "new"
+// start fresh; any other value resumes that explicit ID.
 func ResolveResume(spec LaunchSpec, rt *RuntimeSnapshot) (bool, string, string) {
 	r := strings.TrimSpace(spec.Resume)
 	switch {
 	case r == "", strings.EqualFold(r, ResumeNew):
 		return false, "", ResumeNew
-	case strings.EqualFold(r, ResumeLast):
-		if rt != nil && strings.TrimSpace(rt.LastConversationID) != "" {
-			id := strings.TrimSpace(rt.LastConversationID)
+	case strings.EqualFold(r, ResumeLast), strings.EqualFold(r, ResumeContinue):
+		if id, ok := recordedConversation(rt); ok {
 			return false, id, id
 		}
 		return true, "", ResumeLast
 	default:
 		return false, r, r
+	}
+}
+
+// ResumeArgs returns the `haligward run` resume flags: none, ["--continue"]
+// or ["--resume", id]. rt must already be checked with ValidFor.
+func ResumeArgs(spec LaunchSpec, rt *RuntimeSnapshot) []string {
+	cont, id, _ := ResolveResume(spec, rt)
+	switch {
+	case cont:
+		return []string{"--continue"}
+	case id != "":
+		return []string{"--resume", id}
+	default:
+		return nil
 	}
 }
 
@@ -352,6 +474,10 @@ func FormatBanner(spec LaunchSpec, rt *RuntimeSnapshot, modeLabel string) string
 	if modeLabel == "" {
 		modeLabel = "up"
 	}
+	backend := spec.EffectiveBackend()
+	if spec.EffectiveMode() == ModeHeadless {
+		backend = ModeHeadless
+	}
 	return fmt.Sprintf("seat=%s harness=%s model=%s effort=%s perms=%s backend=%s cwd=%s resume=%s [%s]",
-		spec.Seat, spec.Harness, model, effort, spec.EffectivePermissions(), spec.EffectiveBackend(), cwd, resumeLabel, modeLabel)
+		spec.Seat, spec.Harness, model, effort, spec.EffectivePermissions(), backend, cwd, resumeLabel, modeLabel)
 }

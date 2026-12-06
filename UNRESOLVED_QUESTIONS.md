@@ -111,3 +111,19 @@
   - While the session is stopped, frozen, security-stopped or fenced, the
     guard also skips notify-only rules. Supervisor notices are not sent and
     retry budgets are not charged until delivery is admitted again.
+- **Re-`up` after an unstopped exit:** `up` (Rust and Go) passes
+  `--resume-stopped=true`, so a host starting over a seat stopped by `stop`
+  rebinds to its new runner while keeping goals, reminders and WakeHooks. A
+  seat whose host died without `stop` keeps `stop_requested` false and its old
+  `runner_instance`. The Go host still refuses that rebind
+  (`runner_claim_refused`), while the Rust host does not check the instance.
+  Open decision: whether such a crash-only seat may be rebound automatically or
+  needs an explicit `stop` (or `--fresh`) first.
+- **Go headless stop scope:** the Rust runner spawns the harness in its own
+  process group and signals the group on stop, so a wrapper's children stop
+  too. The Go runner still signals only its direct child; a non-`exec` wrapper
+  harness under a Go host can leave children behind. Not changed here.
+- **`haligward up` request payload:** `up` detects a piped JSON object with a
+  `launch_specs` key only to switch its output to the JSON report; the seats
+  still come from `sessions/*/launch.json`. Whether `up` should also accept or
+  reconcile the piped `launch_specs` is not decided.

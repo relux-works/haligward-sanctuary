@@ -12,7 +12,9 @@ func receiptRequest(cfg Config, data []byte) Request {
 }
 
 // Missing, conflicting, malformed and unauthorized queries never reserve a
-// sequence or write bytes. The nearby valid write remains deliverable once.
+// sequence or write bytes. A sequence ID past MaxWrites is not malformed (a
+// resumed host continues its IDs): it answers write_missing without effect.
+// The nearby valid write remains deliverable once.
 func TestWriteReceiptHasNoWriteEffects(t *testing.T) {
 	cfg := testConfig(t, "echo")
 	server, err := startTestRunner(t, cfg)
@@ -36,7 +38,6 @@ func TestWriteReceiptHasNoWriteEffects(t *testing.T) {
 	for _, mutate := range []func(*Request){
 		func(r *Request) { r.Digest = "invalid" },
 		func(r *Request) { r.Sequence = 0 },
-		func(r *Request) { r.Sequence = MaxWrites + 1 },
 		func(r *Request) { r.Data = []byte("forbidden\n") },
 		func(r *Request) { r.Offset = 1 },
 	} {
@@ -47,6 +48,11 @@ func TestWriteReceiptHasNoWriteEffects(t *testing.T) {
 	missing := call(t, owner, req, "write_missing")
 	if missing.Writes != 0 || missing.Offset != 0 {
 		t.Fatal("query changed write or output state")
+	}
+	beyond := req
+	beyond.Sequence = MaxWrites + 1
+	if got := call(t, owner, beyond, "write_missing"); got.Writes != 0 || got.Offset != 0 {
+		t.Fatal("query past MaxWrites changed write or output state")
 	}
 	call(t, owner, Request{Op: "write", Execution: cfg.Execution, Epoch: 1, Sequence: 1, Data: []byte("one\n")}, "written")
 	for range 2 {

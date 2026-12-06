@@ -188,6 +188,11 @@ type Config struct {
 	// repeatedly to obtain the durable checkpoint's safe output replay offset.
 	ProtocolFactory func([]byte) (ap.Driver, uint64, error)
 	PollInterval    time.Duration
+	// ResumeStopped (`--resume-stopped`, default false) lets this start clear
+	// an ordinary persisted stop latch and rebind to a new runner instance:
+	// see resumeStoppedState. It never overrides a security stop, an unknown
+	// fence or an admission/notification binding.
+	ResumeStopped bool
 }
 
 type Host struct {
@@ -439,6 +444,10 @@ func Open(cfg Config) (*Host, error) {
 		store.close()
 		return nil, errors.New("admission_reconciliation_required")
 	}
+	// A --resume-stopped start only decides here; the latch is cleared
+	// together with the new runner binding once the claim has succeeded, so
+	// a failed handoff keeps StopRequested persisted.
+	resumingStopped := exists && cfg.ResumeStopped && !protocol && canResumeStopped(state)
 	if !exists && cfg.Admission != nil {
 		marker := cfg.Admission.Expected
 		marker.Failed = true
@@ -521,7 +530,7 @@ func Open(cfg Config) (*Host, error) {
 		}
 		claim, err = client.Call(ctx, runner.Request{Op: "claim", Execution: cfg.Execution, Epoch: state.Epoch})
 	}
-	if err != nil || claim.Code != "ok" || len(claim.Instance) != 32 || claim.PID <= 0 || claim.Epoch != state.Epoch || (exists && state.RunnerInstance != "" && state.RunnerInstance != claim.Instance) {
+	if err != nil || claim.Code != "ok" || len(claim.Instance) != 32 || claim.PID <= 0 || claim.Epoch != state.Epoch || (exists && !resumingStopped && state.RunnerInstance != "" && state.RunnerInstance != claim.Instance) {
 		client.Close()
 		store.close()
 		return nil, errors.New("runner_claim_refused")
@@ -560,6 +569,10 @@ func Open(cfg Config) (*Host, error) {
 	if priorFence == "unknown" || (exists && priorFence == "held") {
 		state.Fence = priorFence
 	}
+	if resumingStopped {
+		// Committed in the same write as the new RunnerInstance.
+		applyResumeStopped(&state)
+	}
 	for _, record := range state.Records {
 		if record.State == "unknown" {
 			state.Fence = "unknown"
@@ -571,7 +584,9 @@ func Open(cfg Config) (*Host, error) {
 	if protocol && (claim.Writes > int(state.Protocol.WireSequence) || claim.BaseOffset < 0 || claim.Offset < claim.BaseOffset || outputOffset < uint64(claim.BaseOffset) || outputOffset > uint64(claim.Offset)) {
 		state.Fence = "unknown"
 	}
-	if state.StopRequested {
+	// A stop latch holds an otherwise open fence but never downgrades an
+	// unknown one: unknown must survive every later open.
+	if state.StopRequested && state.Fence != "unknown" {
 		state.Fence = "held"
 	}
 	if state.Notification != nil {
@@ -1015,6 +1030,39 @@ func (h *Host) deliverNext() bool {
 		return false
 	}
 	return applied
+}
+
+// canResumeStopped reports whether a `--resume-stopped` start may clear the
+// stop latch of s (Rust `resume_stopped_state` parity). Only a seat stopped
+// by an explicit stop qualifies: a security stop, a security-stop input
+// state, an unknown fence (also one saved before a freeze) and admission,
+// notification or debug-attach bindings are kept exactly as persisted.
+func canResumeStopped(s State) bool {
+	saved := s.Fence
+	if s.Frozen && s.PreFreezeFence != "" {
+		saved = s.PreFreezeFence
+	}
+	return s.StopRequested && !s.SecurityStopped && s.InputState != InputSecurityStop &&
+		s.Fence != "unknown" && saved != "unknown" &&
+		s.Admission == nil && s.Notification == nil && !s.DebugAttach
+}
+
+// applyResumeStopped clears an ordinary stop latch admitted by
+// canResumeStopped. Open calls it only after the new runner's claim has
+// succeeded, so the cleared latch, the reopened fence and the new
+// RunnerInstance are persisted together. The fence is reopened (for a frozen
+// seat only the fence restored by unfreeze), the synthetic input state
+// becomes idle, and goals, reminders, WakeHooks, records and the sequence are
+// untouched; unknown records or an exited runner still close the fence
+// afterwards.
+func applyResumeStopped(s *State) {
+	s.StopRequested = false
+	if s.Frozen {
+		s.PreFreezeFence = "open"
+	} else {
+		s.Fence = "open"
+	}
+	s.InputState = InputIdle
 }
 
 func (h *Host) Stop(ctx context.Context) (runner.Response, error) {

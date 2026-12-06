@@ -552,3 +552,78 @@ fn wait_separates_io_timeout_from_wait_deadline() -> Result<()> {
     assert_eq!(c_short.timeout(), Duration::from_secs(5));
     Ok(())
 }
+
+fn pipe_pair() -> Result<(std::fs::File, std::fs::File)> {
+    let (r, w) = nix::unistd::pipe().map_err(|e| CliError::runtime(e.to_string()))?;
+    Ok((std::fs::File::from(r), std::fs::File::from(w)))
+}
+
+// Claim: the stdin request reader completes a request delivered in split
+// writes (first bytes within the probe, the rest 150ms later on the same
+// pipe), returns promptly with no bytes for an open silent pipe, ends early
+// at EOF, and drops an oversized request. Every read is poll-gated on the
+// calling thread, so no reader thread can stay blocked.
+#[test]
+fn pipe_window_completes_split_writes_and_bounds_silence() -> Result<()> {
+    let probe = Duration::from_millis(50);
+    let complete = Duration::from_millis(500);
+    let (r, mut w) = pipe_pair()?;
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        w.write_all(br#"{"launch_specs":"#)?;
+        std::thread::sleep(Duration::from_millis(150));
+        w.write_all(br#"[{"seat":"cto"}]}"#)
+    });
+    let raw = read_pipe_window(&r, probe, complete, 1024);
+    assert!(writer.join().is_ok_and(|w| w.is_ok()));
+    assert_eq!(raw, br#"{"launch_specs":[{"seat":"cto"}]}"#.to_vec());
+
+    let (r, w) = pipe_pair()?;
+    let started = Instant::now();
+    assert!(read_pipe_window(&r, probe, complete, 1024).is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    drop(w);
+
+    let (r, mut w) = pipe_pair()?;
+    w.write_all(b"{}")?;
+    drop(w);
+    let started = Instant::now();
+    assert_eq!(read_pipe_window(&r, probe, complete, 1024), b"{}".to_vec());
+    assert!(started.elapsed() < Duration::from_millis(400), "EOF must end the window");
+
+    let (r, mut w) = pipe_pair()?;
+    w.write_all(&[b' '; 2048])?;
+    drop(w);
+    assert!(read_pipe_window(&r, probe, complete, 1024).is_empty());
+    Ok(())
+}
+
+// Claim: on a non-blocking pipe whose data a competing reader drains after
+// `poll` reported it readable, read_pipe_window does not block: the
+// `WouldBlock` read returns to the deadline-bounded `poll`, so an open but
+// emptied pipe still ends within the probe window. set_nonblocking really
+// sets O_NONBLOCK and restore_flags puts the caller's flags back (positive
+// control). Limit: the drain race is simulated by a second descriptor
+// emptying the pipe before the read; the interleaving itself is not forced.
+#[test]
+fn pipe_window_survives_drained_nonblocking_pipe() -> Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::os::fd::AsRawFd;
+    let (r, mut w) = pipe_pair()?;
+    let before = fcntl(r.as_raw_fd(), FcntlArg::F_GETFL).map_err(|e| CliError::runtime(e.to_string()))?;
+    let saved = set_nonblocking(&r).ok_or_else(|| CliError::runtime("set_nonblocking failed"))?;
+    let now = fcntl(r.as_raw_fd(), FcntlArg::F_GETFL).map_err(|e| CliError::runtime(e.to_string()))?;
+    assert!(OFlag::from_bits_truncate(now).contains(OFlag::O_NONBLOCK));
+    // A competing reader (a dup of the same description) drains the byte.
+    let thief = r.try_clone()?;
+    w.write_all(b"x")?;
+    let mut sink = [0u8; 8];
+    assert_eq!((&thief).read(&mut sink)?, 1);
+    let started = Instant::now();
+    assert!(read_pipe_window(&r, Duration::from_millis(50), Duration::from_millis(500), 1024).is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    restore_flags(&r, saved);
+    let after = fcntl(r.as_raw_fd(), FcntlArg::F_GETFL).map_err(|e| CliError::runtime(e.to_string()))?;
+    assert_eq!(after, before, "caller flags not restored");
+    drop(w);
+    Ok(())
+}

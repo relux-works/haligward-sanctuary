@@ -102,3 +102,37 @@ pub fn parse_bool(value: &str) -> Result<bool> {
         _ => Err(CliError::args("invalid_boolean")),
     }
 }
+
+/// Converts process arguments to UTF-8 strings; the first argument that is
+/// not valid UTF-8 fails closed with exit 2 `invalid_utf8_arg` (never a
+/// panic, never a lossy substitution).
+pub fn utf8_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| CliError::args("invalid_utf8_arg"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    // Claim: valid UTF-8 argv passes through unchanged (positive control) and
+    // any non-UTF-8 argument, wherever it appears, is refused with exit 2
+    // `invalid_utf8_arg` rather than replaced or panicking.
+    #[test]
+    fn utf8_args_fail_closed() {
+        let ok = utf8_args(["up", "cto", "--haligward-bin", "/x/é"].map(OsString::from));
+        assert_eq!(ok.ok(), Some(["up", "cto", "--haligward-bin", "/x/é"].map(str::to_owned).to_vec()));
+        let bad = utf8_args([
+            OsString::from("up"),
+            OsString::from("--haligward-bin"),
+            OsString::from_vec(b"/x/\xffhw".to_vec()),
+        ]);
+        let err = bad.err();
+        assert_eq!(err.as_ref().map(|e| (e.exit, e.message.as_str())), Some((2, "invalid_utf8_arg")));
+    }
+}
