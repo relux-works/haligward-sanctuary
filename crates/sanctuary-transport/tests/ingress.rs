@@ -472,3 +472,103 @@ exit 4
     );
     Ok(())
 }
+
+// Regression test (DIR-082): when sanctuary lives at `<op>/.haligward/sanctuary`,
+// `resolve_seat_attachments` MUST pass global `--home <op>` (2 parents up,
+// NEVER `<op>/.haligward`) BEFORE `attachment resolve` and subcommand
+// `--home <op>/.haligward/sanctuary` AFTER `--seat <execution>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_passes_operator_home_and_subcommand_sanctuary_home() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt;
+    let tmp = tmp_home()?;
+    let op_home = tmp.path().join("op");
+    let hw_dir = op_home.join(".haligward");
+    let sanctuary_home = hw_dir.join("sanctuary");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&sanctuary_home)?;
+
+    let mut c = cfg(&sanctuary_home, "ing-home")?;
+    write_launch_spec(&c.seat_dir, "ing-home")?;
+
+    let argv_file = tmp.path().join("argv.json");
+    let checking_hw = write_exec_script(
+        tmp.path(),
+        "check-haligward.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+argv = sys.argv[1:]
+with open({argv_file:?}, "w") as f:
+    json.dump(argv, f)
+
+# Enforce real haligward CLI contract: global --home before `attachment` must
+# be operator user home (never ending in .haligward/.archon), and subcommand
+# `attachment resolve` must receive `--home <sanctuary_home>`.
+cmd_idx = argv.index("attachment")
+global_args = argv[:cmd_idx]
+sub_args = argv[cmd_idx:]
+if "--home" in global_args:
+    gh = global_args[global_args.index("--home") + 1]
+    if os.path.basename(gh) in (".haligward", ".archon"):
+        sys.stderr.write(f"evidence_unavailable: bad global --home {{gh}}\n")
+        sys.exit(3)
+assert "--home" in sub_args, f"missing subcommand --home: {{sub_args}}"
+sh = sub_args[sub_args.index("--home") + 1]
+assert sh == {sanctuary_home:?}, f"wrong subcommand --home: {{sh}}"
+
+print(json.dumps({{
+    "protocol": "haligward-attachments-resolved/v1",
+    "seat": "ing-home",
+    "startup_attachments": {{
+        "ts": "2026-12-06T22:00:00Z",
+        "seat": "ing-home",
+        "overall_status": "ok",
+        "attachments": [{{
+            "slot": "comms",
+            "provider": "mock",
+            "required": False,
+            "status": "ok",
+            "env_keys": [],
+            "warnings": [],
+            "error": None,
+            "duration_ms": 1
+        }}]
+    }},
+    "ingress": []
+}}))
+"#,
+            argv_file = argv_file.display().to_string(),
+            sanctuary_home = sanctuary_home.display().to_string(),
+        ),
+    )?;
+
+    c.haligward_bin = Some(checking_hw.display().to_string());
+    let host = start(c).await?;
+    let st = status(&host.cfg).await?.state;
+    assert_eq!(
+        st.startup_attachments
+            .as_ref()
+            .map(|sa| sa.overall_status.as_str()),
+        Some("ok")
+    );
+    let recorded: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&argv_file)?)?;
+    assert_eq!(
+        recorded,
+        vec![
+            "--home".to_owned(),
+            op_home.display().to_string(),
+            "attachment".to_owned(),
+            "resolve".to_owned(),
+            "--seat".to_owned(),
+            "ing-home".to_owned(),
+            "--home".to_owned(),
+            sanctuary_home.display().to_string(),
+            "--json".to_owned(),
+        ]
+    );
+    stop(host).await?;
+    Ok(())
+}

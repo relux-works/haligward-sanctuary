@@ -12,7 +12,7 @@ use sanctuary_wire::{
     validate_resolved_attachments,
 };
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -64,20 +64,88 @@ pub(crate) fn next_backoff(
     (delay, next)
 }
 
-pub(crate) fn parent_haligward_home(sanctuary_home: &Path) -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("HALIGWARD_HOME") {
-        let path = PathBuf::from(raw);
-        if path.is_absolute() {
-            return Some(path);
-        }
-    }
-    if sanctuary_home.file_name() == Some(OsStr::new("sanctuary")) {
-        return sanctuary_home
+fn is_config_tier_dir(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(".haligward" | ".archon")
+    )
+}
+
+/// Derives the operator user home for `haligward`'s global `--home <DIR>`
+/// (which expects `<DIR>/.haligward/config.json`, NEVER `<DIR>/.haligward`
+/// itself!).
+///
+/// Priority:
+/// 1. If `sanctuary_home` ends with `<operator_home>/.haligward/sanctuary` or
+///    `<operator_home>/.archon/sanctuary`, return `<operator_home>` (2 parents
+///    up).
+/// 2. Else if `HALIGWARD_HOME` is an absolute path, strip any trailing
+///    `.haligward` / `.archon` segment so `<x>/.haligward` is never passed as
+///    global `--home`.
+/// 3. Omit global `--home` when the resolved operator home equals `$HOME`.
+pub(crate) fn operator_user_home(
+    sanctuary_home: &Path,
+    haligward_home_env: Option<&OsStr>,
+    user_home_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let from_sanctuary = if sanctuary_home.file_name() == Some(OsStr::new("sanctuary")) {
+        sanctuary_home
             .parent()
-            .filter(|p| p.is_absolute())
-            .map(Path::to_path_buf);
+            .filter(|tier| is_config_tier_dir(tier))
+            .and_then(Path::parent)
+            .filter(|op| op.is_absolute())
+            .map(Path::to_path_buf)
+    } else {
+        None
+    };
+
+    let candidate = from_sanctuary.or_else(|| {
+        let raw = haligward_home_env?;
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return None;
+        }
+        if is_config_tier_dir(&path) {
+            path.parent()
+                .filter(|p| p.is_absolute())
+                .map(Path::to_path_buf)
+        } else {
+            Some(path)
+        }
+    })?;
+
+    if is_config_tier_dir(&candidate) {
+        return None;
     }
-    None
+    if user_home_env.is_some_and(|h| Path::new(h) == candidate.as_path()) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Builds the exact `haligward` argv for startup attachment resolution:
+/// `[--home <operator_home>] attachment resolve --seat <seat> [--home <sanctuary_home>] --json`.
+pub(crate) fn build_resolve_args(
+    sanctuary_home: &Path,
+    execution: &str,
+    haligward_home_env: Option<&OsStr>,
+    user_home_env: Option<&OsStr>,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(op_home) = operator_user_home(sanctuary_home, haligward_home_env, user_home_env) {
+        args.push(OsString::from("--home"));
+        args.push(op_home.into_os_string());
+    }
+    args.push(OsString::from("attachment"));
+    args.push(OsString::from("resolve"));
+    args.push(OsString::from("--seat"));
+    args.push(OsString::from(execution));
+    if !sanctuary_home.as_os_str().is_empty() {
+        args.push(OsString::from("--home"));
+        args.push(sanctuary_home.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("--json"));
+    args
 }
 
 fn clean_log_text(raw: &str, max_chars: usize, redact: &[&str]) -> String {
@@ -195,10 +263,14 @@ pub(crate) async fn resolve_seat_attachments(
         command.env("HALIGWARD_SANCTUARY_HOME", &cfg.home_dir);
         command.env("ARCHON_SANCTUARY_HOME", &cfg.home_dir);
     }
-    if let Some(parent) = parent_haligward_home(&cfg.home_dir) {
-        command.arg("--home").arg(parent);
-    }
-    command.args(["attachment", "resolve", "--seat", &cfg.execution, "--json"]);
+    let hw_env = std::env::var_os("HALIGWARD_HOME");
+    let user_home_env = std::env::var_os("HOME");
+    command.args(build_resolve_args(
+        &cfg.home_dir,
+        &cfg.execution,
+        hw_env.as_deref(),
+        user_home_env.as_deref(),
+    ));
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -801,5 +873,106 @@ mod tests {
     fn clean_log_text_strips_controls_and_redacts_env_values() {
         let out = clean_log_text("err\nline\twith /secret/path!", 64, &["/secret/path"]);
         assert_eq!(out, "err line with <redacted>!");
+    }
+
+    #[test]
+    fn resolve_args_pass_operator_home_two_levels_up_and_subcommand_sanctuary_home() {
+        let os = |s: &str| OsString::from(s);
+
+        // 1. Standard isolated `<tmp>/op/.haligward/sanctuary` layout with different $HOME:
+        //    global `--home` is `<tmp>/op` (2 parents up), subcommand `--home` is sanctuary home.
+        let args = build_resolve_args(
+            Path::new("/tmp/dir082/op/.haligward/sanctuary"),
+            "s1",
+            None,
+            Some(OsStr::new("/home/other")),
+        );
+        assert_eq!(
+            args,
+            vec![
+                os("--home"),
+                os("/tmp/dir082/op"),
+                os("attachment"),
+                os("resolve"),
+                os("--seat"),
+                os("s1"),
+                os("--home"),
+                os("/tmp/dir082/op/.haligward/sanctuary"),
+                os("--json"),
+            ]
+        );
+
+        // 2. Legacy `.archon/sanctuary` layout also resolves 2 parents up.
+        let args_archon = build_resolve_args(
+            Path::new("/tmp/dir082/op/.archon/sanctuary"),
+            "s2",
+            None,
+            Some(OsStr::new("/home/other")),
+        );
+        assert_eq!(
+            args_archon,
+            vec![
+                os("--home"),
+                os("/tmp/dir082/op"),
+                os("attachment"),
+                os("resolve"),
+                os("--seat"),
+                os("s2"),
+                os("--home"),
+                os("/tmp/dir082/op/.archon/sanctuary"),
+                os("--json"),
+            ]
+        );
+
+        // 3. Production layout matching $HOME omits redundant global `--home`,
+        //    still passes subcommand `--home <sanctuary_home>`.
+        let args_prod = build_resolve_args(
+            Path::new("/home/op/.haligward/sanctuary"),
+            "lead-a",
+            Some(OsStr::new("/home/op/.haligward")),
+            Some(OsStr::new("/home/op")),
+        );
+        assert_eq!(
+            args_prod,
+            vec![
+                os("attachment"),
+                os("resolve"),
+                os("--seat"),
+                os("lead-a"),
+                os("--home"),
+                os("/home/op/.haligward/sanctuary"),
+                os("--json"),
+            ]
+        );
+
+        // 4. Negative regression: HALIGWARD_HOME ending in `.haligward` or `.archon`
+        //    must NEVER be emitted as global `--home <x>/.haligward`!
+        for (sanctuary, hw_env, user_home) in [
+            ("/tmp/custom-sanctuary", Some("/home/op/.haligward"), Some("/home/other")),
+            ("/tmp/custom-sanctuary", Some("/home/op/.archon"), Some("/home/other")),
+            ("/tmp/dir082/op/.haligward/sanctuary", Some("/home/other/.haligward"), Some("/home/other")),
+            ("/tmp/sanctuary", None, Some("/home/other")),
+        ] {
+            let built = build_resolve_args(
+                Path::new(sanctuary),
+                "seat-neg",
+                hw_env.map(OsStr::new),
+                user_home.map(OsStr::new),
+            );
+            let cmd_pos = built.iter().position(|a| a == "attachment").unwrap_or(0);
+            if cmd_pos >= 2 && built[0] == "--home" {
+                let global_home = Path::new(&built[1]);
+                assert!(
+                    !is_config_tier_dir(global_home),
+                    "global --home must never be .haligward/.archon: {built:?}"
+                );
+            }
+            assert!(
+                built[cmd_pos..]
+                    .windows(2)
+                    .any(|w| w[0] == "--home" && w[1] == sanctuary),
+                "subcommand --home missing: {built:?}"
+            );
+        }
     }
 }
