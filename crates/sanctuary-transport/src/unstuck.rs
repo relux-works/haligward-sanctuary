@@ -469,9 +469,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// `HALIGWARD_UNSTUCK_CONFIG` > `ARCHON_UNSTUCK_CONFIG` > `CURATOR_UNSTUCK_CONFIG`
-/// > first existing `unstuck.{json,toml}` under the brand homes.
-pub(crate) fn default_config_path() -> Option<PathBuf> {
+fn env_config_path() -> Option<PathBuf> {
     for key in [
         "HALIGWARD_UNSTUCK_CONFIG",
         "ARCHON_UNSTUCK_CONFIG",
@@ -483,6 +481,15 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
                 return Some(PathBuf::from(s));
             }
         }
+    }
+    None
+}
+
+/// `HALIGWARD_UNSTUCK_CONFIG` > `ARCHON_UNSTUCK_CONFIG` > `CURATOR_UNSTUCK_CONFIG`
+/// > first existing `unstuck.{json,toml}` under the brand homes.
+pub(crate) fn default_config_path() -> Option<PathBuf> {
+    if let Some(env_path) = env_config_path() {
+        return Some(env_path);
     }
     let home = home_dir()?;
     let dirs = [
@@ -502,6 +509,40 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
         }
     }
     Some(home.join(".haligward/sanctuary/unstuck.toml"))
+}
+
+/// Resolves the effective unstuck/input_guard config path for a host:
+/// explicit `--unstuck-config` > env override > `home_dir/unstuck.{json,toml}`
+/// (if present) > brand defaults > `home_dir/unstuck.toml`.
+pub(crate) fn resolve_for_home(
+    config_path: Option<&Path>,
+    sanctuary_home: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = config_path
+        && !p.as_os_str().is_empty()
+    {
+        return Some(p.to_owned());
+    }
+    if let Some(env_path) = env_config_path() {
+        return Some(env_path);
+    }
+    if !sanctuary_home.as_os_str().is_empty() {
+        for name in ["unstuck.json", "unstuck.toml"] {
+            let candidate = sanctuary_home.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(found) = default_config_path()
+        && found.exists()
+    {
+        return Some(found);
+    }
+    if !sanctuary_home.as_os_str().is_empty() {
+        return Some(sanctuary_home.join("unstuck.toml"));
+    }
+    default_config_path()
 }
 
 fn resolve(config_path: Option<&Path>) -> Option<PathBuf> {

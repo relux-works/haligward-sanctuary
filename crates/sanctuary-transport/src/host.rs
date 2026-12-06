@@ -989,8 +989,10 @@ impl Host {
                 }
             }
         }
-        let unstuck = Engine::new(cfg.unstuck_config.as_deref());
-        let input_guard = unstuck::InputGuardEngine::new(cfg.unstuck_config.as_deref());
+        let resolved_unstuck =
+            unstuck::resolve_for_home(cfg.unstuck_config.as_deref(), &cfg.home_dir);
+        let unstuck = Engine::new(resolved_unstuck.as_deref());
+        let input_guard = unstuck::InputGuardEngine::new(resolved_unstuck.as_deref());
         let (shutdown_tx, _) = watch::channel(false);
         let (interactive_gen_tx, _) = watch::channel(0u64);
         Ok(Arc::new_cyclic(|self_ref| Self {

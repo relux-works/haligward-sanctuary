@@ -143,6 +143,16 @@ message = "Hot-reloaded block."
     assert!(host_log.contains("input_guard event=blocked source=wake_hook:hk-blocked"));
     assert!(host_log.contains("input_guard event=blocked source=reminder:rem-blocked"));
 
+    // 6. Auto-discovery from Sanctuary home_dir/unstuck.toml when unstuck_config is None.
+    let auto_host = start(cfg(home.path(), "guard-auto")?).await?;
+    let auto_blocked = enqueue(&auto_host.cfg, "auto-blk", "contains newly-blocked").await?;
+    assert!(
+        auto_blocked.code.starts_with("input_guard_blocked:"),
+        "expected home_dir/unstuck.toml auto-discovery to block, got: {}",
+        auto_blocked.code
+    );
+    stop(auto_host).await?;
+
     stop(source).await?;
     stop(target).await?;
     Ok(())
