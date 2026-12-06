@@ -52,7 +52,7 @@ pub(crate) struct StartSpec {
     pub scrollback_lines: i64,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EscapeState {
     #[default]
     Ground,
@@ -98,10 +98,12 @@ struct Ring {
     state: EscapeState,
     last_dropped: u8,
     dropped: bool,
+    bracketed_paste: BracketedPasteTracker,
 }
 
 impl Ring {
     fn push(&mut self, bytes: &[u8]) {
+        self.bracketed_paste.feed(bytes);
         let overflow = (self.data.len() + bytes.len()).saturating_sub(self.cap);
         let drain = overflow.min(self.data.len());
         let (discarded, retained) = bytes.split_at(overflow - drain);
@@ -111,6 +113,10 @@ impl Ring {
             self.dropped = true;
         }
         self.data.extend(retained);
+    }
+
+    fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste.is_active()
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -144,6 +150,125 @@ const RESET_MARGINS: &[u8] = b"\x1b[r";
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 const ERASE_SAVED_LINES: &[u8] = b"\x1b[3J";
+pub(crate) const BRACKETED_PASTE_ENABLE: &[u8] = b"\x1b[?2004h";
+
+/// Stateful VT byte scanner tracking live DECSET 2004 (bracketed paste) state
+/// across arbitrary chunk boundaries, ignoring OSC/DCS/APC/PM/SOS strings,
+/// handling standalone (`\x1b[?2004h`/`l`) and combined private-mode CSIs
+/// (e.g. `\x1b[?25;2004h`, `\x1b[?1004;2004l`), and resetting on RIS (`\x1bc`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BracketedPasteTracker {
+    state: EscapeState,
+    csi: Vec<u8>,
+    active: bool,
+}
+
+impl BracketedPasteTracker {
+    pub(crate) fn with_initial(active: bool) -> Self {
+        Self {
+            active,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn is_at_ground(&self) -> bool {
+        self.state == EscapeState::Ground
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let prev = self.state;
+            self.state = self.state.next(b);
+            match (prev, self.state, b) {
+                (EscapeState::Start, EscapeState::Ground, b'c') => {
+                    self.active = false;
+                    self.csi.clear();
+                }
+                (EscapeState::Start, EscapeState::Csi, b'[') => {
+                    self.csi.clear();
+                    self.csi.extend_from_slice(b"\x1b[");
+                }
+                (EscapeState::Csi, EscapeState::Csi, byte) => {
+                    if (0x20..=0x3f).contains(&byte) && self.csi.len() < 1024 {
+                        self.csi.push(byte);
+                    }
+                }
+                (EscapeState::Csi, EscapeState::Ground, final_b) => {
+                    if (0x40..=0x7e).contains(&final_b) && self.csi.len() < 1024 {
+                        self.csi.push(final_b);
+                        if let Some(enabled) = parse_decset_2004(&self.csi) {
+                            self.active = enabled;
+                        }
+                    }
+                    self.csi.clear();
+                }
+                (_, EscapeState::Csi, _) => {}
+                _ => {
+                    if !self.csi.is_empty() {
+                        self.csi.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_decset_2004(csi: &[u8]) -> Option<bool> {
+    let &last = csi.last()?;
+    if !csi.starts_with(b"\x1b[?") || !matches!(last, b'h' | b'l') {
+        return None;
+    }
+    let params = &csi[3..csi.len() - 1];
+    if params.is_empty() || !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+        return None;
+    }
+    let has_2004 = params.split(|&b| b == b';').any(|part| {
+        std::str::from_utf8(part)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            == Some(2004)
+    });
+    has_2004.then_some(last == b'h')
+}
+
+/// Ensures the attach replay leaves the outer terminal in DECSET 2004
+/// bracketed paste mode whenever `live_bracketed_paste` is true and the
+/// replayed/post-resize output does not already end with `?2004h` active.
+pub(crate) fn ensure_replay_bracketed_paste(
+    replay: &mut Vec<u8>,
+    post_resize: &[u8],
+    tail: &[u8],
+    live_bracketed_paste: bool,
+) {
+    if !live_bracketed_paste {
+        return;
+    }
+    let mut sent = BracketedPasteTracker::default();
+    sent.feed(replay);
+    let replay_at_ground = sent.is_at_ground();
+    sent.feed(post_resize);
+    sent.feed(tail);
+    if sent.is_active() {
+        return;
+    }
+    if replay_at_ground {
+        replay.extend_from_slice(BRACKETED_PASTE_ENABLE);
+    } else {
+        let insert_at = if replay.starts_with(SYNC_BEGIN) {
+            SYNC_BEGIN.len()
+        } else {
+            0
+        };
+        replay.splice(
+            insert_at..insert_at,
+            BRACKETED_PASTE_ENABLE.iter().copied(),
+        );
+    }
+}
 
 fn replay_controls(raw: &[u8]) -> impl Iterator<Item = Range<usize>> {
     let mut state = EscapeState::Ground;
@@ -522,11 +647,12 @@ impl NativeSession {
         }
     }
 
-    /// Atomically captures scrollback replay and subscribes to subsequent live
-    /// output so post-attach resize redraws are neither dropped nor duplicated.
-    pub(crate) fn attach_snapshot(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
+    /// Atomically captures scrollback replay, live DECSET 2004 bracketed paste
+    /// state, and subscribes to subsequent live output so post-attach resize
+    /// redraws and mode changes are neither dropped nor duplicated.
+    pub(crate) fn attach_snapshot(&self) -> (Vec<u8>, bool, broadcast::Receiver<Vec<u8>>) {
         let sb = lock(&self.scrollback);
-        (sb.snapshot(), self.output.subscribe())
+        (sb.snapshot(), sb.bracketed_paste(), self.output.subscribe())
     }
 
     pub(crate) fn replay(&self) -> Vec<u8> {
@@ -1004,7 +1130,7 @@ else:
             ..StartSpec::default()
         };
         let session = NativeSession::start(&spec)?;
-        let (initial, mut rx) = session.attach_snapshot();
+        let (initial, _, mut rx) = session.attach_snapshot();
         let mut collected = String::from_utf8_lossy(&initial).into_owned();
 
         async fn wait_for(
@@ -1116,7 +1242,7 @@ else:
             ..StartSpec::default()
         };
         let session = NativeSession::start(&spec)?;
-        let (initial, mut rx) = session.attach_snapshot();
+        let (initial, _, mut rx) = session.attach_snapshot();
         let mut out = String::from_utf8_lossy(&initial).into_owned();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !out.contains("RESISTANT:") {
@@ -1198,7 +1324,7 @@ else:
             ..StartSpec::default()
         };
         let session = NativeSession::start(&spec)?;
-        let (initial, mut rx) = session.attach_snapshot();
+        let (initial, _, mut rx) = session.attach_snapshot();
         let mut out = String::from_utf8_lossy(&initial).into_owned();
         let mut exited = session.exited();
         tokio::time::timeout(Duration::from_secs(10), exited.wait_for(|e| *e)).await??;
@@ -1225,5 +1351,67 @@ else:
             "orphan separate-PGID child {orphan_pid} survived stop() after wrapper self-exit"
         );
         Ok(())
+    }
+
+    #[test]
+    fn bracketed_paste_tracker_handles_combined_split_osc_and_ris() {
+        let mut tracker = BracketedPasteTracker::default();
+        assert!(!tracker.is_active());
+
+        // Standalone enable/disable split byte-by-byte across chunk boundaries.
+        for &b in b"\x1b[?2004h" {
+            tracker.feed(&[b]);
+        }
+        assert!(tracker.is_active());
+        for &b in b"\x1b[?2004l" {
+            tracker.feed(&[b]);
+        }
+        assert!(!tracker.is_active());
+
+        // Combined private-mode CSIs split across chunks.
+        tracker.feed(b"\x1b[?25;20");
+        assert!(!tracker.is_active());
+        tracker.feed(b"04h");
+        assert!(tracker.is_active());
+        tracker.feed(b"\x1b[?1004;2004");
+        assert!(tracker.is_active());
+        tracker.feed(b"l");
+        assert!(!tracker.is_active());
+
+        // Spoofed DECSET inside OSC/DCS strings and non-matching CSIs are ignored.
+        tracker.feed(b"\x1b]0;title \x1b[?2004h\x07\x1bP\x1b[?2004h\x1b\\\x1b[2004h\x1b[?20040h\x1b[?2004$p");
+        assert!(!tracker.is_active());
+
+        // RIS (\x1bc) resets active DECSET 2004.
+        tracker.feed(b"\x1b[?2004;1004h");
+        assert!(tracker.is_active());
+        tracker.feed(b"\x1bc");
+        assert!(!tracker.is_active());
+
+        // Ring retains live DECSET 2004 even after boot bytes overflow scrollback.
+        let mut ring = Ring {
+            cap: 32,
+            ..Ring::default()
+        };
+        ring.push(b"\x1b[?25;2004h");
+        ring.push(&[b'a'; 128]);
+        assert!(ring.bracketed_paste());
+
+        // Replay normalization strips boot ?2004h before \x1b[2J -> restored once.
+        let raw = b"\x1b[?2004hboot\x1b[2J\x1b[Hprompt";
+        let mut replay = normalize_attach_replay(raw);
+        assert!(!replay.windows(BRACKETED_PASTE_ENABLE.len()).any(|w| w == BRACKETED_PASTE_ENABLE));
+        ensure_replay_bracketed_paste(&mut replay, b"", b"", true);
+        assert!(replay.ends_with(BRACKETED_PASTE_ENABLE));
+
+        // No duplicate when replay already ends with ?2004h active.
+        let before_len = replay.len();
+        ensure_replay_bracketed_paste(&mut replay, b"", b"", true);
+        assert_eq!(replay.len(), before_len);
+
+        // Not emitted when child disabled ?2004l.
+        let mut disabled = normalize_attach_replay(b"\x1b[?2004hboot\x1b[2J\x1b[?2004lprompt");
+        ensure_replay_bracketed_paste(&mut disabled, b"", b"", false);
+        assert!(!disabled.windows(BRACKETED_PASTE_ENABLE.len()).any(|w| w == BRACKETED_PASTE_ENABLE));
     }
 }

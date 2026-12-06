@@ -445,3 +445,99 @@ async fn attach_lifecycle_logging_and_write_timeout_resilience() -> TestResult {
     stop(stall_host).await?;
     Ok(())
 }
+
+// Regression test (DIR-081): a child that enables DECSET 2004 once at boot
+// (even via a combined private-mode CSI `\x1b[?25;2004h`) and later clears the
+// screen (`\x1b[2J`, both before attach and on SIGWINCH redraw) MUST still
+// deliver `\x1b[?2004h` to newly attached clients; once the child disables
+// DECSET 2004 (`\x1b[?1004;2004l`), subsequent attaches MUST NOT emit
+// `\x1b[?2004h`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_replays_bracketed_paste_across_redraws_and_respects_disable() -> TestResult {
+    let home = tmp_home()?;
+    let script_path = home.path().join("bp_child.py");
+    let script = r#"import os, select, signal, sys, termios, tty
+
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+
+def on_winch(_sig, _frame):
+    # Full-screen redraw WITHOUT re-emitting ?2004h.
+    os.write(1, b'\x1b[?2026h\x1b[2J\x1b[HREDRAW_AFTER_WINCH\r\n\x1b[?2026l')
+
+signal.signal(signal.SIGWINCH, on_winch)
+# Enable bracketed paste via combined CSI once at boot, then clear screen.
+os.write(1, b'\x1b[?25;2004hboot banner\r\n\x1b[2J\x1b[HREADY_BP_ON\r\n')
+
+buf = b''
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        continue
+    chunk = os.read(fd, 4096)
+    if not chunk:
+        break
+    buf += chunk
+    if b'\x1b[200~hello\nworld\x1b[201~' in buf:
+        buf = b''
+        os.write(1, b'PASTE_RECEIVED\r\n')
+    if b'DISABLE_NOW' in buf:
+        buf = b''
+        os.write(1, b'\x1b[?1004;2004l\x1b[2J\x1b[HREADY_BP_OFF\r\n')
+"#;
+    std::fs::write(&script_path, script)?;
+
+    let mut c = cfg(home.path(), "pty-bp")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(format!("exec python3 -u {}", script_path.display()));
+    let host = start(c).await?;
+    wait_for_scrollback(&host.cfg, "READY_BP_ON").await?;
+
+    // 1. Same-size attach (no resize): boot ?2004h was stripped by \x1b[2J, so
+    //    attach replay MUST re-emit \x1b[?2004h!
+    let mut s1 = attach(&host, "pty-bp", 40, 120).await?;
+    let out1 = read_until(&mut s1, "\x1b[?2004h", Duration::from_secs(5)).await?;
+    assert!(out1.contains("READY_BP_ON"), "{out1:?}");
+    assert!(out1.ends_with("\x1b[?2004h"), "{out1:?}");
+    detach(s1).await?;
+
+    // 2. Resizing attach triggers full-screen SIGWINCH redraw without ?2004h:
+    //    attach replay MUST still emit \x1b[?2004h, and an atomic bracketed
+    //    paste input frame reaches the child verbatim.
+    let mut s2 = attach(&host, "pty-bp", 50, 140).await?;
+    let out2 = read_until(&mut s2, "\x1b[?2004h", Duration::from_secs(5)).await?;
+    assert!(out2.contains("REDRAW_AFTER_WINCH"), "{out2:?}");
+    assert!(out2.ends_with("\x1b[?2004h"), "{out2:?}");
+    s2.send_frame(&AttachFrame {
+        kind: "input".into(),
+        data: GoBytes::from(b"\x1b[200~hello\nworld\x1b[201~".to_vec()),
+        ..AttachFrame::default()
+    })
+    .await?;
+    let pasted = read_until(&mut s2, "PASTE_RECEIVED", Duration::from_secs(5)).await?;
+    assert!(pasted.contains("PASTE_RECEIVED"), "{pasted:?}");
+
+    // Trigger combined DECSET 2004 disable (\x1b[?1004;2004l) + screen clear.
+    s2.send_frame(&AttachFrame {
+        kind: "input".into(),
+        data: GoBytes::from(b"DISABLE_NOW".to_vec()),
+        ..AttachFrame::default()
+    })
+    .await?;
+    let disabled = read_until(&mut s2, "READY_BP_OFF", Duration::from_secs(5)).await?;
+    assert!(disabled.contains("READY_BP_OFF"), "{disabled:?}");
+    detach(s2).await?;
+
+    // 3. Re-attach after ?2004l: replay MUST NOT contain \x1b[?2004h!
+    let mut s3 = attach(&host, "pty-bp", 50, 140).await?;
+    let out3 = read_redraw(&mut s3, "READY_BP_OFF\r\n").await?;
+    assert!(out3.contains("READY_BP_OFF"), "{out3:?}");
+    assert!(
+        !out3.contains("\x1b[?2004h"),
+        "attach emitted ?2004h after child disabled it: {out3:?}"
+    );
+    detach(s3).await?;
+
+    stop(host).await?;
+    Ok(())
+}

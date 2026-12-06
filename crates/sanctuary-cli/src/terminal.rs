@@ -250,6 +250,11 @@ impl DetachFilter {
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const MAX_PASTE_BYTES: usize = 256 * 1024;
+/// Maximum raw input payload sent per `AttachFrame`: 32 KiB base64-encodes to
+/// ~43.7 KiB (< 64 KiB `MAX_FRAME_BYTES`), so every normal bracketed paste is
+/// forwarded as one single atomic `AttachFrame` while oversized pastes chunk
+/// safely without overflowing the wire frame ceiling.
+const MAX_ATTACH_INPUT_FRAME_BYTES: usize = 32 * 1024;
 const MAX_SHADOW_LINE_BYTES: usize = 8 * 1024;
 const ESC_FLUSH_DELAY: Duration = Duration::from_millis(20);
 
@@ -653,10 +658,12 @@ impl RawTerminal {
         Ok(Self { raw, passthrough })
     }
 }
+const RAW_TERMINAL_RESTORE: &[u8] = b"\x1b[?2004l\x1b[?2026l\x1b[r\x1b[?25h";
+
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         if self.raw.is_some() && std::io::stdout().is_terminal() {
-            let _ = output(b"\x1b[?2026l\x1b[r\x1b[?25h");
+            let _ = output(RAW_TERMINAL_RESTORE);
             if self.passthrough {
                 let _ = output(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1007l\x1b[?1015l\x1b[?1016l\x1b[?1049l");
             }
@@ -1343,7 +1350,15 @@ pub async fn attach(
                         let _ = std::io::stderr().flush();
                     }
                     if !guarded.forward.is_empty() {
-                        stream.send_frame(&AttachFrame { kind: "input".into(), data: guarded.forward.into(), ..Default::default() }).await?;
+                        for chunk in guarded.forward.chunks(MAX_ATTACH_INPUT_FRAME_BYTES) {
+                            stream
+                                .send_frame(&AttachFrame {
+                                    kind: "input".into(),
+                                    data: chunk.to_vec().into(),
+                                    ..Default::default()
+                                })
+                                .await?;
+                        }
                     }
                     if done {
                         let _ = stream.send_frame(&AttachFrame { kind: "detach".into(), ..Default::default() }).await;
@@ -1882,5 +1897,45 @@ message = "Verify wording."
             b"\r"
         );
         Ok(())
+    }
+
+    #[test]
+    fn bracketed_paste_preserved_in_scroll_filter_restored_on_detach_and_forwarded_atomically() {
+        // 1. ScrollModeFilter preserves ?2004h/l standalone and inside combined
+        //    private-mode CSIs in both native and passthrough modes.
+        let mut native = ScrollModeFilter::new(WireScrollMode::Native);
+        assert_eq!(
+            native.filter(b"\x1b[?1049;2004hhello\x1b[?1000;2004l"),
+            b"\x1b[?2004hhello\x1b[?2004l"
+        );
+        let mut passthrough = ScrollModeFilter::new(WireScrollMode::Passthrough);
+        assert_eq!(
+            passthrough.filter(b"\x1b[?1049;2004hhello\x1b[?2004l"),
+            b"\x1b[?1049;2004hhello\x1b[?2004l"
+        );
+
+        // 2. RawTerminal::drop restore sequence always disables bracketed paste (?2004l).
+        assert!(
+            RAW_TERMINAL_RESTORE
+                .windows(b"\x1b[?2004l".len())
+                .any(|w| w == b"\x1b[?2004l"),
+            "RawTerminal restore missing DECSET 2004l: {RAW_TERMINAL_RESTORE:?}"
+        );
+
+        // 3. AttachInputGuard buffers split bracketed paste chunks and emits
+        //    the entire paste atomically in one single forward chunk (fits in 1 AttachFrame).
+        let dir = tempfile::tempdir().ok();
+        let absent = dir.as_ref().map(|d| d.path().join("absent.toml"));
+        let mut guard = AttachInputGuard::new(absent.as_deref(), "agy");
+        let t0 = Instant::now();
+        let part1 = b"\x1b[200~line one\n";
+        let part2 = b"line two\nline three";
+        let part3 = b"\x1b[201~";
+        assert!(guard.filter(part1, t0).forward.is_empty());
+        assert!(guard.filter(part2, t0).forward.is_empty());
+        let final_out = guard.filter(part3, t0);
+        let expected = b"\x1b[200~line one\nline two\nline three\x1b[201~";
+        assert_eq!(final_out.forward, expected);
+        assert_eq!(final_out.forward.chunks(MAX_ATTACH_INPUT_FRAME_BYTES).count(), 1);
     }
 }

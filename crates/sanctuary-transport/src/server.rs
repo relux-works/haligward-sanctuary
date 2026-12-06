@@ -6,7 +6,10 @@ use crate::{
     HostConfig, TransportError,
     host::{Host, Interactive},
     ipc::{self, BoxIo, ListenAcl},
-    pty::{contains_full_screen_clear, normalize_attach_replay},
+    pty::{
+        BracketedPasteTracker, contains_full_screen_clear, ensure_replay_bracketed_paste,
+        normalize_attach_replay,
+    },
     util::coded,
 };
 use sanctuary_wire::{
@@ -439,9 +442,10 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
         return;
     }
     let guard = AttachGuard { host: host.clone() };
-    // Atomically snapshot replay and subscribe BEFORE resizing so the child's
-    // SIGWINCH redraw is captured in `output` without any drop or duplication.
-    let (replay, mut output) = session.attach_snapshot();
+    // Atomically snapshot replay, DECSET 2004 state, and subscribe BEFORE
+    // resizing so the child's SIGWINCH redraw is captured in `output` without
+    // any drop or duplication.
+    let (replay, bracketed_paste_at_snapshot, mut output) = session.attach_snapshot();
     let resized = if req.attach_rows > 0 && req.attach_cols > 0 {
         let s = session.clone();
         let (rows, cols) = (req.attach_rows, req.attach_cols);
@@ -472,17 +476,27 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
     ));
     let mut exited = session.exited();
     let mut shutdown = host.shutdown_rx();
-    let (replay, post_resize, tail) = if resized {
+    let (mut replay, post_resize, tail, live_bracketed_paste) = if resized {
         let (post_resize, tail) =
             settle_resize_output(&mut output, &mut exited, &mut shutdown).await;
+        let mut live = BracketedPasteTracker::with_initial(bracketed_paste_at_snapshot);
+        live.feed(&post_resize);
+        live.feed(&tail);
+        let live_bp = live.is_active();
         if contains_full_screen_clear(&post_resize) {
-            (normalize_attach_replay(&post_resize), Vec::new(), tail)
+            (normalize_attach_replay(&post_resize), Vec::new(), tail, live_bp)
         } else {
-            (normalize_attach_replay(&replay), post_resize, tail)
+            (normalize_attach_replay(&replay), post_resize, tail, live_bp)
         }
     } else {
-        (normalize_attach_replay(&replay), Vec::new(), Vec::new())
+        (
+            normalize_attach_replay(&replay),
+            Vec::new(),
+            Vec::new(),
+            bracketed_paste_at_snapshot,
+        )
     };
+    ensure_replay_bracketed_paste(&mut replay, &post_resize, &tail, live_bracketed_paste);
     let mut disconnect_reason: &'static str = "eof";
     let mut replay_ok = true;
     'replay: for data in [&replay, &post_resize, &tail] {
