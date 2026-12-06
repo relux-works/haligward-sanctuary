@@ -1,5 +1,5 @@
 {
-  "board_seq": 612,
+  "board_seq": 614,
   "edges": [
     {
       "kind": "supports",
@@ -347,10 +347,10 @@
       "entity_id": "ent_e2b3up6bea33hdzajpessbegdm",
       "file": "specs/CONF-005.md",
       "key": "CONF-005",
-      "rev_id": "rev_qop3eokfecnj5txrwghw5zehly",
-      "rev_no": 3,
+      "rev_id": "rev_fnwxt4nnqkkmz6ybnrptgvdczu",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)",
       "type": "conformance"
     },
