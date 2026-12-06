@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `597`
+- **Board Sequence (`board_seq`):** `599`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -29,7 +29,7 @@
   - [`CONF-004` — CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008)](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)](./specs/CONF-006.md) (`accepted`)
-  - [`CONF-007` — CONF-007: Thin Rust Shell, Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop Suite (SPEC-011)](./specs/CONF-007.md) (`accepted`)
+  - [`CONF-007` — CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)](./specs/CONF-007.md) (`accepted`)
   - [`CONF-008` — CONF-008: Bidirectional OSC 7501 Program Status Protocol Conformance Vector Suite (SPEC-012)](./specs/CONF-008.md) (`accepted`)
 
 ---
@@ -922,9 +922,9 @@ All 11 theorems (`SanctuaryCore.Proofs.*`, `HS-THM-001`..`HS-THM-011`, incl. `ma
 
 ---
 
-### CONF-007: Thin Rust Shell, Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop Suite (SPEC-011)
+### CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_3zmkp4p3qvopau5coebflw2oqm`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_coj2g63z36hx7jkq6fabocdeze`)
 - **Grounded On:** `SPEC-011`
 
 # CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)
@@ -938,7 +938,7 @@ All 11 theorems (`SanctuaryCore.Proofs.*`, `HS-THM-001`..`HS-THM-011`, incl. `ma
 2. **Atomic Durable Store (`SHELL-V02`):** Verifies `0700` dir enforcement (`state_directory_not_private`), `0600` `flock` (`host_already_active`), and fail-closed `state.pending` detection (`state_update_unknown`).
 3. **26-Op UDS & TLS 1.3 mTLS (`SHELL-V03`..`SHELL-V05`):** Verifies `deny_unknown_fields` (`invalid_frame`), `> 64 KiB` rejection (`frame_too_large`), stale epoch (`stale_session`), Tier-1 `wait` 2-phase ACK without starving concurrent RPCs, `0600`/`0660` PeerCred ACL, and TLS 1.3 mutual Ed25519 `authorized_keys` admit/reject.
 4. **Zero FD-Leak `--detach` & Stale Socket Reclaim (`SHELL-V06`..`SHELL-V07`):** Verifies pipe write-end FDs `>= 3` receive immediate EOF on `start --detach`, nested `start --detach` succeeds without hanging, early-exit child returns non-zero `daemon_start_failed`, stale sockets reclaim safely while preserving `GoalChain`/`WakeHooks`/`Reminders`, and `--fresh` refuses when a live `host.lock` is held.
-5. **Unbounded Seq Soak & Scar Elimination (`SHELL-V08`..`SHELL-V09`):** Runs `> 200` sequential notices past legacy `32`/`128` ceilings, coalesces reminders without sequence corruption, retries WakeHooks asynchronously on `stale_session`, preserves repeatable event reminders, and cleanly stops native PTY sessions.
+5. **Unbounded Seq Soak & Scar Elimination (`SHELL-V08`..`SHELL-V09`):** Runs `> 200` sequential notices past legacy `32`/`128` ceilings and `100` consecutive large (`4 KiB`) applied notices past the `64 KiB` `state.json` byte cap (verifying minimal leading-`applied` compaction, sub-32 byte pressure, empty-compacted reload, non-poisoning `state_capacity_exceeded` on live queued overflow, and `queue_capacity_exceeded` on 32 live queued notices), coalesces reminders without sequence corruption, retries WakeHooks asynchronously on `stale_session`, preserves repeatable event reminders, and cleanly stops native PTY sessions.
 6. **Live Bidirectional Go<->Rust Interop (`SHELL-V10`):** Executes live `/tmp`-isolated Go daemon <-> Rust CLI, Rust daemon <-> Go CLI, and cross-engine `state.json` restart parity with mandatory `[backend=live]` tags and `SANCTUARY_REQUIRE_LIVE=1`.
 
 ---

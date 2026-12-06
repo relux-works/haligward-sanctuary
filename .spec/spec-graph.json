@@ -1,5 +1,5 @@
 {
-  "board_seq": 597,
+  "board_seq": 599,
   "edges": [
     {
       "kind": "supports",
@@ -371,11 +371,11 @@
       "entity_id": "ent_ygman4mmes3e36h3jarqo4uoti",
       "file": "specs/CONF-007.md",
       "key": "CONF-007",
-      "rev_id": "rev_3zmkp4p3qvopau5coebflw2oqm",
-      "rev_no": 1,
+      "rev_id": "rev_coj2g63z36hx7jkq6fabocdeze",
+      "rev_no": 2,
       "state": "accepted",
-      "support_state": "unsupported",
-      "title": "CONF-007: Thin Rust Shell, Wire Parity, Zero FD-Leak --detach & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
+      "support_state": "supported",
+      "title": "CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
       "type": "conformance"
     },
     {
