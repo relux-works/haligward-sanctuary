@@ -1,5 +1,5 @@
 {
-  "board_seq": 595,
+  "board_seq": 597,
   "edges": [
     {
       "kind": "supports",
@@ -359,10 +359,10 @@
       "entity_id": "ent_hlxxtsynuh4hkacek4joqxvuze",
       "file": "specs/CONF-006.md",
       "key": "CONF-006",
-      "rev_id": "rev_tuqywzxyah2mxks3viygpestzq",
-      "rev_no": 1,
+      "rev_id": "rev_a422epyhfltd5sm3jd7nj6yifq",
+      "rev_no": 2,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)",
       "type": "conformance"
     },
