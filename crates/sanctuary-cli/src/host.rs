@@ -17,7 +17,7 @@ use std::{
 pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
-        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider startup-attachments",
+        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider haligward-bin startup-attachments",
         "auto-supervisor-hook detach fresh resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;
@@ -224,6 +224,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         plan,
         spawn_runner: command == "start",
         runtime_provider,
+        haligward_bin: f.optional("haligward-bin"),
         startup_attachments,
     })
 }
@@ -316,7 +317,7 @@ pub(crate) async fn run(command: &str, args: &[String]) -> Result<u8> {
             socket_path: cfg.host_socket.clone(),
             log_path: cfg.state_dir.join("host.log"),
             stdin_plan,
-            ready_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(10),
             extra_env: Vec::new(),
         })
         .await?;

@@ -5,6 +5,7 @@
 mod client;
 mod detach;
 mod host;
+mod ingress;
 mod ipc;
 mod ops;
 mod pty;
@@ -321,6 +322,7 @@ pub struct HostConfig {
     pub plan: Option<RunnerPlan>,
     pub spawn_runner: bool,
     pub runtime_provider: Option<String>,
+    pub haligward_bin: Option<String>,
     pub startup_attachments: Option<StartupAttachments>,
 }
 
@@ -378,6 +380,7 @@ impl HostConfig {
             plan: None,
             spawn_runner: true,
             runtime_provider: None,
+            haligward_bin: None,
             startup_attachments: None,
         })
     }

@@ -1112,6 +1112,9 @@ pub(crate) fn inspection(response: &Response, features: &Features) -> Value {
     if let Some(summary) = &s.startup_attachments {
         view["startup_attachments"] = json!(summary);
     }
+    if !s.ingress.is_empty() {
+        view["ingress"] = json!(s.ingress);
+    }
     view
 }
 async fn freeze(command: &str, args: &[String]) -> Result<u8> {

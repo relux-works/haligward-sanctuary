@@ -412,6 +412,44 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
         for link in &broken {
             findings.push(finding("broken_symlink", "warn", &execution, &link.display().to_string(), "symlink target missing", "remove the dangling link"));
         }
+        let ingress = p
+            .state
+            .as_ref()
+            .map(|s| s.ingress.clone())
+            .unwrap_or_default();
+        if p.host_alive {
+            for bridge in ingress.iter() {
+                if bridge.state != "running" {
+                    let mut detail = format!("state={}", bridge.state);
+                    if !bridge.provider.is_empty() {
+                        detail.push_str(&format!(" provider={}", bridge.provider));
+                    }
+                    if bridge.restarts > 0 {
+                        detail.push_str(&format!(" restarts={}", bridge.restarts));
+                    }
+                    if !bridge.last_error.is_empty() {
+                        detail.push_str(&format!(" error={}", bridge.last_error));
+                    }
+                    findings.push(finding(
+                        &format!("ingress_{}", bridge.state),
+                        "warn",
+                        &execution,
+                        &bridge.slot,
+                        &detail,
+                        "inspect host.log",
+                    ));
+                } else if !bridge.last_error.is_empty() {
+                    findings.push(finding(
+                        "ingress_error",
+                        "warn",
+                        &execution,
+                        &bridge.slot,
+                        &bridge.last_error,
+                        "inspect host.log",
+                    ));
+                }
+            }
+        }
         sessions.push(DoctorSessionStatus {
             execution: execution.clone(),
             host_socket_exists: p.socket_exists,
@@ -421,6 +459,7 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
             wake_hook_count: i64::try_from(hooks.len()).unwrap_or(i64::MAX),
             broken_symlinks: i64::try_from(broken.len()).unwrap_or(i64::MAX),
             finding_count: i64::try_from(findings.len() - before).unwrap_or(i64::MAX),
+            ingress,
         });
     }
     let clis = if opts.check_clis {
@@ -1556,7 +1595,8 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         let mut command = tokio::process::Command::new(exe);
         command
             .args(&launch.sanctuary_args)
-            .env("HALIGWARD_SANCTUARY_HOME", &opts.home_dir);
+            .env("HALIGWARD_SANCTUARY_HOME", &opts.home_dir)
+            .env(HALIGWARD_BIN_ENV, &haligward_bin);
         let started = match run_captured(command, stdin, UP_START_TIMEOUT).await {
             Ok(c) if c.status.success() => Ok(()),
             Ok(c) => Err(failure_text(&c)),

@@ -23,16 +23,16 @@ use sanctuary_core::{
 };
 use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
-    GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep,
-    InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice, Record,
-    Reminder, Request, RunnerRequest, RunnerResponse, Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery,
-    WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState, WireGoalStepState,
-    WireInputState, WireInteractiveBackend, WireMode, WireRecordState, digest_notice_mode,
-    validate_notice, validate_selection,
+    GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
+    IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
+    Record, Reminder, Request, RunnerRequest, RunnerResponse, Selection, StartupAttachments, State,
+    UnstuckEvent, WaitDelivery, WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState,
+    WireGoalStepState, WireInputState, WireInteractiveBackend, WireMode, WireRecordState,
+    digest_notice_mode, is_scalar, validate_notice, validate_selection,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -176,6 +176,9 @@ pub(crate) struct Inner {
     unstuck_bindings: HashMap<String, UnstuckBinding>,
     output_log: Vec<u8>,
     output_base: i64,
+    ingress_status: Vec<IngressStatus>,
+    ingress_seen_order: VecDeque<String>,
+    ingress_seen_digests: HashMap<String, String>,
 }
 
 /// `HS-WAKE-009` observation counters. An unstuck observation (a capture,
@@ -364,6 +367,7 @@ pub(crate) struct Host {
     input_guard: Mutex<unstuck::InputGuardEngine>,
     startup_log: Mutex<StartupLog>,
     host_log: Mutex<()>,
+    ingress_mgr: tokio::sync::Mutex<Option<crate::ingress::IngressManager>>,
     quarantine_io: tokio::sync::Mutex<()>,
     self_token: Option<Zeroizing<String>>,
     self_ref: std::sync::Weak<Host>,
@@ -735,6 +739,7 @@ impl Host {
         s.wait_subscribers = i64::try_from(inner.waiters.len()).unwrap_or(i64::MAX);
         s.background_work = inner.background;
         s.program_status = inner.program_status.clone();
+        s.ingress = GoSlice::from(inner.ingress_status.clone());
         s
     }
 
@@ -1014,6 +1019,7 @@ impl Host {
             input_guard: Mutex::new(input_guard),
             startup_log: Mutex::new(startup_log),
             host_log: Mutex::new(()),
+            ingress_mgr: tokio::sync::Mutex::new(None),
             quarantine_io: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
@@ -1068,6 +1074,61 @@ impl Host {
             m.rule_id, m.message
         ));
         Ok(Some(m))
+    }
+
+    /// Updates or inserts the live status snapshot for an `attachment-ingress/v1` slot.
+    pub(crate) fn upsert_ingress_status(&self, status: IngressStatus) {
+        let mut inner = self.lock();
+        if let Some(existing) = inner
+            .ingress_status
+            .iter_mut()
+            .find(|s| s.slot == status.slot)
+        {
+            *existing = status;
+        } else {
+            inner.ingress_status.push(status);
+        }
+    }
+
+    pub(crate) async fn set_ingress_manager(&self, mgr: crate::ingress::IngressManager) {
+        let mut guard = self.ingress_mgr.lock().await;
+        if let Some(mut old) = guard.replace(mgr) {
+            old.shutdown().await;
+        }
+    }
+
+    /// Gracefully stops and reaps all supervised ingress bridge process groups.
+    /// Idempotent so both `op_stop` and `close` can call it safely.
+    pub(crate) async fn stop_ingress(&self) {
+        let mgr = self.ingress_mgr.lock().await.take();
+        if let Some(mut mgr) = mgr {
+            mgr.shutdown().await;
+        }
+    }
+
+    /// Persists resolved `startup_attachments` into `state.json` immediately on
+    /// boot unless `--startup-attachments` was explicitly supplied on CLI.
+    pub(crate) fn apply_resolved_startup_attachments(&self, summary: StartupAttachments) {
+        if self.cfg.startup_attachments.is_some() {
+            return;
+        }
+        let Ok(summary) = startup_attachments::checked(summary) else {
+            return;
+        };
+        let stamp = startup_attachments::log_stamp(self.cfg.seat_dir());
+        let mut log = lock(&self.startup_log);
+        match self.commit_admission(|_, s| {
+            s.startup_attachments = Some(summary.clone());
+            Ok(())
+        }) {
+            Ok(()) => {
+                log.stamp = stamp;
+                log.pending_boot = None;
+            }
+            Err(_) => {
+                log.pending_boot = Some((stamp, summary));
+            }
+        }
     }
 
     pub(crate) fn refresh_startup_attachments(&self) {
@@ -1355,6 +1416,7 @@ impl Host {
 
     /// Final teardown: stop workloads, release the runner, remove sockets.
     pub(crate) async fn close(&self) {
+        self.stop_ingress().await;
         if let Some(Interactive::Native(session)) = self.interactive() {
             let _ = session.stop(Duration::from_secs(2)).await;
         }
@@ -1888,7 +1950,7 @@ impl Host {
             let is_reminder = source.starts_with("reminder:");
             let existing = q
                 .iter()
-                .position(|e| (is_reminder && e.source == source) || e.prompt == prompt);
+                .position(|e| e.id == item.id || (is_reminder && e.source == source) || e.prompt == prompt);
             let mut item = item;
             let mut normal_index = q.len();
             if let Some(idx) = existing {
@@ -2275,6 +2337,77 @@ impl Host {
         Ok(interrupted)
     }
 
+    /// Routes one validated `attachment-ingress/v1` event through the exact
+    /// same `op_enqueue` path used by UDS `enqueue` RPCs, with bounded
+    /// in-memory idempotency by `event.id` across both headless and
+    /// interactive/Tier-1 `wait` modes.
+    pub(crate) async fn enqueue_ingress_event(
+        &self,
+        slot: &str,
+        _provider: &str,
+        event: IngressEvent,
+    ) -> Result<(), TransportError> {
+        const MAX_INGRESS_SEEN_IDS: usize = 512;
+        let digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(event.prompt.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(event.reference.as_bytes());
+            hasher.update([0u8, u8::from(event.urgent)]);
+            hex::encode(hasher.finalize())
+        };
+        {
+            let inner = self.lock();
+            if let Some(prev) = inner.ingress_seen_digests.get(&event.id) {
+                return if *prev == digest {
+                    Ok(())
+                } else {
+                    Err(coded("request_conflict"))
+                };
+            }
+        }
+        let notice_id = if is_scalar(&event.id) {
+            event.id.clone()
+        } else {
+            let hash = Sha256::digest(event.id.as_bytes());
+            format!("ing-{}", hex::encode(&hash[..16]))
+        };
+        let reference = if event.reference.is_empty() {
+            format!("ingress:{slot}")
+        } else {
+            event.reference.clone()
+        };
+        let state = self.snapshot();
+        let req = Request {
+            op: "enqueue".to_owned(),
+            execution: state.execution,
+            epoch: state.epoch,
+            notice: Notice {
+                id: notice_id,
+                reference,
+                prompt: event.prompt,
+                urgent: event.urgent,
+                interrupt: false,
+            },
+            ..Request::default()
+        };
+        self.op_enqueue(&req).await?;
+        let mut inner = self.lock();
+        if inner
+            .ingress_seen_digests
+            .insert(event.id.clone(), digest)
+            .is_none()
+        {
+            inner.ingress_seen_order.push_back(event.id);
+            while inner.ingress_seen_order.len() > MAX_INGRESS_SEEN_IDS {
+                if let Some(old) = inner.ingress_seen_order.pop_front() {
+                    inner.ingress_seen_digests.remove(&old);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn op_fence(&self, release: bool) -> Result<(), TransportError> {
         if release && self.lock().state.fence == Some(WireFence::Unknown) {
             if self.poll_runner_output(true).await {
@@ -2390,6 +2523,7 @@ impl Host {
             && self.cfg.cmd.is_some() {
                 let _ = tmux.stop().await;
             }
+        self.stop_ingress().await;
         self.trigger_shutdown();
         Ok(result)
     }

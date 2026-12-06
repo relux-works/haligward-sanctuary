@@ -689,3 +689,75 @@ fn startup_attachment_fields_and_json_size_boundaries() -> TestResult {
     assert!(validate_startup_attachments(&report).is_err());
     Ok(())
 }
+
+#[test]
+fn attachment_ingress_v1_and_resolved_attachments_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let raw = json!({
+        "protocol": ATTACHMENTS_RESOLVED_PROTOCOL,
+        "seat": "seat-a",
+        "startup_attachments": {
+            "ts": "2026-12-06T20:00:00Z",
+            "seat": "seat-a",
+            "overall_status": "ok",
+            "attachments": [{"slot": "comms", "provider": "bus", "status": "ok"}]
+        },
+        "ingress": [{
+            "slot": "comms",
+            "provider": "bus",
+            "executable": "/usr/local/bin/mock-bus",
+            "args": ["attach-watch"],
+            "env": {"BUS_SOCK": "/tmp/a.sock"}
+        }]
+    });
+    let resolved: ResolvedAttachments = serde_json::from_value(raw.clone())?;
+    validate_resolved_attachments(&resolved, "seat-a")?;
+    assert!(validate_resolved_attachments(&resolved, "seat-b").is_err());
+
+    // Unknown field fails closed.
+    let mut unknown = raw.clone();
+    unknown["extra"] = json!(true);
+    assert!(serde_json::from_value::<ResolvedAttachments>(unknown).is_err());
+
+    // Forbidden env keys and non-absolute executable fail closed.
+    for bad_key in ["PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HALIGWARD_BIN", "API_TOKEN"] {
+        let mut bad = raw.clone();
+        bad["ingress"][0]["env"] = json!({ bad_key: "x" });
+        let parsed: ResolvedAttachments = serde_json::from_value(bad)?;
+        assert!(validate_resolved_attachments(&parsed, "seat-a").is_err(), "{bad_key}");
+    }
+    let mut rel_exec = raw.clone();
+    rel_exec["ingress"][0]["executable"] = json!("relative-bin");
+    assert!(validate_resolved_attachments(&serde_json::from_value(rel_exec)?, "seat-a").is_err());
+
+    // IngressEvent positive + negative boundaries.
+    let ev: IngressEvent = serde_json::from_value(json!({
+        "protocol": ATTACHMENT_INGRESS_PROTOCOL,
+        "id": "$evt!1",
+        "prompt": "hello",
+        "reference": "comms:bus",
+        "urgent": true
+    }))?;
+    validate_ingress_event(&ev)?;
+    assert!(serde_json::from_value::<IngressEvent>(json!({
+        "protocol": ATTACHMENT_INGRESS_PROTOCOL, "id": "a", "prompt": "b", "extra": 1
+    })).is_err());
+    for bad in [
+        IngressEvent { protocol: "wrong".into(), ..ev.clone() },
+        IngressEvent { id: "   ".into(), ..ev.clone() },
+        IngressEvent { id: "a".repeat(MAX_INGRESS_ID_BYTES + 1), ..ev.clone() },
+        IngressEvent { prompt: "   ".into(), ..ev.clone() },
+        IngressEvent { prompt: "a".repeat(MAX_INGRESS_PROMPT_BYTES + 1), ..ev.clone() },
+        IngressEvent { prompt: "bad\0nul".into(), ..ev.clone() },
+        IngressEvent { reference: "r".repeat(MAX_INGRESS_REFERENCE_BYTES + 1), ..ev.clone() },
+    ] {
+        assert!(validate_ingress_event(&bad).is_err(), "{bad:?}");
+    }
+
+    // Empty State.ingress is omitted from JSON to keep legacy wire shape intact.
+    let empty_state = to_go_json(&State::default())?;
+    assert!(!empty_state.contains("\"ingress\""));
+    let ack_ok = to_go_json(&IngressAck { id: "x".into(), ok: true, error: String::new() })?;
+    assert_eq!(ack_ok, r#"{"id":"x","ok":true}"#);
+    Ok(())
+}

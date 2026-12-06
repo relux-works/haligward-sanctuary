@@ -971,7 +971,23 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         }
     };
     let started = async {
+        let resolved = crate::ingress::resolve_seat_attachments(&host.cfg, &host).await?;
+        let ingress_entries = if let Some(resolved) = resolved {
+            if let Some(summary) = resolved.startup_attachments {
+                host.apply_resolved_startup_attachments(summary);
+            }
+            resolved.ingress
+        } else {
+            Vec::new()
+        };
         host.start().await?;
+        if !ingress_entries.is_empty() {
+            host.set_ingress_manager(crate::ingress::IngressManager::spawn(
+                host.clone(),
+                ingress_entries,
+            ))
+            .await;
+        }
         setup_tls(&host).await
     }
     .await;

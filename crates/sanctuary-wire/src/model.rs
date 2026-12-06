@@ -142,6 +142,8 @@ pub struct State {
     pub program_status: Option<crate::osc7501::ProgramStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_attachments: Option<StartupAttachments>,
+    #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
+    pub ingress: GoSlice<IngressStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -324,6 +326,8 @@ pub struct DoctorSessionStatus {
     pub wake_hook_count: i64,
     pub broken_symlinks: i64,
     pub finding_count: i64,
+    #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
+    pub ingress: GoSlice<IngressStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -543,6 +547,74 @@ pub struct StartupAttachments {
     pub overall_status: String,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
     pub attachments: GoSlice<StartupAttachmentResult>,
+}
+
+/// Live status of a supervised `attachment-ingress/v1` bridge child surfaced
+/// in `status` JSON and `doctor` checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngressStatus {
+    pub slot: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// `"running"` | `"restarting"` | `"stopped"`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pid: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restarts: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_event_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+}
+
+/// One host-approved `ingress[]` entry emitted by `haligward attachment resolve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResolvedIngressEntry {
+    pub slot: String,
+    pub provider: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// `haligward-attachments-resolved/v1` payload emitted by
+/// `haligward attachment resolve --seat <seat> --json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResolvedAttachments {
+    pub protocol: String,
+    pub seat: String,
+    #[serde(default)]
+    pub startup_attachments: Option<StartupAttachments>,
+    #[serde(default)]
+    pub ingress: Vec<ResolvedIngressEntry>,
+}
+
+/// Inbound JSONL event (`attachment-ingress/v1`) emitted on child `stdout`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngressEvent {
+    pub protocol: String,
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub reference: String,
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+/// Outbound JSONL ack (`attachment-ingress/v1`) written to child `stdin`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressAck {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
