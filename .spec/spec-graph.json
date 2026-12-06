@@ -1,5 +1,5 @@
 {
-  "board_seq": 614,
+  "board_seq": 619,
   "edges": [
     {
       "kind": "supports",
@@ -287,10 +287,10 @@
       "entity_id": "ent_z2hwknqsw2tns6fl53onzs5lii",
       "file": "specs/REG-001.md",
       "key": "REG-001",
-      "rev_id": "rev_j7luav5wftofoq2porqfavrytq",
-      "rev_no": 4,
+      "rev_id": "rev_7zn3rf4gn7gt34zqh44rzcv6pi",
+      "rev_no": 5,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
       "type": "registry"
     },

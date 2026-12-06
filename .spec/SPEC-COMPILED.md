@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `614`
+- **Board Sequence (`board_seq`):** `619`
 - **Published Nodes:** `21` (`27` support edges)
 
 ## Table of Contents
@@ -785,7 +785,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 
 ### REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
 
-- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_j7luav5wftofoq2porqfavrytq`)
+- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_7zn3rf4gn7gt34zqh44rzcv6pi`)
 - **Grounded On:** `SPEC-001`, `SPEC-003`, `SPEC-004`, `SPEC-008`, `SPEC-009`
 
 # REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
@@ -794,7 +794,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 This closed registry is the authoritative SSOT for all FSM enums, wire bounds, UDS operations, and deterministic refusal codes in Haligward Sanctuary (`SPEC-001`, `SPEC-003`..`SPEC-009`). Implementations MUST fail closed on unlisted values.
 
 ## 2. Closed Enums & Bounds
-- **Protocol Bounds:** `localipc.MaxFrame = 65536` B, `RunnerUnreadRing = 69633` B, `MaxNoticePayload = 32768` B, `MaxRecords = 32`, `MaxSocketPathBytes = 100`, `MaxConcurrentRPC = 32`, `ScrollbackLines = 100..500000` (default `50000`), `NativeRing = 64 KiB..16 MiB`, `DebugTail = 8 MiB / 15m`, `DebugJournal = 4 MiB`, `WriterLease = 60s`.
+- **Protocol Bounds:** `localipc.MaxFrame = 65536` B, `RunnerUnreadRing = 69633` B, `MaxNoticePayload = 32768` B, `MaxRecords = 32`, `MaxSocketPathBytes = 100`, `MaxConcurrentRPC = 32`, `ScrollbackLines = 100..500000` (default `50000`), `NativeRing = 64 KiB..16 MiB`, `DebugTail = 8 MiB / 15m`, `DebugJournal = 4 MiB`, `WriterLease = 60s`, `MaxAttachments = 16`, `MaxAttachmentParams = 16`, `MaxAttachmentParamValueBytes = 512`.
 - **`InputState`:** `idle`, `busy`, `draft`, `approval`, `unknown`, `security_stop`.
 - **`Fence`:** `open`, `held`, `unknown`.
 - **`Record.State`:** `queued`, `unknown`, `applied`.
@@ -802,13 +802,14 @@ This closed registry is the authoritative SSOT for all FSM enums, wire bounds, U
 - **`AccessMode`:** `locked` (1) < `local` (2) < `remote` (3).
 - **`Goal.State` / `GoalStep.State`:** `inactive`, `active`, `satisfied`, `completed`, `exhausted`; `pending`, `active`, `satisfied`.
 - **`WakeEvent`:** `quiescent`, `goal_step`, `goal_completed`, `goal_stalled`, `unstuck`, `intervention_needed` (alias `supervisor_required`). Default supervisor set: `["intervention_needed", "goal_stalled", "goal_completed"]`.
+- **`AttachmentStatus`:** `ok`, `degraded`, `unavailable`.
 - **26 Closed UDS `Request.Op` Values:** `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`, `goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `attach`, `hook.add`, `hook.list`, `hook.remove`, `hook.clear`, `reminder.add`, `reminder.list`, `reminder.remove`, `reminder.clear`, `model.set`, `model.revert`, `model.status`, `freeze`, `unfreeze`.
 
 ## 3. Closed Refusal Code Families
 - **IPC & Peer Auth:** `frame_too_large`, `invalid_frame`, `invalid_socket_path`, `invalid_socket_mode`, `socket_group_required`, `invalid_socket_group`, `unknown_socket_group:<name>`, `socket_directory_not_private`, `peer_refused`, `host_peer_refused`, `invalid_peer_identity`, `invalid_peer_socket`, `unsupported_platform`.
 - **Store & Host:** `invalid_state_directory`, `state_directory_not_private`, `state_lock_unavailable`, `invalid_state_lock`, `host_already_active`, `state_update_unknown`, `state_missing`, `state_unreadable`, `state_not_private`, `state_corrupt`, `state_capacity_exceeded`, `state_write_failed`, `state_sync_unknown`, `stale_session`, `unsupported_operation`, `queue_capacity_exceeded`, `request_conflict`, `reconciliation_required`, `session_stopped`, `security_stopped`, `locked_access_immutable`, `access_locked`, `access_exceeds_global_ceiling`.
 - **Debug-Attach:** `V00..V08` (`session_generation_stale`..`attach_in_use`) and `V09..V23` (`input_writer_required`..`input_right_required`).
-- **External `RuntimeProvider` & Declarative `up` Consumer:** `runtime_provider_unavailable`, `runtime_provider_failed`, `runtime_provider_invalid_response`, `invalid_haligward_bin`, `invalid_seat_launch_spec`, `seat_launch_spec_not_found`, `restart_stop_failed`.
+- **External `RuntimeProvider`, Declarative `up` & Attachments Consumer:** `runtime_provider_unavailable`, `runtime_provider_failed`, `runtime_provider_invalid_response`, `invalid_haligward_bin`, `invalid_seat_launch_spec`, `seat_launch_spec_not_found`, `restart_stop_failed`, `invalid_startup_attachments`.
 
 ---
 
