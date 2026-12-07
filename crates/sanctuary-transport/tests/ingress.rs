@@ -319,7 +319,8 @@ printf '{{"protocol":"haligward-attachments-resolved/v1","seat":"ing-wait","ingr
         return Err("expected first wait delivery".into());
     };
     assert_eq!(d1.items.len(), 1);
-    assert_eq!(d1.items[0].id, "wait-id-1");
+    assert_eq!(d1.items[0].id, "ingress:comms:mock/wait-id-1");
+    assert_eq!(d1.items[0].source, "ingress:comms:mock");
     assert!(d1.items[0].urgent);
 
     // Second wait must receive wait-id-2, NEVER a duplicate of wait-id-1.
@@ -329,7 +330,8 @@ printf '{{"protocol":"haligward-attachments-resolved/v1","seat":"ing-wait","ingr
         return Err("expected second wait delivery".into());
     };
     assert_eq!(d2.items.len(), 1);
-    assert_eq!(d2.items[0].id, "wait-id-2");
+    assert_eq!(d2.items[0].id, "ingress:comms:mock/wait-id-2");
+    assert_eq!(d2.items[0].source, "ingress:comms:mock");
 
     let acks: Vec<serde_json::Value> = std::fs::read_to_string(&ack_log)?
         .lines()
@@ -388,9 +390,11 @@ printf '{{"protocol":"haligward-attachments-resolved/v1","seat":"ing-crash","ing
         s.ingress
             .iter()
             .any(|i| i.slot == "comms" && i.state == "running" && i.restarts >= 1)
-            && s.records
-                .iter()
-                .any(|r| r.notice.id == "after-respawn" && r.state == WireRecordState::Applied)
+            && s.records.iter().any(|r| {
+                r.notice.id == "ingress:comms:mock/after-respawn"
+                    && r.notice.reference == "ingress:comms:mock"
+                    && r.state == WireRecordState::Applied
+            })
     })
     .await?;
     let pid = i32::try_from(st.ingress[0].pid)?;
@@ -572,5 +576,216 @@ print(json.dumps({{
         ]
     );
     stop(host).await?;
+    Ok(())
+}
+
+// Regression test (DIR-086): two concurrent supervised ingress streams
+// (`comms:mock-a` and `alerts:mock-b`) verify:
+// (a) anti-spoofing: `alerts:mock-b` sending `reference: "comms:mock-a"` lands
+//     with authoritative `reference = "ingress:alerts:mock-b/comms:mock-a"`
+//     (headless) and `source = "ingress:alerts:mock-b"` (interactive);
+// (b) cross-stream same `id` ("evt-1") delivers cleanly from BOTH streams
+//     without `request_conflict`;
+// (c) same-stream duplicate `id` stays idempotent and conflicting payload is
+//     refused with `request_conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_stream_ingress_prevents_spoofing_and_isolates_ids() -> TestResult {
+    let home = tmp_home()?;
+    let ack_a = home.path().join("ack-a.jsonl");
+    let ack_b = home.path().join("ack-b.jsonl");
+
+    let bridge_a = write_exec_script(
+        home.path(),
+        "bridge-a.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(eid, prompt, ref):
+    sys.stdout.write(json.dumps({{"protocol":"attachment-ingress/v1","id":eid,"prompt":prompt,"reference":ref,"urgent":False}}) + "\n")
+    sys.stdout.flush()
+    ack = sys.stdin.readline()
+    with open({ack_a:?}, "a") as f:
+        f.write(ack)
+
+# Same id "evt-1" as stream B, redundant prefix "comms:mock-a/room-7".
+send("evt-1", "from stream A", "comms:mock-a/room-7")
+# Same-stream identical replay -> idempotent ok:true.
+send("evt-1", "from stream A", "comms:mock-a/room-7")
+# Same-stream conflicting payload -> request_conflict.
+send("evt-1", "tampered stream A", "comms:mock-a/room-7")
+for _ in sys.stdin:
+    pass
+"#,
+            ack_a = ack_a.display().to_string(),
+        ),
+    )?;
+
+    let bridge_b = write_exec_script(
+        home.path(),
+        "bridge-b.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(eid, prompt, ref):
+    sys.stdout.write(json.dumps({{"protocol":"attachment-ingress/v1","id":eid,"prompt":prompt,"reference":ref,"urgent":True}}) + "\n")
+    sys.stdout.flush()
+    ack = sys.stdin.readline()
+    with open({ack_b:?}, "a") as f:
+        f.write(ack)
+
+# Same id "evt-1" as stream A, attempting to spoof reference "comms:mock-a"!
+send("evt-1", "from stream B spoof attempt", "comms:mock-a")
+# Empty reference -> canonical "ingress:alerts:mock-b".
+send("evt-2", "from stream B empty ref", "")
+for _ in sys.stdin:
+    pass
+"#,
+            ack_b = ack_b.display().to_string(),
+        ),
+    )?;
+
+    // 1. Headless mode: verify authoritative Notice.reference & scoped Notice.id.
+    let mut c_head = cfg(home.path(), "ing-multi-head")?;
+    write_launch_spec(&c_head.seat_dir, "ing-multi-head")?;
+    let fake_hw_head = write_exec_script(
+        home.path(),
+        "fake-hw-multi-head.sh",
+        &format!(
+            r#"#!/bin/sh
+cat <<'JSON'
+{{
+  "protocol": "haligward-attachments-resolved/v1",
+  "seat": "ing-multi-head",
+  "ingress": [
+    {{"slot":"comms","provider":"mock-a","executable":"{a}","args":[],"env":{{}}}},
+    {{"slot":"alerts","provider":"mock-b","executable":"{b}","args":[],"env":{{}}}}
+  ]
+}}
+JSON
+"#,
+            a = bridge_a.display(),
+            b = bridge_b.display(),
+        ),
+    )?;
+    c_head.haligward_bin = Some(fake_hw_head.display().to_string());
+    let host_head = start(c_head).await?;
+
+    let st = wait_state(&host_head.cfg, Duration::from_secs(10), |s| {
+        s.records.len() == 3 && s.records.iter().all(|r| r.state == WireRecordState::Applied)
+    })
+    .await?;
+    let refs: Vec<(&str, &str)> = st
+        .records
+        .iter()
+        .map(|r| (r.notice.id.as_str(), r.notice.reference.as_str()))
+        .collect();
+    assert!(
+        refs.contains(&("ingress:comms:mock-a/evt-1", "ingress:comms:mock-a/room-7")),
+        "missing stream A record: {refs:?}"
+    );
+    assert!(
+        refs.contains(&("ingress:alerts:mock-b/evt-1", "ingress:alerts:mock-b/comms:mock-a")),
+        "missing anti-spoofed stream B record: {refs:?}"
+    );
+    assert!(
+        refs.contains(&("ingress:alerts:mock-b/evt-2", "ingress:alerts:mock-b")),
+        "missing empty-ref stream B record: {refs:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let acks_a: Vec<serde_json::Value> = loop {
+        let raw = std::fs::read_to_string(&ack_a).unwrap_or_default();
+        let parsed: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if parsed.len() >= 3 {
+            break parsed;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "acks_a incomplete: {raw}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(acks_a[0], serde_json::json!({"id": "evt-1", "ok": true}));
+    assert_eq!(acks_a[1], serde_json::json!({"id": "evt-1", "ok": true}));
+    assert_eq!(acks_a[2]["id"], "evt-1");
+    assert_eq!(acks_a[2]["ok"], false);
+    assert_eq!(acks_a[2]["error"], "request_conflict");
+
+    let acks_b: Vec<serde_json::Value> = loop {
+        let raw = std::fs::read_to_string(&ack_b).unwrap_or_default();
+        let parsed: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if parsed.len() >= 2 {
+            break parsed;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "acks_b incomplete: {raw}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(acks_b[0], serde_json::json!({"id": "evt-1", "ok": true}));
+    assert_eq!(acks_b[1], serde_json::json!({"id": "evt-2", "ok": true}));
+    stop(host_head).await?;
+
+    // 2. Interactive wait_only mode: verify `InteractiveQueueItem.source` carries
+    //    host-stamped `ingress:<slot>:<provider>` and both streams deliver cleanly.
+    let _ = std::fs::remove_file(&ack_a);
+    let _ = std::fs::remove_file(&ack_b);
+    let mut c_int = cfg(home.path(), "ing-multi-int")?;
+    c_int.mode = WireMode::Interactive;
+    c_int.interactive_delivery = sanctuary_wire::WireInteractiveDelivery::WaitOnly;
+    c_int.cmd = Some("while IFS= read -r _; do :; done".to_owned());
+    write_launch_spec(&c_int.seat_dir, "ing-multi-int")?;
+    let fake_hw_int = write_exec_script(
+        home.path(),
+        "fake-hw-multi-int.sh",
+        &format!(
+            r#"#!/bin/sh
+cat <<'JSON'
+{{
+  "protocol": "haligward-attachments-resolved/v1",
+  "seat": "ing-multi-int",
+  "ingress": [
+    {{"slot":"comms","provider":"mock-a","executable":"{a}","args":[],"env":{{}}}},
+    {{"slot":"alerts","provider":"mock-b","executable":"{b}","args":[],"env":{{}}}}
+  ]
+}}
+JSON
+"#,
+            a = bridge_a.display(),
+            b = bridge_b.display(),
+        ),
+    )?;
+    c_int.haligward_bin = Some(fake_hw_int.display().to_string());
+    let host_int = start(c_int).await?;
+    wait_state(&host_int.cfg, Duration::from_secs(10), |s| {
+        s.pending_interactive.len() == 3
+    })
+    .await?;
+    let WaitResult::Delivered { delivery, .. } =
+        client(&host_int.cfg).wait("ing-multi-int", Duration::from_secs(5)).await?
+    else {
+        return Err("expected interactive delivery".into());
+    };
+    let sources: Vec<(&str, &str)> = delivery
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.source.as_str()))
+        .collect();
+    assert!(
+        sources.contains(&("ingress:comms:mock-a/evt-1", "ingress:comms:mock-a")),
+        "missing stream A interactive item: {sources:?}"
+    );
+    assert!(
+        sources.contains(&("ingress:alerts:mock-b/evt-1", "ingress:alerts:mock-b")),
+        "missing stream B spoof-attempt interactive item: {sources:?}"
+    );
+    assert!(
+        sources.contains(&("ingress:alerts:mock-b/evt-2", "ingress:alerts:mock-b")),
+        "missing stream B second interactive item: {sources:?}"
+    );
+    stop(host_int).await?;
     Ok(())
 }

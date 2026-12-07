@@ -263,6 +263,36 @@ fn wait_contract_and_doctor_findings() -> Result<()> {
     )?;
     assert_eq!(exit, 0);
     assert_eq!(text, "[URGENT] [goal] notice\n");
+    let (exit, ingress_text) = wait_output(
+        WaitResult::Delivered {
+            state: state.clone(),
+            delivery: WaitDelivery {
+                delivery_id: "d-ing".into(),
+                items: vec![
+                    InteractiveQueueItem {
+                        prompt: "hello from bus".into(),
+                        urgent: false,
+                        source: "ingress:comms:mock-a".into(),
+                        ..Default::default()
+                    },
+                    InteractiveQueueItem {
+                        prompt: "alert from board".into(),
+                        urgent: true,
+                        source: "ingress:board:mock-b".into(),
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                combined: "hello from bus | alert from board".into(),
+            },
+        },
+        "text",
+    )?;
+    assert_eq!(exit, 0);
+    assert_eq!(
+        ingress_text,
+        "[ingress:comms:mock-a] hello from bus\n\n[URGENT] [ingress:board:mock-b] alert from board\n"
+    );
     assert_eq!(
         wait_output(WaitResult::Timeout { state }, "bad")
             .err()

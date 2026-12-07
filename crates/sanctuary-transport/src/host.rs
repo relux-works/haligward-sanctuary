@@ -291,6 +291,90 @@ pub(crate) fn attach_input_cooling_down(
     last_attach_input_at.is_some_and(|at| now.saturating_duration_since(at) < cooldown)
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Canonical host-bound stream identity derived strictly from the host-approved
+/// `ResolvedIngressEntry` (`slot`, `provider`).
+pub(crate) fn ingress_stream_id(slot: &str, provider: &str) -> String {
+    format!("ingress:{}:{}", slot.trim(), provider.trim())
+}
+
+/// Per-stream idempotency key separating `(slot, provider, event.id)` across
+/// independent ingress streams.
+pub(crate) fn ingress_seen_key(slot: &str, provider: &str, event_id: &str) -> String {
+    format!("{}\0{}\0{event_id}", slot.trim(), provider.trim())
+}
+
+/// Derives a valid `is_scalar` `Notice.id` scoped strictly to
+/// `(slot, provider, event_id)` so independent streams emitting the same
+/// `event.id` never collide in `records` or `pending_interactive`.
+pub(crate) fn ingress_notice_id(slot: &str, provider: &str, event_id: &str) -> String {
+    let stream_id = ingress_stream_id(slot, provider);
+    let direct = format!("{stream_id}/{event_id}");
+    if is_scalar(&direct) {
+        direct
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(slot.trim().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(provider.trim().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(event_id.as_bytes());
+        let digest = hex::encode(&hasher.finalize()[..16]);
+        let prefixed = format!("{stream_id}/h-{digest}");
+        if is_scalar(&prefixed) {
+            prefixed
+        } else {
+            format!("ing-{digest}")
+        }
+    }
+}
+
+/// Builds an authoritative host-stamped `reference` namespaced under
+/// `ingress:<slot>:<provider>`, bounded to `MAX_INGRESS_REFERENCE_BYTES` (128 B).
+/// Only strips a redundant leading `ingress:<slot>:<provider>` or
+/// `<slot>:<provider>` prefix when it matches the host's own `(slot, provider)`.
+pub(crate) fn ingress_reference(slot: &str, provider: &str, child_reference: &str) -> String {
+    let stream_id = ingress_stream_id(slot, provider);
+    let max_len = sanctuary_wire::MAX_INGRESS_REFERENCE_BYTES;
+    let raw = child_reference.trim();
+    if raw.is_empty() {
+        return truncate_utf8_bytes(&stream_id, max_len).to_owned();
+    }
+    let short_prefix = format!("{}:{}", slot.trim(), provider.trim());
+    fn strip_matching<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let rest = text.strip_prefix(prefix)?;
+        if rest.is_empty() {
+            Some("")
+        } else {
+            rest.strip_prefix('/').or_else(|| rest.strip_prefix(':'))
+        }
+    }
+    let subref = strip_matching(raw, &stream_id)
+        .or_else(|| strip_matching(raw, &short_prefix))
+        .unwrap_or(raw)
+        .trim_start_matches('/');
+    if subref.is_empty() || stream_id.len() + 1 >= max_len {
+        return truncate_utf8_bytes(&stream_id, max_len).to_owned();
+    }
+    let budget = max_len - stream_id.len() - 1;
+    let clipped = truncate_utf8_bytes(subref, budget);
+    if clipped.is_empty() {
+        stream_id
+    } else {
+        format!("{stream_id}/{clipped}")
+    }
+}
+
 /// Decouples descendant process-table scans in `supervise_tick` from the 50ms
 /// loop so native kernel queries run at most once per second while active and
 /// once every two seconds while idle (`DIR-074`).
@@ -1971,9 +2055,12 @@ impl Host {
         self.commit_admission(|_, s| {
             let q = s.pending_interactive.make_mut();
             let is_reminder = source.starts_with("reminder:");
-            let existing = q
-                .iter()
-                .position(|e| e.id == item.id || (is_reminder && e.source == source) || e.prompt == prompt);
+            let is_ingress = source.starts_with("ingress:");
+            let existing = q.iter().position(|e| {
+                e.id == item.id
+                    || (is_reminder && e.source == source)
+                    || (e.prompt == prompt && (!is_ingress || e.source == source))
+            });
             let mut item = item;
             let mut normal_index = q.len();
             if let Some(idx) = existing {
@@ -2370,6 +2457,14 @@ impl Host {
     // -----------------------------------------------------------------------
 
     pub(crate) async fn op_enqueue(&self, req: &Request) -> Result<Vec<i64>, TransportError> {
+        self.op_enqueue_with_source(req, "enqueue").await
+    }
+
+    async fn op_enqueue_with_source(
+        &self,
+        req: &Request,
+        interactive_source: &str,
+    ) -> Result<Vec<i64>, TransportError> {
         let mut notice = req.notice.clone();
         if notice.interrupt {
             notice.urgent = true;
@@ -2382,7 +2477,7 @@ impl Host {
         } else {
             notice.prompt.as_str()
         };
-        self.check_input_guard("enqueue", guard_text)?;
+        self.check_input_guard(interactive_source, guard_text)?;
         let waiters = self.has_waiters();
         let allow_pty_interrupt = {
             let inner = self.lock();
@@ -2407,7 +2502,7 @@ impl Host {
             };
             self.enqueue_interactive_with_id(
                 Some(&notice.id),
-                "enqueue",
+                interactive_source,
                 &prompt,
                 notice.urgent,
             )?;
@@ -2436,16 +2531,19 @@ impl Host {
     }
 
     /// Routes one validated `attachment-ingress/v1` event through the exact
-    /// same `op_enqueue` path used by UDS `enqueue` RPCs, with bounded
-    /// in-memory idempotency by `event.id` across both headless and
-    /// interactive/Tier-1 `wait` modes.
+    /// same `op_enqueue` path used by UDS `enqueue` RPCs, stamping the
+    /// authoritative host-bound stream identity (`ingress:<slot>:<provider>`)
+    /// onto `source` and `reference` and scoping idempotency and `Notice.id`
+    /// per `(slot, provider, event.id)` (`DIR-086`).
     pub(crate) async fn enqueue_ingress_event(
         &self,
         slot: &str,
-        _provider: &str,
+        provider: &str,
         event: IngressEvent,
     ) -> Result<(), TransportError> {
         const MAX_INGRESS_SEEN_IDS: usize = 512;
+        let stream_id = ingress_stream_id(slot, provider);
+        let seen_key = ingress_seen_key(slot, provider, &event.id);
         let digest = {
             let mut hasher = Sha256::new();
             hasher.update(event.prompt.as_bytes());
@@ -2456,7 +2554,7 @@ impl Host {
         };
         {
             let inner = self.lock();
-            if let Some(prev) = inner.ingress_seen_digests.get(&event.id) {
+            if let Some(prev) = inner.ingress_seen_digests.get(&seen_key) {
                 return if *prev == digest {
                     Ok(())
                 } else {
@@ -2464,17 +2562,8 @@ impl Host {
                 };
             }
         }
-        let notice_id = if is_scalar(&event.id) {
-            event.id.clone()
-        } else {
-            let hash = Sha256::digest(event.id.as_bytes());
-            format!("ing-{}", hex::encode(&hash[..16]))
-        };
-        let reference = if event.reference.is_empty() {
-            format!("ingress:{slot}")
-        } else {
-            event.reference.clone()
-        };
+        let notice_id = ingress_notice_id(slot, provider, &event.id);
+        let reference = ingress_reference(slot, provider, &event.reference);
         let state = self.snapshot();
         let req = Request {
             op: "enqueue".to_owned(),
@@ -2489,14 +2578,14 @@ impl Host {
             },
             ..Request::default()
         };
-        self.op_enqueue(&req).await?;
+        self.op_enqueue_with_source(&req, &stream_id).await?;
         let mut inner = self.lock();
         if inner
             .ingress_seen_digests
-            .insert(event.id.clone(), digest)
+            .insert(seen_key.clone(), digest)
             .is_none()
         {
-            inner.ingress_seen_order.push_back(event.id);
+            inner.ingress_seen_order.push_back(seen_key);
             while inner.ingress_seen_order.len() > MAX_INGRESS_SEEN_IDS {
                 if let Some(old) = inner.ingress_seen_order.pop_front() {
                     inner.ingress_seen_digests.remove(&old);
@@ -5309,5 +5398,67 @@ mod tests {
             t0 + Duration::from_secs(15)
         ));
         assert!(!attach_input_cooling_down(Some(t0), Duration::ZERO, t0));
+    }
+
+    #[test]
+    fn ingress_stream_identity_namespaces_references_and_isolates_ids() {
+        // 1. Canonical stream id and reference normalization.
+        assert_eq!(ingress_stream_id("comms", "mock-bus"), "ingress:comms:mock-bus");
+        assert_eq!(
+            ingress_reference("comms", "mock-bus", ""),
+            "ingress:comms:mock-bus"
+        );
+        assert_eq!(
+            ingress_reference("comms", "mock-bus", "comms:mock-bus"),
+            "ingress:comms:mock-bus"
+        );
+        assert_eq!(
+            ingress_reference("comms", "mock-bus", "comms:mock-bus:room-1"),
+            "ingress:comms:mock-bus/room-1"
+        );
+        assert_eq!(
+            ingress_reference("comms", "mock-bus", "comms:mock-bus/room-1"),
+            "ingress:comms:mock-bus/room-1"
+        );
+        assert_eq!(
+            ingress_reference("comms", "mock-bus", "ingress:comms:mock-bus/room-1"),
+            "ingress:comms:mock-bus/room-1"
+        );
+
+        // 2. Anti-spoofing: child on `alerts:mock` cannot forge `comms:other-bus`
+        //    or strip a partial prefix like `alerts:mock2/...`.
+        assert_eq!(
+            ingress_reference("alerts", "mock", "comms:other-bus"),
+            "ingress:alerts:mock/comms:other-bus"
+        );
+        assert_eq!(
+            ingress_reference("alerts", "mock", "alerts:mock2/room"),
+            "ingress:alerts:mock/alerts:mock2/room"
+        );
+
+        // 3. UTF-8 safe truncation strictly <= 128 B preserving authoritative prefix.
+        let long_utf8 = "🦀".repeat(40);
+        let capped = ingress_reference("comms", "mock-bus", &long_utf8);
+        assert!(capped.starts_with("ingress:comms:mock-bus/"), "{capped}");
+        assert!(capped.len() <= sanctuary_wire::MAX_INGRESS_REFERENCE_BYTES);
+
+        // 4. Per-stream id and seen-key isolation across streams with identical event.id.
+        let k1 = ingress_seen_key("comms", "mock-a", "evt-1");
+        let k2 = ingress_seen_key("board", "mock-b", "evt-1");
+        assert_ne!(k1, k2);
+        let id1 = ingress_notice_id("comms", "mock-a", "evt-1");
+        let id2 = ingress_notice_id("board", "mock-b", "evt-1");
+        assert_ne!(id1, id2);
+        assert!(is_scalar(&id1) && is_scalar(&id2));
+
+        // Non-scalar event ids and space-containing providers remain valid scalars and isolated.
+        let ns1 = ingress_notice_id("comms", "mock-a", "$evt!1");
+        let ns2 = ingress_notice_id("board", "mock-b", "$evt!1");
+        assert_ne!(ns1, ns2);
+        assert!(is_scalar(&ns1) && is_scalar(&ns2));
+        let sp1 = ingress_notice_id("comms", "provider with space", "evt-1");
+        let sp2 = ingress_notice_id("board", "provider with space", "evt-1");
+        assert_ne!(sp1, sp2);
+        assert!(is_scalar(&sp1) && is_scalar(&sp2));
     }
 }
