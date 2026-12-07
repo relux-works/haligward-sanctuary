@@ -4,7 +4,10 @@
 use crate::{
     ControlClient, DoctorOptions, QuarantineSkipped, TransportError, UpOptions, UpSeatResult,
     ipc::{SocketProbe, probe_socket},
-    seat_files::{clear_resume, load_runtime, read_seat_file, require_json_object},
+    seat_files::{
+        PLAN_FILE, clear_resume, load_headless_plan, load_runtime, read_seat_file,
+        require_json_object,
+    },
     startup_attachments,
     util::{self, coded},
 };
@@ -858,21 +861,21 @@ pub fn build_up_launch(
     backend: &str,
     runtime: Option<&RuntimeSnapshot>,
     plan_cwd: &Path,
-    plan_env: &[String],
+    _plan_env: &[String],
+) -> UpLaunch {
+    build_up_launch_with_plan(home, haligward_bin, spec, backend, runtime, plan_cwd, None)
+}
+
+pub fn build_up_launch_with_plan(
+    home: &Path,
+    haligward_bin: &str,
+    spec: &LaunchSpec,
+    backend: &str,
+    runtime: Option<&RuntimeSnapshot>,
+    plan_cwd: &Path,
+    headless_plan: Option<RunnerPlan>,
 ) -> UpLaunch {
     let home = home.display().to_string();
-    let resume = sanctuary_wire::resume_args(spec, runtime);
-    let quarantine_skipped = runtime.filter(|rt| {
-        rt.is_quarantined() && resume.is_empty()
-            && !spec.resume.trim().is_empty() && !spec.resume.trim().eq_ignore_ascii_case("new")
-    }).map(|rt| QuarantineSkipped {
-        conversation_id: rt.quarantined_conversation_id.clone(),
-        reason: rt.quarantined_reason.clone(),
-        quarantined_at: rt.quarantined_at.clone(),
-    });
-    let run_args = haligward_args_with_resume(spec, resume);
-    let mut harness_argv = vec![haligward_bin.to_owned()];
-    harness_argv.extend(run_args.iter().cloned());
     let seat = spec.seat.as_str();
     let mode = spec.effective_mode();
     let mut args: Vec<String> = ["start", "--detach", "--home", &home, "--execution", seat]
@@ -880,62 +883,89 @@ pub fn build_up_launch(
         .to_vec();
     let mut tmux_command = Vec::new();
     let mut runner_plan = None;
-    let backend = if mode == LAUNCH_MODE_HEADLESS {
+    let (backend, haligward_args, quarantine_skipped) = if mode == LAUNCH_MODE_HEADLESS {
         args.extend(
             ["--mode", "headless", "--adapter", "json-fixture", "--input-state", "idle"].map(str::to_owned),
         );
         push_seat_flags(&mut args, spec);
-        let cwd = if spec.cwd.is_empty() {
-            plan_cwd.display().to_string()
-        } else {
-            spec.cwd.clone()
-        };
-        runner_plan = Some(RunnerPlan {
-            binary: haligward_bin.to_owned(),
-            args: GoSlice::from(run_args.clone()),
-            cwd,
-            env: GoSlice::from(plan_env.to_vec()),
+        runner_plan = headless_plan.map(|mut plan| {
+            if plan.cwd.is_empty() {
+                plan.cwd = if spec.cwd.is_empty() {
+                    plan_cwd.display().to_string()
+                } else {
+                    spec.cwd.clone()
+                };
+            }
+            plan
         });
-        String::new()
-    } else if backend == "tmux" {
-        let tmux_name = tmux_session_name(seat);
-        tmux_command.extend(["tmux", "new-session", "-d", "-P", "-F", "#{session_id}", "-s"].map(str::to_owned));
-        tmux_command.push(tmux_name.clone());
-        tmux_command.push(tmux_shell_command(&spec.cwd, &harness_argv));
-        args.extend(
-            [
-                "--mode", "interactive", "--interactive-backend", "tmux", "--adapter", "json-fixture",
-                "--input-state", "idle", "--tmux-session",
-            ]
-            .map(str::to_owned),
-        );
-        args.push(tmux_name);
-        push_seat_flags(&mut args, spec);
-        if !spec.interactive_delivery.is_empty() {
-            args.extend([
-                "--interactive-delivery".to_owned(),
-                spec.interactive_delivery.clone(),
-            ]);
-        }
-        "tmux".to_owned()
+        (String::new(), Vec::new(), None)
     } else {
-        args.extend(["--mode", "interactive", "--interactive-backend", "native"].map(str::to_owned));
-        push_seat_flags(&mut args, spec);
-        if !spec.interactive_delivery.is_empty() {
-            args.extend([
-                "--interactive-delivery".to_owned(),
-                spec.interactive_delivery.clone(),
-            ]);
-        }
-        args.extend(["--cmd".to_owned(), shell_join(&harness_argv)]);
-        "native".to_owned()
+        let resume = sanctuary_wire::resume_args(spec, runtime);
+        let quarantine_skipped = runtime
+            .filter(|rt| {
+                rt.is_quarantined()
+                    && resume.is_empty()
+                    && !spec.resume.trim().is_empty()
+                    && !spec.resume.trim().eq_ignore_ascii_case("new")
+            })
+            .map(|rt| QuarantineSkipped {
+                conversation_id: rt.quarantined_conversation_id.clone(),
+                reason: rt.quarantined_reason.clone(),
+                quarantined_at: rt.quarantined_at.clone(),
+            });
+        let run_args = haligward_args_with_resume(spec, resume);
+        let mut harness_argv = vec![haligward_bin.to_owned()];
+        harness_argv.extend(run_args.iter().cloned());
+        let backend = if backend == "tmux" {
+            let tmux_name = tmux_session_name(seat);
+            tmux_command.extend(
+                ["tmux", "new-session", "-d", "-P", "-F", "#{session_id}", "-s"].map(str::to_owned),
+            );
+            tmux_command.push(tmux_name.clone());
+            tmux_command.push(tmux_shell_command(&spec.cwd, &harness_argv));
+            args.extend(
+                [
+                    "--mode",
+                    "interactive",
+                    "--interactive-backend",
+                    "tmux",
+                    "--adapter",
+                    "json-fixture",
+                    "--input-state",
+                    "idle",
+                    "--tmux-session",
+                ]
+                .map(str::to_owned),
+            );
+            args.push(tmux_name);
+            push_seat_flags(&mut args, spec);
+            if !spec.interactive_delivery.is_empty() {
+                args.extend([
+                    "--interactive-delivery".to_owned(),
+                    spec.interactive_delivery.clone(),
+                ]);
+            }
+            "tmux".to_owned()
+        } else {
+            args.extend(["--mode", "interactive", "--interactive-backend", "native"].map(str::to_owned));
+            push_seat_flags(&mut args, spec);
+            if !spec.interactive_delivery.is_empty() {
+                args.extend([
+                    "--interactive-delivery".to_owned(),
+                    spec.interactive_delivery.clone(),
+                ]);
+            }
+            args.extend(["--cmd".to_owned(), shell_join(&harness_argv)]);
+            "native".to_owned()
+        };
+        (backend, run_args, quarantine_skipped)
     };
     UpLaunch {
         quarantine_skipped,
         mode: mode.to_owned(),
         backend,
         sanctuary_args: args,
-        haligward_args: run_args,
+        haligward_args,
         tmux_command,
         runner_plan,
     }
@@ -1414,10 +1444,16 @@ async fn lock_seat_for_up(
 
 fn checked_up_plan(launch: &UpLaunch) -> Result<Option<Vec<u8>>, (&'static str, String)> {
     let Some(plan) = &launch.runner_plan else {
+        if launch.mode == LAUNCH_MODE_HEADLESS {
+            return Err((
+                "headless_plan_not_found",
+                format!("headless seat requires a valid {PLAN_FILE}"),
+            ));
+        }
         return Ok(None);
     };
     if !Path::new(&plan.binary).is_absolute() {
-        return Err(("invalid_haligward_bin", format!("headless seats need an absolute haligward path, got {:?}", plan.binary)));
+        return Err(("invalid_seat_launch_spec", format!("{PLAN_FILE}: binary must be an absolute path, got {:?}", plan.binary)));
     }
     if plan.args.len() > MAX_RUNNER_PLAN_ARGS {
         return Err(("invalid_seat_launch_spec", format!("headless runner plans allow at most {MAX_RUNNER_PLAN_ARGS} arguments")));
@@ -1450,7 +1486,6 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
     };
     let explicit = !opts.seats.is_empty();
     let current_dir = std::env::current_dir()?;
-    let plan_env = runner_plan_env();
     let effective_restart = opts.restart || opts.fresh;
     // Selector-free hook.list returns a snapshot without refreshing startup.log.
     let probe = if opts.dry_run {
@@ -1526,10 +1561,41 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             out.push(result(&name, "error", false, "invalid_interactive_backend", backend));
             continue;
         }
-        let build_launch = |runtime: Option<&RuntimeSnapshot>| {
-            build_up_launch(&opts.home_dir, &haligward_bin, &spec, &backend, runtime.filter(|_| !opts.fresh), &current_dir, &plan_env)
+        let load_plan = |session_dir: &Path| -> Result<Option<RunnerPlan>, (&'static str, String)> {
+            if spec.effective_mode() != LAUNCH_MODE_HEADLESS {
+                return Ok(None);
+            }
+            match load_headless_plan(session_dir) {
+                Ok(Some(plan)) => Ok(Some(plan)),
+                Ok(None) => Err((
+                    "headless_plan_not_found",
+                    format!(
+                        "headless seat {name:?} requires {}",
+                        session_dir.join(PLAN_FILE).display()
+                    ),
+                )),
+                Err(why) => Err(("invalid_seat_launch_spec", why)),
+            }
         };
-        let planned = build_launch(runtime.as_ref());
+        let headless_plan = match load_plan(&paths.session_dir) {
+            Ok(plan) => plan,
+            Err((code, why)) => {
+                out.push(result(&name, "error", false, code, why));
+                continue;
+            }
+        };
+        let build_launch = |runtime: Option<&RuntimeSnapshot>, headless_plan: Option<RunnerPlan>| {
+            build_up_launch_with_plan(
+                &opts.home_dir,
+                &haligward_bin,
+                &spec,
+                &backend,
+                runtime.filter(|_| !opts.fresh),
+                &current_dir,
+                headless_plan,
+            )
+        };
+        let planned = build_launch(runtime.as_ref(), headless_plan);
         // Every planning check runs before anything is stopped or spawned.
         if let Err((code, why)) = checked_up_plan(&planned) {
             out.push(with_launch(result(&name, "error", false, code, why), &planned));
@@ -1598,7 +1664,14 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         };
-        let launch = build_launch(runtime.as_ref());
+        let headless_plan = match load_plan(&paths.session_dir) {
+            Ok(plan) => plan,
+            Err((code, why)) => {
+                out.push(result(&name, action, false, code, why));
+                continue;
+            }
+        };
+        let launch = build_launch(runtime.as_ref(), headless_plan);
         let stdin = match checked_up_plan(&launch) {
             Ok(stdin) => stdin,
             Err((code, why)) => {
@@ -2416,7 +2489,21 @@ mod tests {
         headless.mode = "headless".into();
         headless.cwd = String::new();
         headless.supervisor = String::new();
-        let h = build_up_launch(home, "/bin/hw", &headless, "tmux", None, Path::new("/cur"), &env);
+        let disk_plan = RunnerPlan {
+            binary: "/bin/bash".into(),
+            args: GoSlice::from(strings(&["/tmp/run_lead.sh"])),
+            cwd: String::new(),
+            env: GoSlice::from(env.clone()),
+        };
+        let h = build_up_launch_with_plan(
+            home,
+            "/bin/hw",
+            &headless,
+            "tmux",
+            None,
+            Path::new("/cur"),
+            Some(disk_plan),
+        );
         assert_eq!(h.mode, "headless");
         assert_eq!(h.backend, "");
         assert!(h.sanctuary_args.windows(2).any(|w| w == ["--mode", "headless"]));
@@ -2424,13 +2511,22 @@ mod tests {
         assert!(!h.sanctuary_args.iter().any(|a| a == "--cmd" || a == "--interactive-backend"));
         assert!(h.sanctuary_args.windows(2).any(|w| w == ["--supervisor", ""]));
         let plan = h.runner_plan.clone().unwrap_or_default();
-        assert_eq!((plan.binary.as_str(), plan.cwd.as_str()), ("/bin/hw", "/cur"));
-        assert_eq!(plan.args.as_slice(), h.haligward_args.as_slice());
+        assert_eq!((plan.binary.as_str(), plan.cwd.as_str()), ("/bin/bash", "/cur"));
+        assert_eq!(plan.args.as_slice(), strings(&["/tmp/run_lead.sh"]).as_slice());
         assert_eq!(plan.env.as_slice(), env.as_slice());
+        assert!(h.haligward_args.is_empty());
+        let missing_plan = build_up_launch(home, "/bin/hw", &headless, "tmux", None, Path::new("/cur"), &env);
+        assert!(missing_plan.runner_plan.is_none());
+        assert_eq!(
+            checked_up_plan(&missing_plan).err().map(|(c, _)| c),
+            Some("headless_plan_not_found")
+        );
         for launch in [&native, &tmux, &h] {
             assert_eq!(launch.sanctuary_args.first().map(String::as_str), Some("start"));
             assert!(launch.sanctuary_args.contains(&"--resume-stopped=true".to_owned()));
             assert!(!launch.sanctuary_args.iter().any(|a| a == "--fresh" || a.starts_with("exec ")));
+        }
+        for launch in [&native, &tmux] {
             assert_eq!(launch.haligward_args.first().map(String::as_str), Some("run"));
         }
     }

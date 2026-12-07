@@ -396,14 +396,62 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
     assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("symlink")), "{r:?}");
 
     let big: Vec<String> = (0..20).map(|i| format!("{i}{}", "x".repeat(4000))).collect();
-    seat("huge", serde_json::json!({"version": "launch-spec/v1", "seat": "huge", "harness": "codex", "mode": "headless", "extra_args": big}))?;
+    seat("huge", serde_json::json!({"version": "launch-spec/v1", "seat": "huge", "harness": "codex", "mode": "headless"}))?;
+    std::fs::write(
+        sessions.join("huge").join("plan.json"),
+        serde_json::json!({"binary": "/bin/sh", "args": big, "cwd": "/tmp", "env": []}).to_string(),
+    )?;
     opts.seats = vec!["huge".to_owned()];
     let r = run_up(opts.clone()).await?;
     assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("65536")), "{r:?}");
-    seat("small", serde_json::json!({"version": "launch-spec/v1", "seat": "small", "harness": "codex", "mode": "headless", "extra_args": ["x"]}))?;
+
+    // Missing plan.json on headless seat fails closed.
+    seat("missing-plan", serde_json::json!({"version": "launch-spec/v1", "seat": "missing-plan", "harness": "codex", "mode": "headless"}))?;
+    opts.seats = vec!["missing-plan".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "headless_plan_not_found"), "{r:?}");
+
+    // Valid headless plan.json is preserved verbatim.
+    seat("small", serde_json::json!({"version": "launch-spec/v1", "seat": "small", "harness": "codex", "mode": "headless"}))?;
+    std::fs::write(
+        sessions.join("small").join("plan.json"),
+        serde_json::json!({"binary": "/bin/sh", "args": ["-c", "echo hi"], "cwd": "/tmp", "env": ["FOO=bar"]}).to_string(),
+    )?;
     opts.seats = vec!["small".to_owned()];
-    let r = run_up(opts).await?;
-    assert!(r.first().is_some_and(|r| r.ok && r.action == "dry_run"), "{r:?}");
+    let r = run_up(opts.clone()).await?;
+    assert!(
+        r.first().is_some_and(|r| r.ok
+            && r.action == "dry_run"
+            && r.haligward_args.is_empty()
+            && r.runner_plan.as_ref().is_some_and(|p| p.binary == "/bin/sh"
+                && p.args.as_slice() == ["-c", "echo hi"]
+                && p.env.as_slice() == ["FOO=bar"])),
+        "{r:?}"
+    );
+
+    // Symlinked plan.json, relative binary, symlinked binary, non-executable binary, and unknown field all fail closed.
+    seat("plan-link", serde_json::json!({"version": "launch-spec/v1", "seat": "plan-link", "harness": "codex", "mode": "headless"}))?;
+    std::os::unix::fs::symlink(sessions.join("small").join("plan.json"), sessions.join("plan-link").join("plan.json"))?;
+    opts.seats = vec!["plan-link".to_owned()];
+    let r = run_up(opts.clone()).await?;
+    assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("symlink")), "{r:?}");
+
+    let bin_link = home.path().join("sh-link");
+    std::os::unix::fs::symlink("/bin/sh", &bin_link)?;
+    let non_exec = home.path().join("not-exec");
+    std::fs::write(&non_exec, b"#!/bin/sh\n")?;
+    for (case, body) in [
+        ("rel-bin", serde_json::json!({"binary": "bin/sh", "args": []})),
+        ("sym-bin", serde_json::json!({"binary": bin_link.display().to_string(), "args": []})),
+        ("non-exec", serde_json::json!({"binary": non_exec.display().to_string(), "args": []})),
+        ("bad-field", serde_json::json!({"binary": "/bin/sh", "unknown": true})),
+    ] {
+        seat(case, serde_json::json!({"version": "launch-spec/v1", "seat": case, "harness": "codex", "mode": "headless"}))?;
+        std::fs::write(sessions.join(case).join("plan.json"), body.to_string())?;
+        opts.seats = vec![case.to_owned()];
+        let r = run_up(opts.clone()).await?;
+        assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("plan.json")), "{case}: {r:?}");
+    }
     Ok(())
 }
 

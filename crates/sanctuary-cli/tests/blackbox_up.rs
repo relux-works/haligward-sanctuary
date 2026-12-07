@@ -181,6 +181,12 @@ impl Sandbox {
         Ok(())
     }
 
+    fn write_plan(&self, dir: &str, plan: &Value) -> Res<()> {
+        let seat = self.seat_dir(dir)?;
+        std::fs::write(seat.join("plan.json"), plan.to_string())?;
+        Ok(())
+    }
+
     fn seat_dir(&self, dir: &str) -> Res<PathBuf> {
         let sessions = self.path("sessions");
         let seat = sessions.join(dir);
@@ -559,11 +565,22 @@ fn up_dry_run_plans_haligward_run() -> Res<()> {
     let work = sb.path("work");
     std::fs::create_dir_all(&work)?;
     let cto_args = cto_seat(&sb, &work)?;
+    let fake = sb.fake_str()?;
+    let home = sb.home_str()?;
     sb.write_seat(
         "worker",
         &json!({"version": "launch-spec/v1", "seat": "worker", "harness": "codex",
-        "mode": "headless", "supervisor": "cto", "extra_args": ["--flag", "a b"]}),
+        "mode": "headless", "supervisor": "cto"}),
         None,
+    )?;
+    sb.write_plan(
+        "worker",
+        &json!({
+            "binary": fake,
+            "args": ["--flag", "a b"],
+            "cwd": work,
+            "env": ["PATH=/usr/bin:/bin", format!("HOME={home}"), "TMPDIR=/tmp"],
+        }),
     )?;
     sb.write_seat(
         "pane",
@@ -571,7 +588,6 @@ fn up_dry_run_plans_haligward_run() -> Res<()> {
         "backend": "tmux"}),
         None,
     )?;
-    let fake = sb.fake_str()?;
 
     let out = sb.up(&["--all", "--dry-run", "--haligward-bin", &fake])?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -619,23 +635,13 @@ fn up_dry_run_plans_haligward_run() -> Res<()> {
     assert!(!cmd.starts_with("exec "));
 
     let worker = seat_report(&report, "worker")?;
-    let worker_args = strings(&[
-        "run",
-        "codex_cli",
-        "--seat",
-        "worker",
-        "--no-save",
-        "--",
-        "--flag",
-        "a b",
-    ]);
-    assert_eq!(json_strings(&worker["haligward_args"]), worker_args);
+    let worker_args = strings(&["--flag", "a b"]);
+    assert!(json_strings(&worker["haligward_args"]).is_empty());
     assert_eq!(
         worker["runner_plan"]["binary"].as_str(),
         Some(fake.as_str())
     );
     assert_eq!(json_strings(&worker["runner_plan"]["args"]), worker_args);
-    let home = sb.home_str()?;
     assert_eq!(
         json_strings(&worker["runner_plan"]["env"]),
         strings(&["PATH=/usr/bin:/bin", &format!("HOME={home}"), "TMPDIR=/tmp"])
@@ -921,10 +927,20 @@ fn up_rejects_invalid_specs_and_bins() -> Res<()> {
         &json!({"version": "launch-spec/v1", "seat": "hl", "harness": "codex", "mode": "headless"}),
         None,
     )?;
-    let out = sb.up(&["hl", "--dry-run", "--haligward-bin", "haligward"])?;
+    // Missing plan.json fails closed with headless_plan_not_found.
+    let out = sb.up(&["hl", "--dry-run", "--haligward-bin", &fake])?;
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid_haligward_bin"),
+        String::from_utf8_lossy(&out.stderr).contains("headless_plan_not_found"),
+        "{}",
+        text(&out)
+    );
+    // Relative binary inside plan.json fails closed with invalid_seat_launch_spec.
+    sb.write_plan("hl", &json!({"binary": "haligward", "args": []}))?;
+    let out = sb.up(&["hl", "--dry-run", "--haligward-bin", &fake])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid_seat_launch_spec"),
         "{}",
         text(&out)
     );
@@ -1025,7 +1041,7 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
     let seat = "late-quarantine";
     let fake = sb.fake_str()?;
     sb.write_seat(seat, &json!({
-        "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"last", "mode":"headless",
+        "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"last", "mode":"interactive",
     }), Some(&json!({
         "version":"seat-runtime/v1", "seat":seat, "last_conversation_id":"late-id",
     })))?;
@@ -1580,13 +1596,23 @@ fn up_live_headless_runner_plan() -> Res<()> {
     let work_s = work.to_str().ok_or("utf8")?;
     let marker = sb.path("marker");
     let extra = [format!("$(touch {})", marker.display()), "a b".to_owned()];
+    let fake = sb.fake_str()?;
+    let home = sb.home_str()?;
     sb.write_seat(
         "worker",
         &json!({"version": "launch-spec/v1", "seat": "worker", "harness": "codex",
-        "mode": "headless", "cwd": work_s, "resume": "new", "extra_args": extra}),
+        "mode": "headless", "cwd": work_s, "resume": "new"}),
         None,
     )?;
-    let fake = sb.fake_str()?;
+    sb.write_plan(
+        "worker",
+        &json!({
+            "binary": fake,
+            "args": extra,
+            "cwd": work_s,
+            "env": ["PATH=/usr/bin:/bin", format!("HOME={home}")],
+        }),
+    )?;
     sb.track("worker");
     let out = sb
         .command()
@@ -1603,23 +1629,13 @@ fn up_live_headless_runner_plan() -> Res<()> {
     );
     let calls = sb.wait_invocations(1)?;
     let (pid, argv, cwd) = calls.first().cloned().ok_or("no invocation")?;
-    let mut want = strings(&[
-        "run",
-        "codex_cli",
-        "--workspace",
-        work_s,
-        "--seat",
-        "worker",
-        "--no-save",
-        "--",
-    ]);
-    want.extend(extra.iter().cloned());
+    let want: Vec<String> = extra.to_vec();
     assert_eq!(argv, want);
     assert_eq!(json_strings(&r["runner_plan"]["args"]), want);
+    assert!(json_strings(&r["haligward_args"]).is_empty());
     assert_same_dir(&cwd, &work)?;
     assert!(!marker.exists());
     let env = sb.recorded_env(pid)?;
-    let home = sb.home_str()?;
     assert!(env.contains(&format!("HOME={home}")), "{env:?}");
     assert!(env.contains(&"PATH=/usr/bin:/bin".to_owned()), "{env:?}");
     assert!(!env.iter().any(|e| e.starts_with("SECRET_TOKEN=") || e.contains("leak")), "{env:?}");
@@ -1641,8 +1657,17 @@ fn up_live_headless_runner_plan() -> Res<()> {
         &json!({"version": "launch-spec/v1", "seat": "tree", "harness": "codex", "mode": "headless"}),
         None,
     )?;
+    sb.write_plan(
+        "tree",
+        &json!({
+            "binary": wrapper_s,
+            "args": [],
+            "cwd": work_s,
+            "env": ["PATH=/usr/bin:/bin", format!("HOME={home}")],
+        }),
+    )?;
     sb.track("tree");
-    let out = sb.up(&["tree", "--haligward-bin", wrapper_s])?;
+    let out = sb.up(&["tree", "--haligward-bin", &fake])?;
     assert!(out.status.success(), "{}", text(&out));
     let calls = sb.wait_invocations(2)?;
     let (shell_pid, ..) = calls

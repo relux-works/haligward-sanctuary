@@ -744,7 +744,7 @@ async fn up(args: &[String]) -> Result<u8> {
     };
     if json {
         if let Some(refused) = results.iter().find(|seat| !seat.ok && (seat.action == "error" || matches!(seat.code.as_str(),
-            "invalid_seat_launch_spec" | "seat_launch_spec_not_found" | "invalid_interactive_backend" | "invalid_haligward_bin"
+            "invalid_seat_launch_spec" | "seat_launch_spec_not_found" | "headless_plan_not_found" | "invalid_interactive_backend" | "invalid_haligward_bin"
         ))) {
             return up_error_with_seats(
                 &home_dir,

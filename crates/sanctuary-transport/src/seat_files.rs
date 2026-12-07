@@ -3,12 +3,13 @@ use nix::{errno::Errno, fcntl::{Flock, FlockArg}};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{self, Mode, OFlags};
 use sanctuary_wire::{
-    MAX_RUNTIME_PROVIDER_RESPONSE, RuntimeSnapshot, SEAT_RUNTIME_VERSION, valid_seat_name,
+    MAX_RUNTIME_PROVIDER_RESPONSE, RunnerPlan, RuntimeSnapshot, SEAT_RUNTIME_VERSION,
+    has_ascii_control, valid_seat_name,
 };
 use std::{
     fs::{File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ const MAX_SEAT_FILE_BYTES: usize = MAX_RUNTIME_PROVIDER_RESPONSE;
 const RUNTIME_FILE: &str = "runtime.json";
 const RUNTIME_LOCK: &str = "runtime.lock";
 const RUNTIME_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+pub(crate) const PLAN_FILE: &str = "plan.json";
 
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     regular(fs::open(path, READ_FLAGS, Mode::empty())?.into())
@@ -93,6 +95,73 @@ fn decode_runtime(raw: &[u8], seat: &str) -> Result<RuntimeSnapshot, String> {
 pub(crate) fn load_runtime(dir: &Path, seat: &str) -> Result<Option<RuntimeSnapshot>, String> {
     read_seat_file(&dir.join(RUNTIME_FILE))?
         .map(|raw| decode_runtime(&raw, seat))
+        .transpose()
+}
+
+fn validate_headless_plan(plan: &RunnerPlan) -> Result<(), String> {
+    if plan.binary.is_empty() || has_ascii_control(&plan.binary) {
+        return Err(format!(
+            "{PLAN_FILE}: binary must be a non-empty path without control characters"
+        ));
+    }
+    let bin = Path::new(&plan.binary);
+    if !bin.is_absolute() {
+        return Err(format!(
+            "{PLAN_FILE}: binary must be an absolute path, got {:?}",
+            plan.binary
+        ));
+    }
+    let meta = std::fs::symlink_metadata(bin).map_err(|e| {
+        format!(
+            "{PLAN_FILE}: binary {:?} cannot be inspected: {e}",
+            plan.binary
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{PLAN_FILE}: binary {:?} must not be a symlink",
+            plan.binary
+        ));
+    }
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "{PLAN_FILE}: binary {:?} must be an executable regular file",
+            plan.binary
+        ));
+    }
+    for arg in plan.args.iter() {
+        if arg.contains('\0') {
+            return Err(format!("{PLAN_FILE}: args must not contain NUL bytes"));
+        }
+    }
+    if !plan.cwd.is_empty()
+        && (has_ascii_control(&plan.cwd) || !Path::new(&plan.cwd).is_absolute())
+    {
+        return Err(format!(
+            "{PLAN_FILE}: cwd must be an absolute path without control characters, got {:?}",
+            plan.cwd
+        ));
+    }
+    for entry in plan.env.iter() {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("{PLAN_FILE}: env entry must be KEY=VALUE"));
+        };
+        if key.is_empty() || has_ascii_control(key) || value.contains('\0') {
+            return Err(format!("{PLAN_FILE}: invalid env entry for key {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_headless_plan(dir: &Path) -> Result<Option<RunnerPlan>, String> {
+    read_seat_file(&dir.join(PLAN_FILE))?
+        .map(|raw| {
+            require_json_object(&raw, PLAN_FILE)?;
+            let plan: RunnerPlan =
+                serde_json::from_slice(&raw).map_err(|e| format!("{PLAN_FILE}: {e}"))?;
+            validate_headless_plan(&plan)?;
+            Ok(plan)
+        })
         .transpose()
 }
 
