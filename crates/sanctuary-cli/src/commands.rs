@@ -778,6 +778,12 @@ async fn up(args: &[String]) -> Result<u8> {
             );
         }
         for r in &results {
+            if let Some(skip) = &r.quarantine_skipped {
+                eprintln!(
+                    "[WARN] {}: skipped --continue/--resume because runtime.json quarantined {} (reason={}, at={}); starting fresh session",
+                    r.seat, skip.conversation_id, skip.reason, skip.quarantined_at
+                );
+            }
             warn_startup_attachments(&r.seat, r.startup_attachments.as_ref());
             if !r.ok {
                 eprintln!(

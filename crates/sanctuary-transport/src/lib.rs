@@ -358,7 +358,7 @@ impl HostConfig {
             mode: WireMode::Headless,
             interactive_backend: WireInteractiveBackend::Native,
             scrollback_lines: 50_000,
-            scroll_mode: WireScrollMode::Native,
+            scroll_mode: WireScrollMode::Passthrough,
             detach_key: "ctrl-] d".to_owned(),
             interactive_delivery: WireInteractiveDelivery::Auto,
             attach_input_cooldown: DEFAULT_ATTACH_INPUT_COOLDOWN,
@@ -446,8 +446,17 @@ pub struct UpOptions {
     pub haligward_bin: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineSkipped {
+    pub conversation_id: String,
+    pub reason: String,
+    pub quarantined_at: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpSeatResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_skipped: Option<QuarantineSkipped>,
     pub seat: String,
     pub action: String,
     pub ok: bool,

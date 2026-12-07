@@ -688,6 +688,35 @@ fn reject_inconsistent_protocol_and_metadata() -> TestResult {
 }
 
 #[test]
+fn scroll_mode_defaults_to_passthrough_and_preserves_explicit_native() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let mut config = load_global_config(home.path())?;
+    assert_eq!(
+        config.features.interactive_scroll_mode,
+        Some(WireScrollMode::Passthrough)
+    );
+
+    config.features.interactive_scroll_mode = None;
+    save_global_config(home.path(), &config)?;
+    let path = home.path().join("config.json");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(saved["features"]["interactive_scroll_mode"], "passthrough");
+
+    for (configured, expected) in [
+        (" ", WireScrollMode::Passthrough),
+        ("native", WireScrollMode::Native),
+    ] {
+        let config = serde_json::json!({"features": {"interactive_scroll_mode": configured}});
+        put(&path, &serde_json::to_vec(&config)?, 0o644)?;
+        assert_eq!(
+            load_global_config(home.path())?.features.interactive_scroll_mode,
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn home_permissions_and_config_normalization() -> TestResult {
     let home = tempfile::tempdir()?;
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755))?;

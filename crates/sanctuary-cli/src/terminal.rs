@@ -249,12 +249,22 @@ impl DetachFilter {
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const PASTE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const PASTE_MAX_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PASTE_BYTES: usize = 256 * 1024;
 /// Maximum raw input payload sent per `AttachFrame`: 32 KiB base64-encodes to
 /// ~43.7 KiB (< 64 KiB `MAX_FRAME_BYTES`), so every normal bracketed paste is
 /// forwarded as one single atomic `AttachFrame` while oversized pastes chunk
 /// safely without overflowing the wire frame ceiling.
 const MAX_ATTACH_INPUT_FRAME_BYTES: usize = 32 * 1024;
+fn attach_input_frames(data: &[u8]) -> impl Iterator<Item = AttachFrame> + '_ {
+    data.chunks(MAX_ATTACH_INPUT_FRAME_BYTES).map(|chunk| AttachFrame {
+        kind: "input".into(),
+        data: chunk.to_vec().into(),
+        ..Default::default()
+    })
+}
+
 const MAX_SHADOW_LINE_BYTES: usize = 8 * 1024;
 const ESC_FLUSH_DELAY: Duration = Duration::from_millis(20);
 
@@ -287,6 +297,8 @@ pub(crate) struct AttachInputGuard {
     esc_buf: Vec<u8>,
     esc_since: Option<Instant>,
     paste_buf: Vec<u8>,
+    paste_started: Option<Instant>,
+    paste_last_byte: Option<Instant>,
     shadow: Vec<u8>,
     held: Option<(String, Instant)>,
 }
@@ -300,36 +312,91 @@ impl AttachInputGuard {
             esc_buf: Vec::new(),
             esc_since: None,
             paste_buf: Vec::new(),
+            paste_started: None,
+            paste_last_byte: None,
             shadow: Vec::new(),
             held: None,
         }
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if self.state == GuardState::InPaste {
+            let idle = self.paste_last_byte? + PASTE_IDLE_TIMEOUT;
+            let max = self.paste_started? + PASTE_MAX_TIMEOUT;
+            return Some(idle.min(max));
+        }
         self.esc_since.map(|since| since + ESC_FLUSH_DELAY)
     }
 
+    #[cfg(test)]
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<u8> {
+        self.tick_guarded(now).forward
+    }
+
+    pub(crate) fn tick_guarded(&mut self, now: Instant) -> GuardFilterOutput {
         if self
             .next_deadline()
             .is_some_and(|deadline| now >= deadline)
         {
-            self.flush_esc()
+            self.flush_pending_guarded(false)
         } else {
-            Vec::new()
+            GuardFilterOutput::default()
         }
     }
 
-    pub(crate) fn flush_esc(&mut self) -> Vec<u8> {
+    fn flush_pending_guarded(&mut self, trailing_ctrl_c: bool) -> GuardFilterOutput {
+        let mut out = GuardFilterOutput::default();
+        if self.state == GuardState::InPaste {
+            let body = std::mem::take(&mut self.paste_buf);
+            self.finish_paste();
+            self.reset_line();
+            let text = String::from_utf8_lossy(&body);
+            match self.engine.evaluate(&self.harness, &text) {
+                Some(m) if m.action == sanctuary_transport::INPUT_GUARD_ACTION_BLOCK => {
+                    out.warnings.push(format!(
+                        "[haligward-sanctuary] input_guard blocked paste ({}): {}",
+                        m.rule_id, m.message
+                    ));
+                    if trailing_ctrl_c {
+                        out.forward.push(0x03);
+                    }
+                    return out;
+                }
+                matched => {
+                    if let Some(m) = matched {
+                        out.warnings.push(format!(
+                            "[haligward-sanctuary] input_guard warning on paste ({}): {}",
+                            m.rule_id, m.message
+                        ));
+                    }
+                    out.forward.extend_from_slice(PASTE_START);
+                    out.forward.extend_from_slice(&body);
+                    if trailing_ctrl_c {
+                        out.forward.push(0x03);
+                    }
+                    return out;
+                }
+            }
+        }
         self.esc_since = None;
         if self.state == GuardState::MatchingPasteStart && !self.esc_buf.is_empty() {
             self.state = GuardState::Ground;
             self.shadow.clear();
             self.held = None;
-            std::mem::take(&mut self.esc_buf)
-        } else {
-            Vec::new()
+            out.forward = std::mem::take(&mut self.esc_buf);
         }
+        out
+    }
+
+    #[cfg(test)]
+    fn flush_pending(&mut self) -> Vec<u8> {
+        self.flush_pending_guarded(false).forward
+    }
+
+    fn finish_paste(&mut self) {
+        self.paste_started = None;
+        self.paste_last_byte = None;
+        self.state = GuardState::Ground;
     }
 
     fn reset_line(&mut self) {
@@ -347,15 +414,28 @@ impl AttachInputGuard {
 
     pub(crate) fn filter(&mut self, input: &[u8], now: Instant) -> GuardFilterOutput {
         let mut out = GuardFilterOutput::default();
+        if self.state == GuardState::InPaste {
+            // Input and the timer can become ready in the same select turn.
+            let flushed = self.tick_guarded(now);
+            out.forward.extend(flushed.forward);
+            out.warnings.extend(flushed.warnings);
+        }
         for &b in input {
             match self.state {
                 GuardState::InPaste => {
+                    self.paste_last_byte = Some(now);
+                    if b == 0x03 {
+                        let flushed = self.flush_pending_guarded(true);
+                        out.forward.extend(flushed.forward);
+                        out.warnings.extend(flushed.warnings);
+                        continue;
+                    }
                     self.paste_buf.push(b);
                     if self.paste_buf.ends_with(PASTE_END) {
                         let body_len = self.paste_buf.len().saturating_sub(PASTE_END.len());
                         let body = self.paste_buf[..body_len].to_vec();
                         self.paste_buf.clear();
-                        self.state = GuardState::Ground;
+                        self.finish_paste();
                         let text = String::from_utf8_lossy(&body);
                         match self.engine.evaluate(&self.harness, &text) {
                             Some(m) if m.action == sanctuary_transport::INPUT_GUARD_ACTION_BLOCK => {
@@ -387,10 +467,9 @@ impl AttachInputGuard {
                             }
                         }
                     } else if self.paste_buf.len() >= MAX_PASTE_BYTES {
-                        out.forward.extend_from_slice(PASTE_START);
-                        out.forward.append(&mut self.paste_buf);
-                        self.state = GuardState::Ground;
-                        self.reset_line();
+                        let flushed = self.flush_pending_guarded(false);
+                        out.forward.extend(flushed.forward);
+                        out.warnings.extend(flushed.warnings);
                     }
                 }
                 GuardState::MatchingPasteStart => {
@@ -400,6 +479,8 @@ impl AttachInputGuard {
                             self.esc_buf.clear();
                             self.esc_since = None;
                             self.paste_buf.clear();
+                            self.paste_started = Some(now);
+                            self.paste_last_byte = Some(now);
                             self.state = GuardState::InPaste;
                         }
                     } else {
@@ -1063,12 +1144,29 @@ impl std::str::FromStr for Osc7501Mode {
     }
 }
 
+pub(crate) fn is_apple_terminal_or_dumb(term_program: Option<&str>, term: Option<&str>) -> bool {
+    term_program.is_some_and(|v| v.eq_ignore_ascii_case("Apple_Terminal"))
+        || term.is_some_and(|v| v.eq_ignore_ascii_case("dumb"))
+}
+
 impl Osc7501Mode {
     pub const fn is_enabled(self, stdout_is_tty: bool) -> bool {
         match self {
             Self::Auto => stdout_is_tty,
             Self::On => true,
             Self::Off => false,
+        }
+    }
+
+    pub fn is_enabled_for(
+        self,
+        stdout_is_tty: bool,
+        term_program: Option<&str>,
+        term: Option<&str>,
+    ) -> bool {
+        match self {
+            Self::Auto => stdout_is_tty && !is_apple_terminal_or_dumb(term_program, term),
+            Self::On | Self::Off => self.is_enabled(stdout_is_tty),
         }
     }
 }
@@ -1091,7 +1189,13 @@ impl Osc7501Emitter {
     }
 
     pub fn for_stdout(mode: Osc7501Mode) -> Self {
-        Self::new(mode.is_enabled(std::io::stdout().is_terminal()))
+        let term_program = std::env::var("TERM_PROGRAM").ok();
+        let term = std::env::var("TERM").ok();
+        Self::new(mode.is_enabled_for(
+            std::io::stdout().is_terminal(),
+            term_program.as_deref(),
+            term.as_deref(),
+        ))
     }
 
     pub const fn enabled(&self) -> bool {
@@ -1225,7 +1329,12 @@ pub async fn attach(
     });
     let mut osc_strip = sanctuary_wire::Osc7501StripFilter::new();
     let mut scroll = ScrollModeFilter::new(mode);
-    let mut coalescer = OutputCoalescer::for_attach(stdout_is_tty);
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let terminal_type = std::env::var("TERM").ok();
+    let mut coalescer = OutputCoalescer::for_attach(
+        stdout_is_tty
+            && !is_apple_terminal_or_dumb(term_program.as_deref(), terminal_type.as_deref()),
+    );
     let mut pending_frame = None;
     let mut status_task: Option<tokio::task::JoinHandle<Option<sanctuary_wire::State>>> = None;
     let mut pending_osc_state: Option<sanctuary_wire::State> = None;
@@ -1343,22 +1452,16 @@ pub async fn attach(
                     };
                     let mut guarded = input_guard.filter(&data, Instant::now());
                     if done {
-                        guarded.forward.extend(input_guard.flush_esc());
+                        let tail = input_guard.flush_pending_guarded(false);
+                        guarded.forward.extend(tail.forward);
+                        guarded.warnings.extend(tail.warnings);
                     }
                     for warning in &guarded.warnings {
                         let _ = std::io::stderr().write_all(format!("\r\n{warning}\r\n").as_bytes());
                         let _ = std::io::stderr().flush();
                     }
-                    if !guarded.forward.is_empty() {
-                        for chunk in guarded.forward.chunks(MAX_ATTACH_INPUT_FRAME_BYTES) {
-                            stream
-                                .send_frame(&AttachFrame {
-                                    kind: "input".into(),
-                                    data: chunk.to_vec().into(),
-                                    ..Default::default()
-                                })
-                                .await?;
-                        }
+                    for frame in attach_input_frames(&guarded.forward) {
+                        stream.send_frame(&frame).await?;
                     }
                     if done {
                         let _ = stream.send_frame(&AttachFrame { kind: "detach".into(), ..Default::default() }).await;
@@ -1376,9 +1479,13 @@ pub async fn attach(
                     }
                 },
                 deadline = guard_sleep => {
-                    let esc = input_guard.tick(Instant::now().max(deadline));
-                    if !esc.is_empty() {
-                        stream.send_frame(&AttachFrame { kind: "input".into(), data: esc.into(), ..Default::default() }).await?;
+                    let flushed = input_guard.tick_guarded(Instant::now().max(deadline));
+                    for warning in &flushed.warnings {
+                        let _ = std::io::stderr().write_all(format!("\r\n{warning}\r\n").as_bytes());
+                        let _ = std::io::stderr().flush();
+                    }
+                    for frame in attach_input_frames(&flushed.forward) {
+                        stream.send_frame(&frame).await?;
                     }
                 },
                 _ = winch.recv() => {
@@ -1802,6 +1909,92 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_paste_flushes_after_idle_or_max_duration() {
+        let mut guard = AttachInputGuard::new(None, "shell");
+        let start = Instant::now();
+        let paste = b"\x1b[200~hello";
+        assert!(guard.filter(paste, start).forward.is_empty());
+        let idle = start + PASTE_IDLE_TIMEOUT;
+        assert_eq!(guard.next_deadline(), Some(idle));
+        assert!(guard.tick(idle - Duration::from_millis(1)).is_empty());
+        assert_eq!(guard.tick(idle), paste);
+        assert_eq!(guard.filter(b"x", idle).forward, b"x");
+
+        assert!(guard.filter(PASTE_START, idle).forward.is_empty());
+        for sec in 1..5 {
+            let now = idle + Duration::from_secs(sec);
+            assert!(guard.tick(now).is_empty());
+            assert!(guard.filter(b"a", now).forward.is_empty());
+        }
+        let end = idle + PASTE_MAX_TIMEOUT;
+        assert_eq!(guard.next_deadline(), Some(end));
+        assert_eq!(guard.tick(end), b"\x1b[200~aaaa");
+        assert_eq!(guard.next_deadline(), None);
+        assert_eq!(guard.filter(b"y", end).forward, b"y");
+    }
+
+    #[test]
+    fn timed_out_large_paste_fits_input_frames() -> Result<()> {
+        let mut guard = AttachInputGuard::new(None, "shell");
+        let now = Instant::now();
+        let mut paste = PASTE_START.to_vec();
+        paste.resize(2 * MAX_ATTACH_INPUT_FRAME_BYTES + 1, b'x');
+        assert!(guard.filter(&paste, now).forward.is_empty());
+        let flushed = guard.tick(now + PASTE_IDLE_TIMEOUT);
+        let mut received = Vec::new();
+        for frame in attach_input_frames(&flushed) {
+            assert!(sanctuary_wire::to_go_json(&frame)?.len() < sanctuary_wire::MAX_FRAME_BYTES);
+            received.extend_from_slice(&frame.data);
+        }
+        assert_eq!(received, paste);
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_c_and_detach_flush_pending_paste_immediately() {
+        let mut guard = AttachInputGuard::new(None, "shell");
+        let now = Instant::now();
+        let paste = b"\x1b[200~hello";
+        assert!(guard.filter(paste, now).forward.is_empty());
+        assert_eq!(guard.filter(b"\x03x", now).forward, b"\x1b[200~hello\x03x");
+        assert_eq!(guard.next_deadline(), None);
+        assert!(guard.filter(paste, now).forward.is_empty());
+        assert_eq!(guard.flush_pending(), paste);
+        assert!(guard.flush_pending().is_empty());
+        assert_eq!(guard.next_deadline(), None);
+    }
+
+    #[test]
+    fn timed_out_or_ctrl_c_paste_still_enforces_input_guard_block() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = dir.path().join("unstuck.toml");
+        std::fs::write(
+            &cfg,
+            r#"
+[input_guard]
+enabled = true
+[[input_guard.rules]]
+id = "block-secret"
+harness = "*"
+match = "FORBIDDEN_SECRET"
+action = "block"
+message = "blocked secret"
+"#,
+        )?;
+        let mut guard = AttachInputGuard::new(Some(&cfg), "shell");
+        let now = Instant::now();
+        assert!(guard.filter(b"\x1b[200~FORBIDDEN_SECRET", now).forward.is_empty());
+        let timed = guard.tick_guarded(now + PASTE_IDLE_TIMEOUT);
+        assert!(timed.forward.is_empty(), "blocked paste must not leak on timeout");
+        assert_eq!(timed.warnings.len(), 1);
+        assert!(guard.filter(b"\x1b[200~FORBIDDEN_SECRET", now).forward.is_empty());
+        let ctrl_c = guard.filter(b"\x03", now);
+        assert_eq!(ctrl_c.forward, b"\x03", "Ctrl-C must still break out while dropping blocked paste");
+        assert_eq!(ctrl_c.warnings.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn attach_input_guard_blocks_or_warns_bracketed_pastes_and_holds_double_enter() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cfg = dir.path().join("unstuck.toml");
@@ -1937,5 +2130,39 @@ message = "Verify wording."
         let expected = b"\x1b[200~line one\nline two\nline three\x1b[201~";
         assert_eq!(final_out.forward, expected);
         assert_eq!(final_out.forward.chunks(MAX_ATTACH_INPUT_FRAME_BYTES).count(), 1);
+    }
+
+    #[test]
+    fn attach_terminal_compatibility_controls_auto_osc_and_sync_wrapping() {
+        let output = [b'x'; 64];
+        let now = Instant::now();
+        for (term_program, term, restricted) in [
+            (Some("Apple_Terminal"), Some("xterm-256color"), true),
+            (Some("apple_terminal"), None, true),
+            (None, Some("dumb"), true),
+            (Some("iTerm.app"), Some("DUMB"), true),
+            (Some("iTerm.app"), Some("xterm-256color"), false),
+            (Some("ghostty"), None, false),
+            (None, None, false),
+        ] {
+            assert_eq!(is_apple_terminal_or_dumb(term_program, term), restricted);
+            assert_eq!(
+                Osc7501Mode::Auto.is_enabled_for(true, term_program, term),
+                !restricted
+            );
+            assert!(!Osc7501Mode::Auto.is_enabled_for(false, term_program, term));
+            assert!(Osc7501Mode::On.is_enabled_for(false, term_program, term));
+            assert!(!Osc7501Mode::Off.is_enabled_for(true, term_program, term));
+
+            let mut coalescer =
+                OutputCoalescer::for_attach(!is_apple_terminal_or_dumb(term_program, term));
+            assert!(coalescer.push(&output, now).is_empty());
+            let expected = if restricted {
+                output.to_vec()
+            } else {
+                [SYNC_BEGIN, output.as_slice(), SYNC_END].concat()
+            };
+            assert_eq!(coalescer.flush(now), expected);
+        }
     }
 }

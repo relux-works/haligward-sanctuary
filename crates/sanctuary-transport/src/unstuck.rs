@@ -76,7 +76,12 @@ pub struct InputGuardMatch {
 }
 
 pub(crate) const CONTENT_SAFETY_RULE_ID: &str = "content-safety-session-poisoned";
-const CONTENT_SAFETY_MATCH: &str = r"(?i)(the prompt could not be submitted|prohibited use|content safety filter|prompt contains sensitive words|blocked by.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)";
+const CONTENT_SAFETY_MATCH: &str = concat!(
+    r"(?mi)^\s*(?:[⎿■●•⏺│]\s*)*(?:[✕✖✗✘!⚠]\s*\[?|\[?(?:API\s+|Safety\s+)?Error:|Request\s+failed:|Blocked:)\s*",
+    r".*(?:the prompt could not be submitted|prohibited use|content safety filters?|prompt contains sensitive words|",
+    r"blocked by\b.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)",
+    r"|^\s*(?:[⎿■●•⏺│✕✖✗✘!⚠]\s*)*The prompt could not be submitted\b",
+);
 
 fn is_notify_only_safety(rule: &UnstuckRule) -> bool {
     rule.id == CONTENT_SAFETY_RULE_ID && rule.action == ACTION_NOTIFY && rule.payload.is_empty()
@@ -682,8 +687,17 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
 }
 
 pub(crate) fn harness_matches(rule_harness: &str, target: &str) -> bool {
-    let rh = rule_harness.trim().to_lowercase();
-    let th = target.trim().to_lowercase();
+    fn normalized(harness: &str) -> String {
+        let name = Path::new(harness.trim()).file_name().and_then(|s| s.to_str())
+            .unwrap_or(harness.trim()).to_lowercase();
+        match name.split_once('-') {
+            Some(("antigravity", suffix)) => format!("agy-{suffix}"),
+            _ if name == "antigravity" => "agy".into(),
+            _ => name,
+        }
+    }
+    let rh = normalized(rule_harness);
+    let th = normalized(target);
     rh == "*"
         || rh.is_empty()
         || rh == th
@@ -697,7 +711,8 @@ pub(crate) fn harness_matches(rule_harness: &str, target: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scan<'a> {
     pub window: &'a str,
-    pub screen: Option<&'a str>,
+    pub safety_window: &'a str,
+    pub trust_screen: Option<&'a str>,
     pub only_modal: bool,
     pub allow_inject: bool,
 }
@@ -802,7 +817,7 @@ impl Engine {
         escalate_on_exhaust: bool,
         now: Instant,
     ) -> Option<EngineMatch> {
-        let scan = Scan { window: text, screen: None, only_modal, allow_inject };
+        let scan = Scan { window: text, safety_window: text, trust_screen: None, only_modal, allow_inject };
         self.evaluate_screen(harness, scan, escalate_on_exhaust, now)
     }
 
@@ -823,19 +838,18 @@ impl Engine {
         escalate_on_exhaust: bool,
         now: Instant,
     ) -> Option<EngineMatch> {
-        let Scan { window, screen, only_modal, allow_inject } = scan;
+        let Scan { window, safety_window, trust_screen, only_modal, allow_inject } = scan;
         let _ = self.reload(false);
-        let screen_safety = screen.filter(|s| self.safety_visible(harness, s));
-        let safety_gate = screen_safety.is_some() || self.safety_visible(harness, window);
-        let screen_trust = screen.filter(|s| !safety_gate && self.trust_visible(harness, s));
-        let text = screen_safety.or(screen_trust).unwrap_or(window);
+        let safety_gate = self.safety_visible(harness, safety_window);
+        let screen_trust = trust_screen.filter(|s| !safety_gate && self.trust_visible(harness, s));
+        let text = if safety_gate { safety_window } else { screen_trust.unwrap_or(window) };
         // A visible workspace-trust prompt gates the whole evaluation: only
         // the notify-only trust rules may answer, and when they are cooling
         // down or exhausted the result is `None`, never a competing rule.
         let trust_gate = !safety_gate && (screen_trust.is_some() || self.trust_visible(harness, window));
         for (rule, re) in &self.compiled {
             if !eligible(rule, harness, only_modal)
-                || (safety_gate && !is_notify_only_safety(rule))
+                || safety_gate != is_notify_only_safety(rule)
                 || (trust_gate && !is_notify_only_trust(rule))
             {
                 continue;
@@ -843,7 +857,7 @@ impl Engine {
             if !allow_inject && is_input_injecting(&rule.action) {
                 continue;
             }
-            let Some(found) = re.find(text) else {
+            let Some(found) = rule_match(rule, re, text) else {
                 continue;
             };
             let st = self.retries.entry(rule.id.clone()).or_default();
@@ -900,13 +914,14 @@ impl Engine {
         None
     }
 
-    /// Side-effect-free: whether any eligible notify-only rule matches `text`,
+    /// Side-effect-free: whether an eligible non-safety notify rule matches `text`,
     /// regardless of its cooldown or retry budget. Neither reloads the config
     /// nor touches retry state, so the supervision tick can ask it after a
     /// rate-limited [`Engine::evaluate`] to keep a `blocked` status alive.
     pub(crate) fn has_matching_notify_rule(&self, harness: &str, text: &str, only_modal: bool) -> bool {
         self.compiled.iter().any(|(rule, re)| {
-            rule.action == ACTION_NOTIFY && eligible(rule, harness, only_modal) && re.is_match(text)
+            rule.action == ACTION_NOTIFY && !is_notify_only_safety(rule)
+                && eligible(rule, harness, only_modal) && re.is_match(text)
         })
     }
 
@@ -916,8 +931,12 @@ impl Engine {
         visible(&self.compiled, harness, screen, is_notify_only_trust)
     }
 
-    pub(crate) fn safety_visible(&self, harness: &str, screen: &str) -> bool {
-        visible(&self.compiled, harness, screen, is_notify_only_safety)
+    pub(crate) fn reset_safety_retries(&mut self) {
+        self.retries.remove(CONTENT_SAFETY_RULE_ID);
+    }
+
+    pub(crate) fn safety_visible(&self, harness: &str, window: &str) -> bool {
+        visible(&self.compiled, harness, window, is_notify_only_safety)
     }
 
     /// Side-effect-free (`HS-WAKE-009`): whether the rule `rule_id` is still
@@ -945,6 +964,18 @@ fn compile(rules: Vec<UnstuckRule>) -> Vec<(UnstuckRule, Regex)> {
         .collect()
 }
 
+fn rule_match<'a>(rule: &UnstuckRule, re: &Regex, window: &'a str) -> Option<regex::Match<'a>> {
+    if is_notify_only_safety(rule) {
+        // Match one eligible line at a time: regex whitespace must never join
+        // an error prefix to a cue from the next line.
+        return lines_outside_examples(window)
+            .into_iter()
+            .filter(|line| status_line(line))
+            .find_map(|line| re.find(line));
+    }
+    re.find(window)
+}
+
 fn visible(
     compiled: &[(UnstuckRule, Regex)],
     harness: &str,
@@ -952,7 +983,7 @@ fn visible(
     filter: fn(&UnstuckRule) -> bool,
 ) -> bool {
     compiled.iter().any(|(rule, re)| {
-        filter(rule) && harness_matches(&rule.harness, harness) && re.is_match(text)
+        filter(rule) && harness_matches(&rule.harness, harness) && rule_match(rule, re, text).is_some()
     })
 }
 
@@ -972,7 +1003,7 @@ pub(crate) fn test_text(
         {
             continue;
         }
-        if re.is_match(text) {
+        if rule_match(&r, &re, text).is_some() {
             return Ok(Some(UnstuckMatch {
                 rule_id: r.id.clone(),
                 action: r.action.clone(),
@@ -1432,14 +1463,275 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
     (true, "input_empty")
 }
 
+const MAX_EXAMPLE_BLOCK_LINES: usize = 32;
+
+/// Track examples across window boundaries and headless output frames.
+/// Bounded to [`MAX_EXAMPLE_BLOCK_LINES`] so an unclosed delimiter can never
+/// blind safety detection for the remainder of a stream.
+#[derive(Clone, Default)]
+pub(crate) enum ExampleBlock {
+    #[default]
+    None,
+    Markdown {
+        marker: char,
+        width: usize,
+        remaining: usize,
+    },
+    Literal {
+        end: String,
+        remaining: usize,
+    },
+}
+
+fn strip_tui_gutter(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let next = s
+            .trim_start_matches(['⎿', '■', '●', '•', '⏺', '│'])
+            .trim_start();
+        if next.len() == s.len() {
+            return s;
+        }
+        s = next;
+    }
+}
+
+impl ExampleBlock {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::None;
+    }
+
+    pub(crate) fn outside(&mut self, line: &str) -> bool {
+        let line = strip_tui_gutter(line);
+        match self {
+            Self::Markdown {
+                marker,
+                width,
+                remaining,
+            } => {
+                if line.len() >= *width && line.chars().all(|c| c == *marker) {
+                    *self = Self::None;
+                    return false;
+                }
+                if *remaining == 0 {
+                    *self = Self::None;
+                } else {
+                    *remaining -= 1;
+                    return false;
+                }
+            }
+            Self::Literal { end, remaining } => {
+                if line.contains(end.as_str()) {
+                    *self = Self::None;
+                    return false;
+                }
+                if *remaining == 0 {
+                    *self = Self::None;
+                } else {
+                    *remaining -= 1;
+                    return false;
+                }
+            }
+            Self::None => {}
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = if line.starts_with('`') { '`' } else { '~' };
+            let width = line.chars().take_while(|&c| c == marker).count();
+            *self = Self::Markdown {
+                marker,
+                width,
+                remaining: MAX_EXAMPLE_BLOCK_LINES,
+            };
+            return false;
+        }
+        // Rust raw strings, multiline TOML values and block comments can
+        // each contain a verbatim error frame on a line of its own.
+        if let Some(body) = line.strip_prefix("/*") {
+            return self.enter_literal(body, "*/");
+        }
+        if let Some((_, value)) = line.split_once('=') {
+            let value = value.trim_start();
+            for quote in ["\"\"\"", "'''"] {
+                if let Some(body) = value.strip_prefix(quote) {
+                    return self.enter_literal(body, quote);
+                }
+            }
+            if let Some(raw) = value.strip_prefix('r')
+                && let Some((hashes, body)) = raw.split_once('"')
+                && hashes.len() <= 255 && hashes.bytes().all(|ch| ch == b'#')
+            {
+                return self.enter_literal(body, &format!("\"{hashes}"));
+            }
+        }
+        true
+    }
+
+    fn enter_literal(&mut self, body: &str, end: &str) -> bool {
+        if !body.contains(end) {
+            *self = Self::Literal {
+                end: end.to_owned(),
+                remaining: MAX_EXAMPLE_BLOCK_LINES,
+            };
+        }
+        false
+    }
+}
+
+fn is_prompt_line(line: &str) -> bool {
+    let t = strip_right_sidebar(line);
+    t.starts_with('>') || t.starts_with('❯') || t.starts_with('›')
+}
+
+enum BlockCloser {
+    Fence { marker: char, width: usize },
+    Literal(String),
+}
+
+impl BlockCloser {
+    fn matches(&self, cand: &str) -> bool {
+        let c = strip_tui_gutter(cand);
+        match self {
+            Self::Fence { marker, width } => c.len() >= *width && c.chars().all(|ch| ch == *marker),
+            Self::Literal(end) => c.contains(end.as_str()),
+        }
+    }
+}
+
+/// Suppresses only bounded, balanced code/example blocks within a captured VT
+/// screen so an unmatched opening or closing fence (e.g. scrolled tool output)
+/// can never hide a subsequent real error or prompt line.
+fn lines_outside_examples(text: &str) -> Vec<&str> {
+    let raw: Vec<&str> = text.lines().collect();
+    let mut out = raw.clone();
+    let mut i = 0;
+    while i < raw.len() {
+        let stripped = strip_tui_gutter(raw[i]);
+        let closer: Option<BlockCloser> =
+            if stripped.starts_with("```") || stripped.starts_with("~~~") {
+                let marker = if stripped.starts_with('`') { '`' } else { '~' };
+                let width = stripped.chars().take_while(|&c| c == marker).count();
+                Some(BlockCloser::Fence { marker, width })
+            } else if let Some(body) = stripped.strip_prefix("/*") {
+                if body.contains("*/") {
+                    out[i] = "";
+                    None
+                } else {
+                    Some(BlockCloser::Literal("*/".to_owned()))
+                }
+            } else if let Some((_, value)) = stripped.split_once('=') {
+                let value = value.trim_start();
+                let mut found: Option<String> = None;
+                for quote in ["\"\"\"", "'''"] {
+                    if let Some(body) = value.strip_prefix(quote) {
+                        if body.contains(quote) {
+                            out[i] = "";
+                        } else {
+                            found = Some(quote.to_owned());
+                        }
+                        break;
+                    }
+                }
+                if found.is_none()
+                    && let Some(raw_str) = value.strip_prefix('r')
+                    && let Some((hashes, body)) = raw_str.split_once('"')
+                    && hashes.len() <= 255
+                    && hashes.bytes().all(|ch| ch == b'#')
+                {
+                    let end = format!("\"{hashes}");
+                    if body.contains(end.as_str()) {
+                        out[i] = "";
+                    } else {
+                        found = Some(end);
+                    }
+                }
+                found.map(BlockCloser::Literal)
+            } else {
+                None
+            };
+        if let Some(closer) = closer {
+            let search_end = (i + 1 + MAX_EXAMPLE_BLOCK_LINES).min(raw.len());
+            let mut close_idx = None;
+            for (j, cand) in raw.iter().enumerate().take(search_end).skip(i + 1) {
+                if is_prompt_line(cand) {
+                    break;
+                }
+                if closer.matches(cand) {
+                    close_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(end_idx) = close_idx {
+                for slot in &mut out[i..=end_idx] {
+                    *slot = "";
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn has_rust_raw_string_token(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'r'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes.get(i + 1).is_some_and(|&next| next == b'"' || next == b'#')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_error_prefixed_line(line: &str) -> bool {
+    let s = strip_tui_gutter(line);
+    if s.starts_with(['✕', '✖', '✗', '✘', '!', '⚠']) {
+        return true;
+    }
+    let trimmed = s.strip_prefix('[').unwrap_or(s);
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("api error:")
+        || lower.starts_with("safety error:")
+        || lower.starts_with("request failed:")
+        || lower.starts_with("blocked:")
+        || lower.starts_with("the prompt could not be submitted")
+}
+
+fn status_line(line: &str) -> bool {
+    let raw_trimmed = line.trim();
+    if raw_trimmed.is_empty() {
+        return false;
+    }
+    let clean = raw_trimmed
+        .trim_start_matches('⏺')
+        .trim_start_matches('•')
+        .trim_start();
+    if [
+        "-", "* ", "1.", "2.", "3.", "|", "#", ">", "+", "@@", "//", "/*", "pub ", "fn ", "let ",
+        "const ", "match =", "match_regex", "suggested_action", "id =", "\"", "'",
+    ]
+    .iter()
+    .any(|prefix| clean.starts_with(prefix))
+    {
+        return false;
+    }
+    if has_rust_raw_string_token(clean) {
+        return false;
+    }
+    if is_error_prefixed_line(raw_trimmed) {
+        return true;
+    }
+    !clean.contains('`')
+}
+
 /// Up to 6 meaningful lines above the prompt (status window).
 pub(crate) fn active_status_window(screen: &str) -> String {
-    let normalized = screen.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let Some(prompt_idx) = (0..lines.len()).rev().find(|&i| {
-        let t = strip_right_sidebar(lines[i]);
-        t.starts_with('>') || t.starts_with('❯') || t.starts_with('›')
-    }) else {
+    let lines = lines_outside_examples(screen);
+    let Some(prompt_idx) = (0..lines.len()).rev().find(|&i| is_prompt_line(lines[i])) else {
         return String::new();
     };
     if prompt_idx == 0 {
@@ -1456,20 +1748,7 @@ pub(crate) fn active_status_window(screen: &str) -> String {
             break;
         }
         let t = strip_right_sidebar(lines[i]);
-        if t.is_empty() {
-            continue;
-        }
-        let cleaned = t.trim_start_matches('⏺').trim_start_matches('•').trim();
-        if cleaned.starts_with("- ")
-            || cleaned.starts_with("* ")
-            || cleaned.starts_with("1.")
-            || cleaned.starts_with("2.")
-            || cleaned.starts_with("3.")
-            || cleaned.starts_with('|')
-            || cleaned.starts_with('#')
-            || cleaned.starts_with('>')
-            || cleaned.contains('`')
-        {
+        if !status_line(t) {
             continue;
         }
         window.insert(0, t);
@@ -1479,16 +1758,22 @@ pub(crate) fn active_status_window(screen: &str) -> String {
 
 /// Last 16 non-empty lines (modal / dialog window).
 pub(crate) fn modal_tail_window(screen: &str) -> String {
-    let normalized = screen.replace("\r\n", "\n");
-    let mut window: Vec<&str> = normalized
-        .split('\n')
-        .rev()
+    let mut lines: Vec<_> = screen.lines().map(str::trim)
+        .filter(|line| !line.is_empty()).rev().take(16).collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+/// Same tail boundary as the modal scan, with balanced code/example blocks suppressed.
+pub(crate) fn modal_error_window(screen: &str) -> String {
+    let filtered = lines_outside_examples(screen);
+    let lines: Vec<_> = filtered
+        .into_iter()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(16)
+        .filter(|line| !line.is_empty())
+        .map(|line| if status_line(line) { line } else { "" })
         .collect();
-    window.reverse();
-    window.join("\n")
+    lines[lines.len().saturating_sub(16)..].join("\n")
 }
 
 #[cfg(test)]
@@ -1540,15 +1825,16 @@ mod tests {
     }
 
     #[test]
-    fn unstuck_safety_gate_covers_full_screen_cooldown_and_exhaustion() -> TestResult {
+    fn unstuck_safety_gate_covers_status_window_cooldown_and_exhaustion() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut engine = engine_with(dir.path(), "absent.json", None)?;
         let transient = "stream disconnected\nError ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let window = format!("{transient}\n{}", GENERIC_TRUST_MODALS[0]);
-        let screen = format!("Safety policy violation\n{window}");
+        let window = format!("API Error: Safety policy violation\n{transient}\n{}", GENERIC_TRUST_MODALS[0]);
+        let screen = format!("old output\n{window}");
         let scan = Scan {
             window: &window,
-            screen: Some(&screen),
+            safety_window: &window,
+            trust_screen: Some(&screen),
             only_modal: false,
             allow_inject: true,
         };
@@ -1562,10 +1848,60 @@ mod tests {
         assert_eq!((exhausted.rule_id.as_str(), exhausted.action.as_str()), (CONTENT_SAFETY_RULE_ID, ACTION_NOTIFY));
         assert!(exhausted.exhausted && exhausted.payload.is_empty());
         assert!(engine.evaluate_screen("codex", scan, true, at(61)).is_none());
-        assert!(engine.safety_visible("codex", &screen));
-        let control = Scan { window: transient, screen: None, ..scan };
+        assert!(engine.safety_visible("codex", &window));
+        let control = Scan { window: transient, safety_window: transient, trust_screen: Some("Error: Prohibited Use"), ..scan };
         let hit = engine.evaluate_screen("codex", control, true, at(62)).ok_or("missing transient control")?;
         assert_eq!((hit.rule_id.as_str(), hit.action.as_str(), hit.attempt), ("transient-stream-drop-retry", ACTION_CONTINUE, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn safety_matches_only_error_lines_in_the_filtered_window() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let engine = engine_with(dir.path(), "absent.json", None)?;
+        for text in [
+            "Prohibited Use", "content safety filter",
+            "Error:\nProhibited Use", "Details: The prompt could not be submitted due to content safety",
+            "- Error: Prohibited Use", "+Error: content safety filter", "> Error: prohibited use",
+            r#"match = "The prompt could not be submitted due to content safety""#,
+            r#"{"message":"Error: prohibited use"}"#, "'Error: prohibited use'",
+            "match = \"\"\"\nError: prohibited use\n\"\"\"",
+            "let sample = r#\"\nError: prohibited use\n\"#;",
+            "/* example\nError: prohibited use\n*/",
+            "- Mentioned `Prohibited Use` in prose", "```\nError: Prohibited Use\n```",
+        ] {
+            assert!(!engine.safety_visible("fixture", text), "{text}");
+            assert!(!engine.safety_visible("fixture", &active_status_window(&format!("{text}\n❯ "))), "{text}");
+            assert!(!engine.safety_visible("fixture", &modal_error_window(text)), "{text}");
+        }
+        for line in [
+            "⚠ Prohibited Use",
+            "Request failed: Content safety filters",
+            "The prompt could not be submitted.",
+            " The prompt could not be submitted: sensitive words",
+            r#"⎿  API Error: 400 {"type":"error","error":{"message":"prohibited use"}}"#,
+            r#"✕ [API Error: {"error":{"message":"blocked by content safety filter"}}]"#,
+            "■ Error: Prohibited Use. Run `/clear`",
+        ] {
+            assert!(engine.safety_visible("fixture", line), "{line}");
+            let win = active_status_window(&format!("{line}\n❯ "));
+            assert!(engine.safety_visible("fixture", &win), "status window dropped {line:?} -> {win:?}");
+        }
+        // Unbalanced or gutter-prefixed fences in tool previews must never hide
+        // a real error line above the prompt.
+        let preview_screen = "⎿  ```bash\necho hi\n```\n✕ Prohibited Use\n❯ ";
+        assert!(engine.safety_visible("fixture", &active_status_window(preview_screen)));
+        let unclosed_fence = "```\nunclosed preview\n✕ Prohibited Use\n❯ ";
+        assert!(engine.safety_visible("fixture", &active_status_window(unclosed_fence)));
+        // Headless ExampleBlock must auto-bound unclosed literals.
+        let mut block = ExampleBlock::default();
+        assert!(!block.outside("/* unclosed"));
+        for _ in 0..=MAX_EXAMPLE_BLOCK_LINES {
+            let _ = block.outside("still comment");
+        }
+        assert!(block.outside("Error: Prohibited Use"));
+        assert!(harness_matches("/bin/AGY", "/usr/bin/Antigravity"));
+        assert!(harness_matches("ANTIGRAVITY", "agy"));
         Ok(())
     }
 

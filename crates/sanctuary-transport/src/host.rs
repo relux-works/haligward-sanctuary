@@ -10,7 +10,7 @@ use crate::{
     ControlClient, HostConfig, TransportError,
     pty::{NativeSession, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
-    seat_files::quarantine_runtime,
+    seat_files::{quarantine_runtime, unquarantine_runtime},
     startup_attachments::{self, LogStamp},
     tmux::TmuxBackend,
     unstuck::{self, Engine},
@@ -122,6 +122,8 @@ struct RunnerLink {
     epoch: u64,
     offset: i64,
     partial: Vec<u8>,
+    diagnostic_block: unstuck::ExampleBlock,
+    truncated_line: bool,
 }
 
 #[derive(Default)]
@@ -129,7 +131,9 @@ pub(crate) struct Inner {
     pub state: State,
     poisoned: bool,
     safety_poisoned: bool,
+    safety_seen_busy_since_quarantine: bool,
     quarantine_pending: bool,
+    unquarantine_pending: bool,
     waiters: HashMap<u64, Arc<Notify>>,
     wait_next: u64,
     wait_delivering: bool,
@@ -471,7 +475,7 @@ pub(crate) struct Host {
     unstuck: Mutex<Engine>,
     input_guard: Mutex<unstuck::InputGuardEngine>,
     startup_log: Mutex<StartupLog>,
-    host_log: Mutex<()>,
+    host_log: Arc<Mutex<()>>,
     ingress_mgr: tokio::sync::Mutex<Option<crate::ingress::IngressManager>>,
     quarantine_io: tokio::sync::Mutex<()>,
     self_token: Option<Zeroizing<String>>,
@@ -955,7 +959,14 @@ impl Host {
                 return Err(coded("host_unavailable"));
             };
             match store.write(&next) {
-                Ok(()) => inner.state = next,
+                Ok(()) => {
+                    if inner.safety_poisoned && next.input_state == Some(WireInputState::Busy)
+                        && next.input_state != inner.state.input_state
+                    {
+                        inner.safety_seen_busy_since_quarantine = true;
+                    }
+                    inner.state = next;
+                }
                 Err(
                     e @ (StoreError::StateWriteFailed(_)
                     | StoreError::StateSyncUnknown(_)
@@ -1125,7 +1136,7 @@ impl Host {
             unstuck: Mutex::new(unstuck),
             input_guard: Mutex::new(input_guard),
             startup_log: Mutex::new(startup_log),
-            host_log: Mutex::new(()),
+            host_log: Arc::new(Mutex::new(())),
             ingress_mgr: tokio::sync::Mutex::new(None),
             quarantine_io: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
@@ -1432,6 +1443,8 @@ impl Host {
             epoch,
             offset: resp.base_offset,
             partial: Vec::new(),
+            diagnostic_block: unstuck::ExampleBlock::default(),
+            truncated_line: false,
         });
         Ok(!resp.exited)
     }
@@ -1473,14 +1486,31 @@ impl Host {
                     ));
                 }
                 env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
-                let session = NativeSession::start(&StartSpec {
-                    command,
-                    env,
-                    workdir: self.cfg.workspace.clone(),
-                    rows: 40,
-                    cols: 120,
-                    scrollback_lines: scrollback,
-                })?;
+                let log_path = self.host_log_path();
+                let log_lock = self.host_log.clone();
+                let execution = self.cfg.execution.clone();
+                let on_stall = Arc::new(move |stalled: Duration, queued: usize| {
+                    let stalled_ms = stalled.as_millis();
+                    let _guard = lock(&log_lock);
+                    let _ = append_bounded_log(
+                        &log_path,
+                        &format!(
+                            "attach event=pty_write_stalled execution={execution} stalled_ms={stalled_ms} queued={queued}"
+                        ),
+                        MAX_HOST_LOG_BYTES,
+                    );
+                });
+                let session = NativeSession::start_with_stall_callback(
+                    &StartSpec {
+                        command,
+                        env,
+                        workdir: self.cfg.workspace.clone(),
+                        rows: 40,
+                        cols: 120,
+                        scrollback_lines: scrollback,
+                    },
+                    Some(on_stall),
+                )?;
                 let pid = session.pid();
                 let started_at = self.runner_started_at_for(pid).await;
                 self.commit(|_, s| {
@@ -1540,6 +1570,7 @@ impl Host {
             server.shutdown().await;
         }
         let _ = self.retry_quarantine().await;
+        let _ = self.retry_unquarantine().await;
         // Unlink host.sock while still holding host.lock, then release the
         // lock deterministically even if tasks still hold `Arc<Host>` clones.
         let _ = std::fs::remove_file(&self.cfg.host_socket);
@@ -1921,11 +1952,17 @@ impl Host {
             }));
         }
         for line in &lines {
-            if self.lock().safety_poisoned {
-                break;
+            if std::mem::take(&mut link.truncated_line) {
+                continue;
             }
-            if !runner_applied_receipt(&self.cfg.adapter, line) {
-                self.observe_headless_safety(&String::from_utf8_lossy(line)).await;
+            let text = String::from_utf8_lossy(line);
+            if text.trim_start().starts_with('{') || runner_applied_receipt(&self.cfg.adapter, line) {
+                link.diagnostic_block.reset();
+            }
+            if link.diagnostic_block.outside(&text) && !self.lock().safety_poisoned
+                && !runner_applied_receipt(&self.cfg.adapter, line)
+            {
+                self.observe_headless_safety(&text).await;
             }
         }
         // Plain runner diagnostics may be flushed without a newline. Wait
@@ -1937,16 +1974,36 @@ impl Host {
         } else {
             !partial.starts_with(b"{") && !partial.starts_with(b"applied\t")
         };
-        if diagnostic {
-            self.observe_headless_safety(&String::from_utf8_lossy(partial)).await;
+        if diagnostic && !link.truncated_line && !partial.is_empty() {
+            let text = String::from_utf8_lossy(partial);
+            // A partial line may be sampled more than once before its newline.
+            let mut block = link.diagnostic_block.clone();
+            if block.outside(&text) {
+                self.observe_headless_safety(&text).await;
+            }
         }
         if finished || link.partial.len() > RUNNER_PARTIAL_CAP {
+            link.truncated_line = !finished;
             link.partial.clear();
         }
         lines
     }
 
     async fn observe_headless_safety(&self, text: &str) {
+        // A structured runner error supplies its own error prefix. Only the
+        // diagnostic field is eligible, never arbitrary JSON or echoed input.
+        let diagnostic;
+        let text = if text.trim_start().starts_with('{') {
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else { return };
+            if frame.get("kind").is_some_and(|kind| kind != "error") {
+                return;
+            }
+            let Some(message) = frame.get("error").and_then(|value| value.as_str()) else { return };
+            diagnostic = format!("Error: {}", message.lines().next().unwrap_or_default());
+            &diagnostic
+        } else {
+            text
+        };
         let (found, retry_only) = {
             let mut inner = self.lock();
             if text.is_empty() {
@@ -1963,13 +2020,15 @@ impl Host {
             } else {
                 let scan = unstuck::Scan {
                     window: text,
-                    screen: Some(text),
+                    safety_window: text,
+                    trust_screen: None,
                     only_modal: false,
                     allow_inject: false,
                 };
                 let found = engine.evaluate_screen(&harness, scan, true, Instant::now())
                     .filter(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID);
                 inner.safety_poisoned = true;
+                inner.unquarantine_pending = false;
                 inner.quarantine_pending = true;
                 let retry_only = found.is_none();
                 (found, retry_only)
@@ -2183,7 +2242,7 @@ impl Host {
         let stale: HashSet<String> = {
             let inner = self.lock();
             let engine = lock(&self.unstuck);
-            let notify_only = engine.safety_visible(&harness, screen)
+            let notify_only = engine.safety_visible(&harness, &window)
                 || engine.trust_visible(&harness, screen);
             items
                 .iter()
@@ -3500,6 +3559,9 @@ impl Host {
                         }
                     }
                     Osc7501State::Working => {
+                        if inner.safety_poisoned {
+                            inner.safety_seen_busy_since_quarantine = true;
+                        }
                         inner.program_status = Some(report);
                         inner.program_status_from_child = true;
                         inner.program_status_at = Some(now);
@@ -3665,6 +3727,7 @@ impl Host {
     pub(crate) async fn tick(self: &Arc<Self>) {
         self.refresh_startup_attachments();
         let _ = self.retry_quarantine().await;
+        let _ = self.retry_unquarantine().await;
         if self.lock().state.frozen || self.is_shutting_down() {
             return;
         }
@@ -3729,7 +3792,7 @@ impl Host {
                         Ok(())
                     });
                 }
-                if features(&self.snapshot()).auto_unstuck {
+                if features(&self.snapshot()).auto_unstuck || self.lock().safety_poisoned {
                     self.osc_gated_unstuck(&interactive, osc_state, counters, output_seq).await;
                 }
             } else {
@@ -3774,7 +3837,7 @@ impl Host {
                         Ok(true)
                     })
                     .unwrap_or(false);
-                if run_heuristics && features(&self.snapshot()).auto_unstuck {
+                if run_heuristics && (features(&self.snapshot()).auto_unstuck || self.lock().safety_poisoned) {
                     // HS-WAKE-009: inject only into a modal or an empty prompt
                     // that is unchanged since the previous tick; raw text with
                     // no prompt marker (`no_prompt_found`) is notify-only.
@@ -3782,7 +3845,7 @@ impl Host {
                         "modal_menu" | "input_empty" => screen_stable,
                         _ => false,
                     };
-                    self.run_unstuck(&interactive, &screen, reason, allow_inject, counters).await;
+                    self.run_unstuck(&interactive, &screen, reason, allow_inject, screen_stable, counters).await;
                 }
             }
         }
@@ -4009,11 +4072,11 @@ impl Host {
     fn notify_rule_visible(&self, screen: &str, reason: &str) -> bool {
         let harness = self.harness();
         let engine = lock(&self.unstuck);
-        engine.safety_visible(&harness, screen)
-            || unstuck_window(screen, reason).is_some_and(|(text, only_modal)| {
-                engine.has_matching_notify_rule(&harness, &text, only_modal)
-                    || engine.trust_visible(&harness, screen)
-            })
+        unstuck_window(screen, reason).is_some_and(|(text, only_modal)| {
+            engine.safety_visible(&harness, &text)
+                || engine.has_matching_notify_rule(&harness, &text, only_modal)
+                || engine.trust_visible(&harness, screen)
+        })
     }
 
     /// Records `screen` as the latest supervision capture and reports whether
@@ -4085,11 +4148,57 @@ impl Host {
             self.lock().last_unstuck = None;
             return;
         };
-        let screen = self.capture(interactive).await;
+        let screen = match interactive {
+            Interactive::Native(session) => session.capture_screen(),
+            Interactive::Tmux(tmux) => match tmux.capture_screen().await {
+                Ok(screen) => screen,
+                Err(_) => return,
+            },
+        };
         let stable = self.note_unstuck_screen(&screen, output_seq, counters);
         let (_, reason) = unstuck::is_input_ready(&screen);
         let allow_inject = osc_allow_inject(state, reason, stable);
-        self.run_unstuck(interactive, &screen, reason, allow_inject, counters).await;
+        self.run_unstuck(interactive, &screen, reason, allow_inject, stable, counters).await;
+    }
+
+    fn revoke_if_healthy(
+        &self,
+        harness: &str,
+        window: &str,
+        reason: &str,
+        screen_stable: bool,
+        counters: UnstuckCounters,
+    ) -> bool {
+        let mut inner = self.lock();
+        if !inner.safety_poisoned
+            || !inner.safety_seen_busy_since_quarantine
+            || !screen_stable
+            || reason != "input_empty"
+            || !inner.unstuck_admitted(counters)
+        {
+            return false;
+        }
+        let completed = if inner.program_status_from_child {
+            inner.program_status.as_ref().is_some_and(|p| matches!(
+                p.state, sanctuary_wire::Osc7501State::Idle | sanctuary_wire::Osc7501State::Done
+            ))
+        } else {
+            inner.state.input_state == Some(WireInputState::Idle)
+        };
+        if !completed {
+            return false;
+        }
+        let mut engine = lock(&self.unstuck);
+        if engine.safety_visible(harness, window) {
+            inner.safety_seen_busy_since_quarantine = false;
+            return false;
+        }
+        inner.safety_poisoned = false;
+        inner.safety_seen_busy_since_quarantine = false;
+        inner.quarantine_pending = false;
+        inner.unquarantine_pending = true;
+        engine.reset_safety_retries();
+        true
     }
 
     /// Evaluates the unstuck rules for `screen` classified as `reason`.
@@ -4105,39 +4214,55 @@ impl Host {
         screen: &str,
         reason: &str,
         allow_inject: bool,
+        screen_stable: bool,
         counters: UnstuckCounters,
     ) {
-        if !matches!(reason, "input_empty" | "modal_menu" | "no_prompt_found") {
-            return;
-        }
         let window = unstuck_window(screen, reason);
         let (text, only_modal) = window.as_ref().map_or(("", true), |(text, modal)| (text.as_str(), *modal));
         let harness = self.harness();
+        let modal_error;
+        let safety_window = if reason == "input_empty" {
+            text
+        } else {
+            modal_error = unstuck::modal_error_window(screen);
+            &modal_error
+        };
+        if self.revoke_if_healthy(&harness, safety_window, reason, screen_stable, counters) {
+            let _ = self.retry_unquarantine().await;
+        }
+        if window.is_none() {
+            return;
+        }
         let (found, notify_visible, effective_allow_inject) = {
             // Lock order: host state, then engine (as in `flush_interactive`).
             let mut inner = self.lock();
-            if !inner.unstuck_admitted(counters) {
+            if !inner.unstuck_admitted(counters) || !features(&inner.state).auto_unstuck {
                 return;
             }
-            let effective_allow_inject =
-                allow_inject && self.pty_delivery_allowed(&inner, Instant::now());
+            let mut engine = lock(&self.unstuck);
+            let safety_visible = engine.safety_visible(&harness, safety_window);
+            let done = inner.program_status.as_ref()
+                .is_some_and(|p| p.state == sanctuary_wire::Osc7501State::Done);
+            let effective_allow_inject = allow_inject && !safety_visible
+                && self.pty_delivery_allowed(&inner, Instant::now());
             let scan = unstuck::Scan {
                 window: text,
-                screen: Some(screen),
+                safety_window: if screen_stable && !done { safety_window } else { "" },
+                trust_screen: Some(screen),
                 only_modal,
                 allow_inject: effective_allow_inject && !inner.safety_poisoned,
             };
-            let mut engine = lock(&self.unstuck);
-            if window.is_none() && !engine.safety_visible(&harness, screen) {
-                return;
-            }
             let found = engine.evaluate_screen(&harness, scan, true, Instant::now());
             let visible = found.is_none()
-                && (engine.has_matching_notify_rule(&harness, text, only_modal)
-                    || engine.trust_visible(&harness, screen)
-                    || engine.safety_visible(&harness, screen));
+                && (safety_visible || engine.has_matching_notify_rule(&harness, text, only_modal)
+                    || engine.trust_visible(&harness, screen));
+            if safety_visible && inner.safety_poisoned {
+                inner.safety_seen_busy_since_quarantine = false;
+            }
             if found.as_ref().is_some_and(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID) {
                 inner.safety_poisoned = true;
+                inner.safety_seen_busy_since_quarantine = false;
+                inner.unquarantine_pending = false;
                 inner.quarantine_pending = true;
             }
             (found, visible, effective_allow_inject)
@@ -4227,6 +4352,24 @@ impl Host {
         Ok(())
     }
 
+    async fn retry_unquarantine(&self) -> Result<(), String> {
+        if !self.lock().unquarantine_pending {
+            return Ok(());
+        }
+        let _io = self.quarantine_io.lock().await;
+        if !self.lock().unquarantine_pending {
+            return Ok(());
+        }
+        let seat_dir = self.cfg.seat_dir().to_path_buf();
+        let execution = self.cfg.execution.clone();
+        tokio::task::spawn_blocking(move || unquarantine_runtime(&seat_dir, &execution))
+            .await
+            .map_err(|error| error.to_string())??;
+        self.lock().unquarantine_pending = false;
+        self.append_host_log(&format!("unstuck event=safety_quarantine_revoked execution={}", self.cfg.execution));
+        Ok(())
+    }
+
     fn report_unstuck(&self, m: unstuck::EngineMatch, quarantine_error: Option<&str>) {
         let event = UnstuckEvent {
             rule_id: m.rule_id.clone(),
@@ -4282,14 +4425,35 @@ impl Host {
     }
 
     fn harness(&self) -> String {
-        self.cfg
-            .cmd
-            .as_deref()
-            .and_then(|c| c.split_whitespace().next())
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        command_harness(self.cfg.cmd.as_deref().unwrap_or_default())
     }
+}
+
+fn command_harness(cmd: &str) -> String {
+    let mut args = shlex::Shlex::new(cmd).peekable();
+    let Some(binary) = args.next() else { return String::new() };
+    let basename = std::path::Path::new(&binary).file_name()
+        .and_then(|name| name.to_str()).unwrap_or_default();
+    if matches!(basename, "haligward" | "archon" | "curator") {
+        while let Some(arg) = args.next() {
+            if arg == "run" {
+                if let Some(name) = args.find(|arg| !arg.is_empty() && !arg.starts_with('-')) {
+                    return name;
+                }
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            let switch = matches!(arg.as_str(), "--verbose" | "-v" | "--quiet" | "-q" | "--debug");
+            if arg == "--home" || (!switch && !arg.contains('=')
+                && args.peek().is_some_and(|next| next != "run" && !next.starts_with('-')))
+            {
+                args.next();
+            }
+        }
+    }
+    basename.to_owned()
 }
 
 const RUNNER_PARTIAL_CAP: usize = 64 * 1024;
@@ -4843,6 +5007,21 @@ mod tests {
 
     const UPDATE_MODAL: &str = "Update available\r\n\r\n1. Update now\r\n2. Skip\r\n\r\nEnter to confirm\r\n";
 
+    #[test]
+    fn command_harness_uses_the_launcher_subcommand() {
+        for (cmd, harness) in [
+            ("haligward run antigravity", "antigravity"),
+            (r#""/path with spaces/archon" --home="a b" run 'claude'"#, "claude"),
+            ("curator --home run --verbose run codex", "codex"),
+            ("haligward --home 'a b' status run codex", "haligward"),
+            ("haligward run", "haligward"),
+            ("haligward --verbose status run codex", "haligward"),
+            ("'/path with spaces/direct' run codex", "direct"),
+        ] {
+            assert_eq!(command_harness(cmd), harness, "{cmd}");
+        }
+    }
+
     #[tokio::test]
     async fn safety_latch_disables_injecting_rules_after_the_cue_disappears() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -4861,12 +5040,15 @@ mod tests {
             })?;
         }
         host.enqueue_unstuck_interactive("previous", "queued", counters)?;
-        host.run_unstuck(&interactive, "Safety policy violation\n❯ ", "input_empty", true, counters).await;
+        let error = "Error: Safety policy violation\n❯ ";
+        host.run_unstuck(&interactive, error, "input_empty", true, false, counters).await;
+        assert!(!host.lock().safety_poisoned);
+        host.run_unstuck(&interactive, error, "input_empty", true, true, counters).await;
         assert!(host.lock().safety_poisoned);
         assert!(host.claim_for_wait().is_none());
         assert!(!host.flush_interactive().await?);
         for screen in ["late-keys\n❯ ", "late-text\n❯ ", delayed] {
-            host.run_unstuck(&interactive, screen, "input_empty", true, counters).await;
+            host.run_unstuck(&interactive, screen, "input_empty", true, true, counters).await;
         }
         assert_eq!(host.snapshot().unstuck_events.len(), 1);
         assert!(typed(&log).await?.is_empty());
@@ -4875,6 +5057,27 @@ mod tests {
             let hit = engine.evaluate("codex", text, false, true, Instant::now()).ok_or("missing positive control")?;
             assert_eq!(hit.action, action);
         }
+        // Failed retry turn (Busy -> Idle ending with safety error still visible)
+        // must stay poisoned AND clear seen_busy so scrolling the error off screen
+        // cannot falsely revoke quarantine.
+        set_state(&host, |s| s.input_state = Some(WireInputState::Busy))?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        host.run_unstuck(&interactive, error, "input_empty", true, true, counters).await;
+        assert!(host.lock().safety_poisoned, "error still visible");
+        host.run_unstuck(&interactive, "Completed\n❯ ", "input_empty", true, true, counters).await;
+        assert!(host.lock().safety_poisoned, "no new turn ran after failed retry");
+        // Unstable or non-empty-prompt captures (draft/empty_pane) must never revoke.
+        set_state(&host, |s| s.input_state = Some(WireInputState::Busy))?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        host.run_unstuck(&interactive, "Completed\n❯ ", "user_typing_multiline", true, true, counters).await;
+        assert!(host.lock().safety_poisoned, "user_typing must not revoke");
+        host.run_unstuck(&interactive, "Completed\n❯ ", "empty_pane", true, true, counters).await;
+        assert!(host.lock().safety_poisoned, "empty_pane must not revoke");
+        host.run_unstuck(&interactive, "Completed\n❯ ", "input_empty", true, false, counters).await;
+        assert!(host.lock().safety_poisoned, "unstable screen must not revoke");
+        // Clean stable empty-prompt completion after a real Busy -> Idle turn revokes quarantine.
+        host.run_unstuck(&interactive, "Completed\n❯ ", "input_empty", true, true, counters).await;
+        assert!(!host.lock().safety_poisoned, "clean turn completed");
         host.close().await;
         Ok(())
     }
@@ -4916,7 +5119,7 @@ mod tests {
         for (name, mv) in moves {
             let sampled = counters();
             mv(&host);
-            host.run_unstuck(&interactive, &screen, "modal_menu", true, sampled).await;
+            host.run_unstuck(&interactive, &screen, "modal_menu", true, true, sampled).await;
             assert!(typed(&log).await?.is_empty(), "{name}: stale observation typed");
             assert!(host.snapshot().unstuck_events.is_empty(), "{name}: stale observation charged");
         }
@@ -4929,7 +5132,7 @@ mod tests {
         ];
         for (name, guard) in guards {
             set_state(&host, |s| guard(s, true))?;
-            host.run_unstuck(&interactive, &screen, "modal_menu", true, counters()).await;
+            host.run_unstuck(&interactive, &screen, "modal_menu", true, true, counters()).await;
             assert!(typed(&log).await?.is_empty(), "{name}: typed while guarded");
             assert!(host.snapshot().unstuck_events.is_empty(), "{name}: charged while guarded");
             set_state(&host, |s| guard(s, false))?;
@@ -4937,7 +5140,7 @@ mod tests {
         // Positive control (simulate attach-input cooldown elapsed after the
         // earlier `on_attach_input` staleness check).
         host.lock().last_attach_input_at = None;
-        host.run_unstuck(&interactive, &screen, "modal_menu", true, counters()).await;
+        host.run_unstuck(&interactive, &screen, "modal_menu", true, true, counters()).await;
         assert_eq!(typed(&log).await?, b"2\r", "positive control");
         let events = host.snapshot().unstuck_events;
         let e = events.first().ok_or("no positive-control event")?;

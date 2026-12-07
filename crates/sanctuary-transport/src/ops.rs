@@ -2,7 +2,7 @@
 //! supervise daemon and `runtime-provider/v1` delegation.
 
 use crate::{
-    ControlClient, DoctorOptions, TransportError, UpOptions, UpSeatResult,
+    ControlClient, DoctorOptions, QuarantineSkipped, TransportError, UpOptions, UpSeatResult,
     ipc::{SocketProbe, probe_socket},
     seat_files::{clear_resume, load_runtime, read_seat_file, require_json_object},
     startup_attachments,
@@ -672,6 +672,10 @@ pub fn shell_join(argv: &[String]) -> String {
 /// normalized LaunchSpec. `runtime` must already be checked with
 /// [`RuntimeSnapshot::validate_for`].
 pub fn build_haligward_run_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnapshot>) -> Vec<String> {
+    haligward_args_with_resume(spec, sanctuary_wire::resume_args(spec, runtime))
+}
+
+fn haligward_args_with_resume(spec: &LaunchSpec, resume: Vec<String>) -> Vec<String> {
     let mut args = vec!["run".to_owned(), spec.harness.clone()];
     for (flag, value) in [
         ("--profile", &spec.environment),
@@ -687,7 +691,7 @@ pub fn build_haligward_run_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnaps
     if !spec.permissions.is_empty() {
         args.extend(["--permissions".to_owned(), spec.permissions.clone()]);
     }
-    args.extend(sanctuary_wire::resume_args(spec, runtime));
+    args.extend(resume);
     args.push("--no-save".to_owned());
     if !spec.extra_args.is_empty() {
         args.push("--".to_owned());
@@ -811,6 +815,7 @@ pub fn tmux_shell_command(cwd: &str, harness: &[String]) -> String {
 /// (headless).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpLaunch {
+    pub quarantine_skipped: Option<QuarantineSkipped>,
     pub mode: String,
     pub backend: String,
     pub sanctuary_args: Vec<String>,
@@ -856,7 +861,16 @@ pub fn build_up_launch(
     plan_env: &[String],
 ) -> UpLaunch {
     let home = home.display().to_string();
-    let run_args = build_haligward_run_args(spec, runtime);
+    let resume = sanctuary_wire::resume_args(spec, runtime);
+    let quarantine_skipped = runtime.filter(|rt| {
+        rt.is_quarantined() && resume.is_empty()
+            && !spec.resume.trim().is_empty() && !spec.resume.trim().eq_ignore_ascii_case("new")
+    }).map(|rt| QuarantineSkipped {
+        conversation_id: rt.quarantined_conversation_id.clone(),
+        reason: rt.quarantined_reason.clone(),
+        quarantined_at: rt.quarantined_at.clone(),
+    });
+    let run_args = haligward_args_with_resume(spec, resume);
     let mut harness_argv = vec![haligward_bin.to_owned()];
     harness_argv.extend(run_args.iter().cloned());
     let seat = spec.seat.as_str();
@@ -917,6 +931,7 @@ pub fn build_up_launch(
         "native".to_owned()
     };
     UpLaunch {
+        quarantine_skipped,
         mode: mode.to_owned(),
         backend,
         sanctuary_args: args,
@@ -955,6 +970,7 @@ fn result(seat: &str, action: &str, ok: bool, code: &str, message: impl Into<Str
 }
 
 fn with_launch(mut r: UpSeatResult, launch: &UpLaunch) -> UpSeatResult {
+    r.quarantine_skipped = launch.quarantine_skipped.clone();
     r.mode = launch.mode.clone();
     r.sanctuary_args = launch.sanctuary_args.clone();
     r.haligward_args = launch.haligward_args.clone();

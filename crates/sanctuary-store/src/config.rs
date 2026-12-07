@@ -31,7 +31,7 @@ pub fn default_features_for_access(access: WireAccessMode) -> Features {
         external_goals: external,
         interactive_backend: Some(WireInteractiveBackend::Native),
         interactive_scrollback_lines: 50_000,
-        interactive_scroll_mode: Some(WireScrollMode::Native),
+        interactive_scroll_mode: Some(WireScrollMode::Passthrough),
         interactive_detach_key: "ctrl-] d".to_owned(),
         interactive_delivery: Some(WireInteractiveDelivery::Auto),
     }
@@ -52,7 +52,7 @@ fn normalize_config(mut config: GlobalConfig) -> Result<GlobalConfig, StoreError
         .get_or_insert(WireInteractiveBackend::Native);
     features
         .interactive_scroll_mode
-        .get_or_insert(WireScrollMode::Native);
+        .get_or_insert(WireScrollMode::Passthrough);
     features
         .interactive_delivery
         .get_or_insert(WireInteractiveDelivery::Auto);
@@ -187,7 +187,7 @@ pub fn load_global_config(home_dir: impl AsRef<Path>) -> Result<GlobalConfig, St
     }
     for (key, fallback) in [
         ("interactive_backend", "native"),
-        ("interactive_scroll_mode", "native"),
+        ("interactive_scroll_mode", "passthrough"),
         ("interactive_delivery", "auto"),
     ] {
         if let Some(value) = supplied.get_mut("features").and_then(|f| f.get_mut(key))

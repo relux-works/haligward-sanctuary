@@ -235,8 +235,9 @@ pub(crate) fn clear_resume(dir: &Path, seat: &str) -> Result<(), String> {
     })
 }
 
+const SAFETY_QUARANTINE_REASON: &str = "content_safety_poisoned";
+
 pub(crate) fn quarantine_runtime(dir: &Path, seat: &str) -> Result<(), String> {
-    const REASON: &str = "content_safety_poisoned";
     if !valid_seat_name(seat) {
         return Err("invalid_seat_name".into());
     }
@@ -247,7 +248,7 @@ pub(crate) fn quarantine_runtime(dir: &Path, seat: &str) -> Result<(), String> {
             ..RuntimeSnapshot::default()
         });
         if snapshot.last_conversation_id.is_empty()
-            && snapshot.quarantined_reason == REASON
+            && snapshot.quarantined_reason == SAFETY_QUARANTINE_REASON
             && !snapshot.quarantined_at.is_empty()
         {
             return None;
@@ -256,8 +257,21 @@ pub(crate) fn quarantine_runtime(dir: &Path, seat: &str) -> Result<(), String> {
             snapshot.quarantined_conversation_id =
                 std::mem::take(&mut snapshot.last_conversation_id);
         }
-        snapshot.quarantined_reason = REASON.into();
+        snapshot.quarantined_reason = SAFETY_QUARANTINE_REASON.into();
         snapshot.quarantined_at = now_rfc3339();
+        Some(snapshot)
+    })
+}
+
+pub(crate) fn unquarantine_runtime(dir: &Path, seat: &str) -> Result<(), String> {
+    update_runtime(dir, seat, |snapshot| {
+        let mut snapshot = snapshot.filter(|s| s.quarantined_reason == SAFETY_QUARANTINE_REASON)?;
+        let previous = std::mem::take(&mut snapshot.quarantined_conversation_id);
+        if snapshot.last_conversation_id.is_empty() {
+            snapshot.last_conversation_id = previous;
+        }
+        snapshot.quarantined_reason.clear();
+        snapshot.quarantined_at.clear();
         Some(snapshot)
     })
 }
@@ -301,6 +315,41 @@ mod tests {
         quarantine_runtime(dir.path(), SEAT)?;
         assert_eq!(load_runtime(dir.path(), SEAT)?.as_ref(), Some(&next));
         assert_eq!(std::fs::metadata(path)?.ino(), metadata.ino());
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_restores_the_id_unless_a_new_one_was_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        for current in ["", "newer"] {
+            let mut rt = snapshot();
+            rt.last_conversation_id = current.into();
+            rt.quarantined_conversation_id = "previous".into();
+            rt.quarantined_reason = SAFETY_QUARANTINE_REASON.into();
+            rt.quarantined_at = "2026-01-01T00:00:00Z".into();
+            std::fs::write(dir.path().join(RUNTIME_FILE), serde_json::to_vec(&rt)?)?;
+            unquarantine_runtime(dir.path(), SEAT)?;
+            let expected = if current.is_empty() { snapshot() } else {
+                RuntimeSnapshot { last_conversation_id: current.into(), ..snapshot() }
+            };
+            assert_eq!(load_runtime(dir.path(), SEAT)?, Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_leaves_absent_and_unrelated_runtime_untouched() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(RUNTIME_FILE);
+        unquarantine_runtime(dir.path(), SEAT)?;
+        assert!(!path.exists());
+        for reason in ["", "other"] {
+            let rt = RuntimeSnapshot { quarantined_reason: reason.into(), ..snapshot() };
+            let bytes = serde_json::to_vec(&rt)?;
+            std::fs::write(&path, &bytes)?;
+            unquarantine_runtime(dir.path(), SEAT)?;
+            assert_eq!(std::fs::read(&path)?, bytes);
+        }
         Ok(())
     }
 

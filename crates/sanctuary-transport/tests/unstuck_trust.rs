@@ -44,12 +44,17 @@ fn unstuck_content_safety_takes_precedence_and_refuses_all_overrides() -> TestRe
         .find(|rule| rule.id == SAFETY_RULE).ok_or("missing content-safety rule")?;
     assert_eq!((rule.harness.as_str(), rule.cooldown_ms, rule.max_retries), ("*", 30_000, 1));
     assert!(rule.notify_supervisor && rule.match_when_modal);
+    // CONF-003 #7: bare "The prompt could not be submitted" banner MUST take
+    // precedence over transient-stream-drop-retry even without a prefix glyph.
+    let bare_banner = format!("{STREAM_ERROR}\nThe prompt could not be submitted.");
+    let m = test_unstuck_text(Some(&path), "claude", &bare_banner)?.ok_or("no bare safety banner match")?;
+    assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), (SAFETY_RULE, NOTIFY, ""));
     for cue in [
         "The prompt could not be submitted", "Prohibited Use", "Content safety filter",
         "Prompt contains sensitive words", "Blocked by an automated safety filter",
         "Safety policy violation",
     ] {
-        let text = format!("{STREAM_ERROR}\n{CLAUDE_TRUST_TEXT}\n{cue}");
+        let text = format!("{STREAM_ERROR}\n{CLAUDE_TRUST_TEXT}\n✕ {cue}");
         let m = test_unstuck_text(Some(&path), "claude", &text)?.ok_or("no safety match")?;
         assert_eq!((m.rule_id.as_str(), m.action.as_str(), m.payload.as_str()), (SAFETY_RULE, NOTIFY, ""));
     }
@@ -77,12 +82,12 @@ fn unstuck_content_safety_takes_precedence_and_refuses_all_overrides() -> TestRe
         id: "additional-notice".into(), harness: "fixture".into(),
         match_regex: "Additional policy cue".into(), ..rule
     })?;
-    for (cue, expected) in [("Additional policy cue", "additional-notice"), ("Safety policy violation", SAFETY_RULE)] {
+    for (cue, expected) in [("Additional policy cue", "additional-notice"), ("Error: Safety policy violation", SAFETY_RULE)] {
         let m = test_unstuck_text(Some(&path), "fixture", cue)?
             .ok_or("missing configured safety rule")?;
         assert_eq!(m.rule_id, expected);
     }
-    let m = test_unstuck_text(Some(&path), "other", &format!("{STREAM_ERROR}\nSafety policy violation"))?
+    let m = test_unstuck_text(Some(&path), "other", &format!("{STREAM_ERROR}\nBlocked: Safety policy violation"))?
         .ok_or("missing built-in safety rule")?;
     assert_eq!(m.rule_id, SAFETY_RULE);
     let m = test_unstuck_text(Some(&path), "other", &format!("{STREAM_ERROR}\nAdditional policy cue"))?
@@ -94,7 +99,7 @@ fn unstuck_content_safety_takes_precedence_and_refuses_all_overrides() -> TestRe
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unstuck_content_safety_quarantines_and_notifies_without_retrying() -> TestResult {
     use sanctuary_wire::{RuntimeSnapshot, SEAT_RUNTIME_VERSION};
-    let screen = format!("Safety policy violation\r\n{STREAM_ERROR}\r\n\u{276f} \r\n");
+    let screen = format!("Safety Error: Safety policy violation\r\n{STREAM_ERROR}\r\n\u{276f} \r\n");
     for kind in ["recorded", "absent", "corrupt", "symlink", "quarantined"] {
         let child = spawn_child("fixture", &screen, "", None, Phase::Static, |cfg| {
             std::fs::create_dir_all(&cfg.state_dir)?;
@@ -195,6 +200,86 @@ async fn unstuck_content_safety_quarantines_and_notifies_without_retrying() -> T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safety_quarantine_requires_a_quiet_error_and_skips_osc_done() -> TestResult {
+    const BANNER: &str = "The prompt could not be submitted due to content safety filters";
+    let prose = "A guide to Prohibited Use and the content safety filter\r\n\
+        - The prompt could not be submitted due to content safety\r\n\
+        match = \"Error: Prohibited Use\"\r\n\
+        +Error: content safety filter\r\n\
+        let message = \"The prompt could not be submitted\";";
+    let done = format!("{OSC_DONE}{BANNER}\r\n❯ ");
+    for (name, initial, phase) in [
+        ("quoted", prose, Phase::Static),
+        ("done", done.as_str(), Phase::Static),
+        ("redrawing", BANNER, Phase::Redraw),
+    ] {
+        let control = format!("{OSC_IDLE}{BANNER}\r\n❯ ");
+        let child = spawn_child("fixture", initial, &control, None, phase, |_| Ok(())).await?;
+        ticks().await;
+        assert_untouched(&child, name).await?;
+        assert!(!child.host.cfg.seat_dir.join("runtime.json").exists(), "{name}");
+        std::fs::write(&child.clear_flag, b"")?;
+        wait_attempt(&child, SAFETY_RULE, 1, name).await?;
+        let rt: sanctuary_wire::RuntimeSnapshot = serde_json::from_slice(
+            &std::fs::read(child.host.cfg.seat_dir.join("runtime.json"))?,
+        )?;
+        assert!(rt.is_quarantined());
+        stop(child.host).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn healthy_turn_revokes_quarantine_and_restores_resume() -> TestResult {
+    use sanctuary_wire::{RuntimeSnapshot, SEAT_RUNTIME_VERSION};
+    let screen = "✕ Prohibited Use\r\n❯ ";
+    let recovery = format!("{OSC_WORKING}{OSC_DONE}Completed\r\n❯ ");
+    let child = spawn_child("fixture", screen, &recovery, None, Phase::Static, |cfg| {
+        std::fs::create_dir_all(&cfg.seat_dir)?;
+        std::fs::set_permissions(&cfg.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+        let rt = RuntimeSnapshot {
+            version: SEAT_RUNTIME_VERSION.into(), seat: cfg.execution.clone(),
+            last_conversation_id: "saved".into(), ..RuntimeSnapshot::default()
+        };
+        std::fs::write(cfg.seat_dir.join("runtime.json"), serde_json::to_vec(&rt)?)?;
+        Ok(())
+    }).await?;
+    let path = child.host.cfg.seat_dir.join("runtime.json");
+    wait_attempt(&child, SAFETY_RULE, 1, "quarantine").await?;
+    let rt: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert!(rt.last_conversation_id.is_empty());
+    assert_eq!(rt.quarantined_conversation_id, "saved");
+    std::fs::write(&child.clear_flag, b"")?;
+    let event = format!("unstuck event=safety_quarantine_revoked execution={}", child.host.cfg.execution);
+    let log = child.host.cfg.state_dir.join("host.log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log).unwrap_or_default().contains(&event) {
+        assert!(Instant::now() < deadline, "missing revocation in host.log");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rt: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert!(!rt.is_quarantined());
+    assert_eq!(rt.last_conversation_id, "saved");
+    stop(child.host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launcher_run_selects_the_aliased_harness_rule() -> TestResult {
+    let rules = rules_json(vec![serde_json::json!({
+        "id": "harness-notice", "harness": "agy", "match": "fixture ready", "action": NOTIFY,
+    })]);
+    let child = spawn_child("haligward", "fixture ready\r\n❯ ", "", Some(&rules), Phase::Static, |cfg| {
+        let binary = cfg.cmd.as_deref().ok_or("missing command")?;
+        cfg.cmd = Some(format!("'{binary}' --home 'fixture home' run \"antigravity\""));
+        Ok(())
+    }).await?;
+    wait_attempt(&child, "harness-notice", 1, "launcher").await?;
+    stop(child.host).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn headless_runner_safety_quarantines_the_seat_and_never_writes_input() -> TestResult {
     use sanctuary_wire::{RunnerPlan, RuntimeSnapshot, SEAT_RUNTIME_VERSION};
     let home = tmp_home()?;
@@ -219,7 +304,7 @@ async fn headless_runner_safety_quarantines_the_seat_and_never_writes_input() ->
         binary: "/bin/sh".into(),
         args: vec![
             "-c".into(),
-            format!("printf '%s\n' '{STREAM_ERROR}'; while [ ! -f \"$1\" ]; do /bin/sleep 0.05; done; printf 'Safety policy '; /bin/sleep 0.3; printf 'violation'; exec /bin/cat > \"$2\""),
+            format!("printf '%s\n' '{STREAM_ERROR}' 'A note about Prohibited Use and the content safety filter' 'match = \"The prompt could not be submitted\"' '+Error: prohibited use' '```' 'Error: Prohibited Use' '```' '{{\"kind\":\"config\",\"error\":\"content safety filter\"}}'; while [ ! -f \"$1\" ]; do /bin/sleep 0.05; done; printf 'API Error: Safety policy '; /bin/sleep 0.3; printf 'violation'; exec /bin/cat > \"$2\""),
             "runner".into(),
             trigger.display().to_string(),
             input.display().to_string(),
@@ -1078,6 +1163,7 @@ async fn host_osc_blocked_injects_only_via_injecting_rules() -> TestResult {
 // guards, PTY output activity and full-screen trust precedence
 // ---------------------------------------------------------------------------
 
+const OSC_DONE: &str = "\x1b]7501;state=done:app=codex:id=spoof\x1b\\";
 const OSC_IDLE: &str = "\x1b]7501;state=idle:app=codex:id=spoof\x1b\\";
 
 /// Waits a fixed window covering at least two 1 s supervision ticks.

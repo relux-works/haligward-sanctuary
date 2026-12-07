@@ -89,6 +89,10 @@ fn constants_and_closed_enums() -> TestResult {
     );
     assert_eq!("wait_only".parse::<WireInteractiveDelivery>()?, WireInteractiveDelivery::WaitOnly);
     assert!(serde_json::from_str::<WireInteractiveDelivery>("\"pty_only\"").is_err());
+    assert_eq!(WireScrollMode::default(), WireScrollMode::Passthrough);
+    assert_eq!(to_go_json(&WireScrollMode::default())?, "\"passthrough\"");
+    assert_eq!("native".parse::<WireScrollMode>()?, WireScrollMode::Native);
+    round_trip::<WireScrollMode>("\"native\"")?;
     assert_eq!(
         "supervisor_required".parse::<WakeEvent>()?,
         WakeEvent::InterventionNeeded

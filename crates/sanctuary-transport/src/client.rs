@@ -63,12 +63,21 @@ impl AttachReaderInner {
 
 /// Write half of an `attach` stream.
 pub(crate) struct AttachWriterInner {
-    writer: WriteHalf<BoxIo>,
+    writer: Option<WriteHalf<BoxIo>>,
+    write_timeout: Duration,
 }
 
 impl AttachWriterInner {
     pub(crate) async fn send(&mut self, frame: &AttachFrame) -> Result<(), TransportError> {
-        ipc::write_frame(&mut self.writer, frame).await
+        let writer = self.writer.as_mut().ok_or_else(|| coded("attach_write_timeout"))?;
+        match tokio::time::timeout(self.write_timeout, ipc::write_frame(writer, frame)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // A prefix of the NDJSON frame may already be on the wire.
+                self.writer.take();
+                Err(coded("attach_write_timeout"))
+            }
+        }
     }
 }
 
@@ -239,7 +248,41 @@ pub(crate) async fn attach(
                 reader,
                 pending: Vec::new(),
             },
-            writer: AttachWriterInner { writer },
+            writer: AttachWriterInner {
+                writer: Some(writer),
+                write_timeout: timeout,
+            },
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn attach_writer_times_out_when_peer_stops_reading() -> Result<(), Box<dyn std::error::Error>> {
+        let (socket, _unread_peer) = tokio::net::UnixStream::pair()?;
+        nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::SndBuf, &8192)?;
+        let (_, writer) = tokio::io::split(Box::new(socket) as BoxIo);
+        let mut writer = AttachWriterInner {
+            writer: Some(writer),
+            write_timeout: Duration::from_millis(50),
+        };
+        let input = AttachFrame {
+            kind: "input".into(),
+            data: vec![b'x'; 32 * 1024].into(),
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Err(err) = writer.send(&input).await {
+                    break err;
+                }
+            }
+        }).await?;
+        assert_eq!(err.code(), "attach_write_timeout");
+        assert!(writer.writer.is_none(), "a partial frame must end the write stream");
+        Ok(())
+    }
 }

@@ -17,6 +17,7 @@ use sanctuary_wire::{
     Response, State, WaitAck, WireAccessMode,
 };
 use std::{
+    collections::VecDeque,
     os::unix::fs::DirBuilderExt,
     sync::Arc,
     time::Duration,
@@ -29,6 +30,8 @@ use tokio::{
 };
 
 const ATTACH_CHUNK: usize = 32 * 1024;
+const ATTACH_QUEUE_FRAMES: usize = 64;
+const ATTACH_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const ATTACH_WRITE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
 const RESIZE_SETTLE_MAX: Duration = Duration::from_millis(80);
 const RESIZE_SETTLE_QUIET: Duration = Duration::from_millis(15);
@@ -408,7 +411,7 @@ async fn settle_resize_output(
 }
 
 /// Native PTY `attach`: replay, live output, input/resize/detach, exit.
-async fn serve_attach<W: AsyncWrite + Unpin>(
+async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
     host: Arc<Host>,
     reader: BufReader<ReadHalf<BoxIo>>,
     mut w: W,
@@ -497,32 +500,25 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
         )
     };
     ensure_replay_bracketed_paste(&mut replay, &post_resize, &tail, live_bracketed_paste);
-    let mut disconnect_reason: &'static str = "eof";
-    let mut replay_ok = true;
-    'replay: for data in [&replay, &post_resize, &tail] {
-        for chunk in data.chunks(ATTACH_CHUNK) {
-            if let Err(reason) =
-                send_attach(&mut w, &frame("output", chunk.to_vec()), write_timeout).await
-            {
-                disconnect_reason = reason;
-                replay_ok = false;
-                break 'replay;
+    let (out_tx, mut out_rx) = mpsc::channel::<AttachFrame>(ATTACH_QUEUE_FRAMES);
+    let mut writer_task = tokio::spawn(async move {
+        for data in [replay, post_resize, tail] {
+            for chunk in data.chunks(ATTACH_CHUNK) {
+                send_attach(&mut w, &frame("output", chunk.to_vec()), write_timeout).await?;
             }
         }
-    }
-    if !replay_ok {
-        drop(guard);
-        host.append_host_log(&format!(
-            "attach event=disconnected execution={execution} reason={disconnect_reason}"
-        ));
-        return;
-    }
+        while let Some(frame) = out_rx.recv().await {
+            send_attach(&mut w, &frame, write_timeout).await?;
+        }
+        Ok::<(), &'static str>(())
+    });
+    let mut pending_out = VecDeque::with_capacity(ATTACH_QUEUE_FRAMES);
     let (mut frames, reader_task) = spawn_attach_frame_reader(reader);
     // Coalesce live resize bursts so at most ONE blocking resize/scan runs at
     // a time while `output.recv()` keeps pumping concurrently with zero stalls.
     let mut resize_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending_resize: Option<(u16, u16)> = None;
-    loop {
+    let disconnect_reason = loop {
         let resize_done = async {
             match resize_task.as_mut() {
                 Some(handle) => {
@@ -532,54 +528,49 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
             }
         };
         tokio::select! {
-            out = output.recv() => match out {
-                Ok(data) => {
-                    let mut failed = None;
-                    for chunk in data.chunks(ATTACH_CHUNK) {
-                        if let Err(reason) =
-                            send_attach(&mut w, &frame("output", chunk.to_vec()), write_timeout).await
-                        {
-                            failed = Some(reason);
-                            break;
-                        }
-                    }
-                    if let Some(reason) = failed {
-                        disconnect_reason = reason;
-                        break;
-                    }
+            done = &mut writer_task => {
+                break done.ok().and_then(Result::err).unwrap_or("eof");
+            }
+            permit = out_tx.reserve(), if !pending_out.is_empty() && !out_tx.is_closed() => {
+                if let Ok(permit) = permit
+                    && let Some(next) = pending_out.pop_front()
+                {
+                    permit.send(next);
                 }
+            }
+            out = output.recv(), if pending_out.len() < ATTACH_QUEUE_FRAMES => match out {
+                Ok(data) => pending_out.push_back(frame("output", data)),
                 Err(RecvError::Lagged(skipped)) => {
                     host.append_host_log(&format!(
                         "attach event=lagged execution={execution} skipped={skipped}"
                     ));
                 }
                 Err(RecvError::Closed) => {
-                    disconnect_reason = "pty_closed";
-                    break;
+                    break "pty_closed";
                 }
             },
             incoming = frames.recv() => {
                 let raw = match incoming {
                     None => {
-                        disconnect_reason = "eof";
-                        break;
+                        break "eof";
                     }
                     Some(Err(reason)) => {
-                        disconnect_reason = reason;
-                        break;
+                        break reason;
                     }
                     Some(Ok(raw)) => raw,
                 };
                 let Ok(f) = ipc::decode::<AttachFrame>(&raw) else {
-                    disconnect_reason = "decode_err";
-                    break;
+                    break "decode_err";
                 };
                 match f.kind.as_str() {
                     "input" => {
                         host.on_attach_input();
-                        if session.write_input(&f.data).is_err() {
-                            disconnect_reason = "write_input_err";
-                            break;
+                        if let Err(err) = session.write_input(&f.data) {
+                            if err.code() == "pty_write_stalled" {
+                                // The session's rate-limited callback logs queue saturation.
+                                continue;
+                            }
+                            break "write_input_err";
                         }
                     }
                     "resize" => {
@@ -594,13 +585,10 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
                         }
                     }
                     "detach" => {
-                        let _ = send_attach(&mut w, &frame("detach", Vec::new()), write_timeout).await;
-                        disconnect_reason = "detach";
-                        break;
+                        break "detach";
                     }
                     _ => {
-                        disconnect_reason = "decode_err";
-                        break;
+                        break "decode_err";
                     }
                 }
             }
@@ -614,34 +602,59 @@ async fn serve_attach<W: AsyncWrite + Unpin>(
                 }
             }
             () = crate::util::until_true(&mut exited) => {
-                // Drain any final burst before announcing exit.
-                while let Ok(data) = output.try_recv() {
-                    if send_attach(&mut w, &frame("output", data), write_timeout).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = send_attach(&mut w, &frame("exit", Vec::new()), write_timeout).await;
-                disconnect_reason = if host.snapshot().stop_requested || host.is_shutting_down() {
+                break if host.snapshot().stop_requested || host.is_shutting_down() {
                     "shutdown"
                 } else {
                     "child_exit"
                 };
-                break;
             }
-            () = crate::util::until_true(&mut shutdown) => {
-                let _ = send_attach(&mut w, &frame("exit", Vec::new()), write_timeout).await;
-                disconnect_reason = "shutdown";
-                break;
-            }
+            () = crate::util::until_true(&mut shutdown) => break "shutdown",
         }
-    }
+    };
     reader_task.abort();
-    // Release the attach slot BEFORE disk logging so an immediate sequential
-    // re-attach never races with `host.log` I/O and hits `attach_in_use`.
     drop(guard);
     host.append_host_log(&format!(
         "attach event=disconnected execution={execution} reason={disconnect_reason}"
     ));
+
+    // For child_exit, preserve normal write_timeout so the live client receives
+    // the child's final output burst and `exit` frame without truncation; keep
+    // the short ATTACH_CLOSE_TIMEOUT grace strictly for detach/shutdown/stuck peers.
+    let close_budget = if disconnect_reason == "child_exit" {
+        write_timeout
+    } else {
+        ATTACH_CLOSE_TIMEOUT
+    };
+    let deadline = Instant::now() + close_budget;
+    let finish = async {
+        let kind = match disconnect_reason {
+            "detach" => "detach",
+            "shutdown" => "exit",
+            "child_exit" => {
+                for next in pending_out {
+                    out_tx.send(next).await.ok()?;
+                }
+                loop {
+                    match output.try_recv() {
+                        Ok(data) => out_tx.send(frame("output", data)).await.ok()?,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                "exit"
+            }
+            _ => return None,
+        };
+        out_tx.send(frame(kind, Vec::new())).await.ok()
+    };
+    let _ = tokio::time::timeout_at(deadline, finish).await;
+    drop(out_tx);
+    if !writer_task.is_finished()
+        && tokio::time::timeout_at(deadline, &mut writer_task).await.is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 }
 
 async fn accept_loop(

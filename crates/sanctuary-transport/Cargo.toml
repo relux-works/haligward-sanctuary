@@ -9,7 +9,7 @@ publish.workspace = true
 base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 hex = "0.4"
-nix = { version = "0.29", features = ["fs", "ioctl", "process", "signal", "socket", "term", "user"] }
+nix = { version = "0.29", features = ["fs", "ioctl", "poll", "process", "signal", "socket", "term", "user"] }
 pty-process = "0.5"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
@@ -22,6 +22,7 @@ sanctuary-wire = { path = "../sanctuary-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+shlex = "2"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"

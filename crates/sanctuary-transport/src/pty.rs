@@ -147,6 +147,7 @@ impl Ring {
 }
 
 const RESET_MARGINS: &[u8] = b"\x1b[r";
+const REPLAY_RESET: &[u8] = b"\x1b[0m\x1b(B\x1b[?7h\x1b[r";
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 const ERASE_SAVED_LINES: &[u8] = b"\x1b[3J";
@@ -279,13 +280,17 @@ fn replay_controls(raw: &[u8]) -> impl Iterator<Item = Range<usize>> {
         if b == 0x1b && state == EscapeState::Start {
             start = i;
         }
-        (state == EscapeState::Ground && matches!(previous, EscapeState::Start | EscapeState::Csi))
-            .then_some(start..i + 1)
+        (state == EscapeState::Ground
+            && matches!(
+                previous,
+                EscapeState::Start | EscapeState::Inter | EscapeState::Csi
+            ))
+        .then_some(start..i + 1)
     })
 }
 
 fn is_full_screen_clear(sequence: &[u8]) -> bool {
-    matches!(sequence, b"\x1b[2J" | ERASE_SAVED_LINES | b"\x1bc")
+    matches!(sequence, b"\x1b[2J" | b"\x1bc")
 }
 
 pub(crate) fn contains_full_screen_clear(raw: &[u8]) -> bool {
@@ -296,7 +301,6 @@ pub(crate) fn normalize_attach_replay(raw: &[u8]) -> Vec<u8> {
     let mut cluster_start = 0;
     let mut cluster_end = 0;
     let mut last_clear = None;
-    let mut in_sync = false;
     for span in replay_controls(raw) {
         let sequence = &raw[span.clone()];
         if span.start != cluster_end {
@@ -305,16 +309,14 @@ pub(crate) fn normalize_attach_replay(raw: &[u8]) -> Vec<u8> {
         if is_full_screen_clear(sequence) {
             last_clear = Some(cluster_start);
         }
-        match sequence {
-            SYNC_BEGIN => in_sync = true,
-            SYNC_END => in_sync = false,
-            _ => {}
-        }
         if matches!(
             sequence,
             SYNC_BEGIN
                 | b"\x1b[H"
                 | b"\x1b[1;1H"
+                | b"\x1b[0m"
+                | b"\x1b(B"
+                | b"\x1b[?7h"
                 | RESET_MARGINS
                 | b"\x1b[?25l"
                 | ERASE_SAVED_LINES
@@ -324,18 +326,10 @@ pub(crate) fn normalize_attach_replay(raw: &[u8]) -> Vec<u8> {
         }
     }
 
-    let Some(start) = last_clear else {
-        let mut replay = raw.to_vec();
-        if in_sync {
-            replay.extend_from_slice(SYNC_END);
-        }
-        return replay;
-    };
-
-    let kept = &raw[start..];
-    let mut replay = Vec::with_capacity(kept.len() + RESET_MARGINS.len() + SYNC_END.len());
+    let kept = &raw[last_clear.unwrap_or_default()..];
+    let mut replay = Vec::with_capacity(kept.len() + REPLAY_RESET.len() + SYNC_END.len());
     let mut copied = 0;
-    in_sync = false;
+    let mut in_sync = false;
     for span in replay_controls(kept) {
         match &kept[span.clone()] {
             ERASE_SAVED_LINES => {
@@ -348,13 +342,15 @@ pub(crate) fn normalize_attach_replay(raw: &[u8]) -> Vec<u8> {
         }
     }
     replay.extend_from_slice(&kept[copied..]);
-    let reset_at = if replay.starts_with(SYNC_BEGIN) {
-        SYNC_BEGIN.len()
-    } else {
-        0
-    };
-    if !replay[reset_at..].starts_with(RESET_MARGINS) {
-        replay.splice(reset_at..reset_at, RESET_MARGINS.iter().copied());
+    if last_clear.is_some() {
+        let reset_at = if replay.starts_with(SYNC_BEGIN) {
+            SYNC_BEGIN.len()
+        } else {
+            0
+        };
+        if !replay[reset_at..].starts_with(REPLAY_RESET) {
+            replay.splice(reset_at..reset_at, REPLAY_RESET.iter().copied());
+        }
     }
     if in_sync {
         replay.extend_from_slice(SYNC_END);
@@ -416,6 +412,37 @@ impl SignalTargets {
     }
 }
 
+use nix::{
+    fcntl::{FcntlArg, OFlag, fcntl},
+    poll::{PollFd, PollFlags, poll},
+};
+use std::{
+    io::{self, ErrorKind},
+    os::fd::{AsFd, AsRawFd},
+    sync::atomic::AtomicUsize,
+    time::Instant,
+};
+
+const PTY_INPUT_CAPACITY: usize = 256;
+const PTY_WRITE_STALL_WARN: Duration = Duration::from_secs(2);
+const PTY_STALL_LOG_INTERVAL: Duration = Duration::from_secs(5);
+type StallCallback = Arc<dyn Fn(Duration, usize) + Send + Sync>;
+
+#[derive(Default)]
+struct WriteStall {
+    since: Option<Instant>,
+    last_warning: Option<Instant>,
+}
+
+fn pty_ready(file: &std::fs::File, flags: PollFlags) -> io::Result<bool> {
+    let mut fd = [PollFd::new(file.as_fd(), flags)];
+    match poll(&mut fd, 250u16) {
+        Ok(n) => Ok(n != 0), // Read/write observes any pending hangup or error.
+        Err(nix::errno::Errno::EINTR) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 enum PtyInput {
     Bytes(Vec<u8>),
     QueryReply,
@@ -434,7 +461,10 @@ pub(crate) struct NativeSession {
     /// screen equality alone never proves quiescence.
     output_seq: AtomicU64,
     query_reply_pending: Arc<AtomicBool>,
-    input: Mutex<Option<mpsc::Sender<PtyInput>>>,
+    input: Mutex<Option<mpsc::SyncSender<PtyInput>>>,
+    queued: Arc<AtomicUsize>,
+    stall: Mutex<WriteStall>,
+    on_stall: Option<StallCallback>,
     resize_fd: OwnedFd,
     scrollback: Mutex<Ring>,
     screen: Mutex<SessionScreen>,
@@ -450,7 +480,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NativeSession {
+    #[cfg(test)]
     pub(crate) fn start(spec: &StartSpec) -> Result<Arc<Self>, TransportError> {
+        Self::start_with_stall_callback(spec, None)
+    }
+
+    pub(crate) fn start_with_stall_callback(
+        spec: &StartSpec,
+        on_stall: Option<StallCallback>,
+    ) -> Result<Arc<Self>, TransportError> {
         let program = spec
             .command
             .first()
@@ -478,24 +516,32 @@ impl NativeSession {
             std_cmd.current_dir(&spec.workdir);
         }
         let command = pty_process::blocking::Command::from(std_cmd);
-        let mut child = command.spawn(pts).map_err(pty_err)?;
-        let pid = i64::from(child.id());
-        let master_fd: OwnedFd = pty.into();
-        let master = std::fs::File::from(master_fd);
+        let master = std::fs::File::from(OwnedFd::from(pty));
+        // dup shares the open file description, including O_NONBLOCK.
+        let fd = master.as_raw_fd();
+        let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|err| io_err(err.into()))?;
+        let flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
+        fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|err| io_err(err.into()))?;
         let mut reader = master.try_clone().map_err(io_err)?;
         let mut writer = master.try_clone().map_err(io_err)?;
         let resize_fd = OwnedFd::from(master);
+        let mut child = command.spawn(pts).map_err(pty_err)?;
+        let pid = i64::from(child.id());
         let (output, _) = broadcast::channel(1024);
         let (exited_tx, _) = watch::channel(false);
         let (reader_done_tx, _) = watch::channel(false);
-        let (input_tx, input_rx) = mpsc::channel::<PtyInput>();
+        let (input_tx, input_rx) = mpsc::sync_channel::<PtyInput>(PTY_INPUT_CAPACITY);
         let query_reply_pending = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(AtomicUsize::new(0));
         let session = Arc::new(Self {
             pid,
             alive: AtomicBool::new(true),
             output_seq: AtomicU64::new(0),
             query_reply_pending: query_reply_pending.clone(),
             input: Mutex::new(Some(input_tx)),
+            queued: queued.clone(),
+            stall: Mutex::default(),
+            on_stall,
             resize_fd,
             scrollback: Mutex::new(Ring {
                 cap: scrollback_bytes(spec.scrollback_lines),
@@ -517,7 +563,16 @@ impl NativeSession {
             let mut osc_parser = Osc7501StreamParser::new();
             let mut parsed = Vec::new();
             loop {
-                match reader.read(&mut buf) {
+                let read = match pty_ready(&reader, PollFlags::POLLIN) {
+                    Ok(true) => reader.read(&mut buf),
+                    Ok(false) if reader_session.strong_count() == 0 => break,
+                    Ok(false) => continue,
+                    Err(err) => Err(err),
+                };
+                match read {
+                    Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                        continue;
+                    }
                     Ok(0) | Err(_) => {
                         if let Some(session) = reader_session.upgrade() {
                             let _ = session.reader_done_tx.send_replace(true);
@@ -569,25 +624,47 @@ impl NativeSession {
                 }
             }
         });
+        let writer_session = Arc::downgrade(&session);
         std::thread::spawn(move || {
-            while let Ok(item) = input_rx.recv() {
-                let res = match item {
-                    PtyInput::Bytes(data) => {
-                        writer.write_all(&data).and_then(|()| writer.flush())
-                    }
-                    PtyInput::QueryReply => {
-                        let r = writer
-                            .write_all(osc7501::CAPABILITY_REPLY.as_bytes())
-                            .and_then(|()| writer.flush());
-                        query_reply_pending.store(false, Ordering::Release);
-                        r
-                    }
+            'writer: while let Ok(item) = input_rx.recv() {
+                queued.fetch_sub(1, Ordering::AcqRel);
+                let mut bytes: &[u8] = match &item {
+                    PtyInput::Bytes(data) => data,
+                    PtyInput::QueryReply => osc7501::CAPABILITY_REPLY.as_bytes(),
                 };
-                if res.is_err() {
+                while !bytes.is_empty() {
+                    let Some(session) = writer_session.upgrade() else {
+                        break 'writer;
+                    };
+                    if !session.is_alive() {
+                        break 'writer;
+                    }
+                    let since = Instant::now();
+                    match pty_ready(&writer, PollFlags::POLLOUT) {
+                        Ok(true) => match writer.write(bytes) {
+                            Ok(0) => break 'writer,
+                            Ok(n) => {
+                                bytes = &bytes[n..];
+                                lock(&session.stall).since = None;
+                                continue;
+                            }
+                            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                            Err(_) => break 'writer,
+                        },
+                        Ok(false) => {}
+                        Err(_) => break 'writer,
+                    }
+                    session.report_write_stall(since, false);
+                }
+                if matches!(item, PtyInput::QueryReply) {
                     query_reply_pending.store(false, Ordering::Release);
-                    break;
                 }
             }
+            if let Some(session) = writer_session.upgrade() {
+                lock(&session.input).take();
+                queued.store(0, Ordering::Release);
+            }
+            query_reply_pending.store(false, Ordering::Release);
         });
         let waiter_session = Arc::downgrade(&session);
         std::thread::spawn(move || {
@@ -596,6 +673,7 @@ impl NativeSession {
                 // Mark dead immediately after reaping so subsequent resize/stop
                 // calls never signal a recycled PID during the 50ms output drain.
                 session.alive.store(false, Ordering::Release);
+                lock(&session.input).take();
                 // Give the reader a moment to drain the final output burst.
                 std::thread::sleep(Duration::from_millis(50));
                 // `send_replace` persists the exit even when zero receivers exist.
@@ -638,11 +716,7 @@ impl NativeSession {
         if self.query_reply_pending.swap(true, Ordering::AcqRel) {
             return;
         }
-        let sent = match lock(&self.input).as_ref() {
-            Some(tx) if self.is_alive() => tx.send(PtyInput::QueryReply).is_ok(),
-            _ => false,
-        };
-        if !sent {
+        if self.try_input(PtyInput::QueryReply).is_err() {
             self.query_reply_pending.store(false, Ordering::Release);
         }
     }
@@ -672,12 +746,42 @@ impl NativeSession {
         if data.is_empty() {
             return Ok(());
         }
-        match lock(&self.input).as_ref() {
-            Some(tx) if self.is_alive() => tx
-                .send(PtyInput::Bytes(data.to_vec()))
-                .map_err(|_| coded("native_session_closed")),
-            _ => Err(coded("native_session_closed")),
+        self.try_input(PtyInput::Bytes(data.to_vec()))
+    }
+
+    fn try_input(&self, item: PtyInput) -> Result<(), TransportError> {
+        let input = lock(&self.input);
+        let tx = input
+            .as_ref()
+            .filter(|_| self.is_alive())
+            .ok_or_else(|| coded("native_session_closed"))?;
+        // Increment before publication so the consumer cannot decrement zero.
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if let Err(err) = tx.try_send(item) {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            drop(input);
+            if matches!(err, mpsc::TrySendError::Full(_)) {
+                self.report_write_stall(Instant::now(), true);
+                return Err(coded("pty_write_stalled"));
+            }
+            return Err(coded("native_session_closed"));
         }
+        Ok(())
+    }
+
+    fn report_write_stall(&self, since: Instant, full: bool) {
+        let Some(callback) = &self.on_stall else { return };
+        let now = Instant::now();
+        let mut stall = lock(&self.stall);
+        let elapsed = now.duration_since(*stall.since.get_or_insert(since));
+        if (!full && elapsed < PTY_WRITE_STALL_WARN)
+            || stall.last_warning.is_some_and(|last| now.duration_since(last) < PTY_STALL_LOG_INTERVAL)
+        {
+            return;
+        }
+        stall.last_warning = Some(now);
+        drop(stall);
+        callback(elapsed, self.queued.load(Ordering::Acquire).min(PTY_INPUT_CAPACITY));
     }
 
     /// Resizes the PTY and signals process groups outside the foreground group.
@@ -980,14 +1084,32 @@ mod tests {
         assert!(contains_full_screen_clear(raw));
         assert_eq!(
             normalize_attach_replay(raw),
-            b"\x1b[?2026h\x1b[r\x1b[?25l\x1b[1;1H\x1b[2J\x1b[Hlatest\x1b[?2026l"
+            b"\x1b[?2026h\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[?25l\x1b[1;1H\x1b[2J\x1b[Hlatest\x1b[?2026l"
         );
-        let already_reset = b"\x1b[r\x1b[2Jlatest";
+        let already_reset = b"\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[2Jlatest";
         assert_eq!(normalize_attach_replay(already_reset), already_reset);
-        let reset_in_sync = b"\x1b[?2026h\x1b[r\x1b[2Jlatest\x1b[?2026l";
+        let reset_in_sync = b"\x1b[?2026h\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[2Jlatest\x1b[?2026l";
         assert_eq!(normalize_attach_replay(reset_in_sync), reset_in_sync);
-        assert_eq!(normalize_attach_replay(b"old\x1b[3Jnew"), b"\x1b[rnew");
-        assert_eq!(normalize_attach_replay(b"old\x1bcnew"), b"\x1b[r\x1bcnew");
+        assert_eq!(
+            normalize_attach_replay(b"old\x1bcnew"),
+            b"\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1bcnew"
+        );
+    }
+
+    #[test]
+    fn replay_strips_scrollback_erase_and_preserves_visible_output() {
+        assert_eq!(
+            normalize_attach_replay(b"\x1b[44m\x1b(0\x1b[?7l\x1b[2Jhello\x1b[3Jworld"),
+            b"\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[2Jhelloworld"
+        );
+        assert_eq!(
+            normalize_attach_replay(b"\x1b[2Jhello\x1b[3Jworld"),
+            b"\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[2Jhelloworld"
+        );
+        assert_eq!(normalize_attach_replay(b"\x1b[3Jworld"), b"world");
+        let raw = b"one\r\ntwo\r\n\x1b[3Jworld";
+        assert!(!contains_full_screen_clear(raw));
+        assert_eq!(normalize_attach_replay(raw), b"one\r\ntwo\r\nworld");
     }
 
     #[test]
@@ -1001,7 +1123,7 @@ mod tests {
             [raw.as_slice(), SYNC_END].concat()
         );
         let raw = b"\x1b[2J\x1b]title\x1b[3J\x07latest";
-        assert_eq!(normalize_attach_replay(raw), [RESET_MARGINS, raw].concat());
+        assert_eq!(normalize_attach_replay(raw), [REPLAY_RESET, raw].concat());
     }
 
     /// Lists every fd >= 3 that is a terminal, as seen by a `/bin/sh` child,
@@ -1020,6 +1142,69 @@ mod tests {
             ws_xpixel: 0,
             ws_ypixel: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn nonblocking_pty_round_trip_after_idle() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = StartSpec {
+            command: vec![
+                "/bin/sh".into(), "-c".into(),
+                "IFS= read -r line; printf 'received-%s' \"$line\"".into(),
+            ],
+            ..StartSpec::default()
+        };
+        let session = NativeSession::start(&spec)?;
+        let flags = fcntl(session.resize_fd.as_raw_fd(), FcntlArg::F_GETFL)?;
+        assert!(OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.write_input(b"round-trip\n")?;
+        let mut drained = session.reader_done();
+        tokio::time::timeout(Duration::from_secs(3), drained.wait_for(|done| *done)).await??;
+        assert!(String::from_utf8_lossy(&session.replay()).contains("received-round-trip"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_pty_reports_stall_and_bounds_input_until_stop() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = StartSpec {
+            command: vec![
+                "/bin/sh".into(), "-c".into(),
+                "/bin/stty raw -echo; echo READY; exec /bin/sleep 15".into(),
+            ],
+            ..StartSpec::default()
+        };
+        let (events, mut warnings) = tokio::sync::mpsc::unbounded_channel();
+        let notify: StallCallback = Arc::new(move |elapsed, queued| {
+            let _ = events.send((elapsed, queued));
+        });
+        let session = NativeSession::start_with_stall_callback(&spec, Some(notify))?;
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !String::from_utf8_lossy(&session.replay()).contains("READY") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            session.write_input(&vec![b'x'; 1024 * 1024])?;
+            let deadline = PTY_WRITE_STALL_WARN + Duration::from_secs(3);
+            let (elapsed, queued) = tokio::time::timeout(deadline, warnings.recv())
+                .await?
+                .ok_or("stall callback closed")?;
+            assert!(elapsed >= PTY_WRITE_STALL_WARN);
+            assert_eq!(queued, 0); // The sole item is in flight.
+            for _ in 0..PTY_INPUT_CAPACITY {
+                session.write_input(b"q")?;
+            }
+            for _ in 0..8 {
+                let err = session.write_input(b"q").err().ok_or("accepted input beyond capacity")?;
+                assert_eq!(err.code(), "pty_write_stalled");
+            }
+            assert_eq!(session.queued.load(Ordering::Acquire), PTY_INPUT_CAPACITY);
+            assert!(warnings.try_recv().is_err(), "queue-full reports must also be rate-limited");
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }.await;
+        tokio::time::timeout(Duration::from_secs(3), session.stop(Duration::from_millis(300))).await??;
+        assert!(!session.is_alive());
+        result
     }
 
     // Claim: both descriptors returned by `open_pty_cloexec` carry

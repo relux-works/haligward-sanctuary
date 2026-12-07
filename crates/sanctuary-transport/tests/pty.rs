@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use sanctuary_transport::{AttachClientStream, run_host};
-use sanctuary_wire::{AttachFrame, GoBytes, WireMode};
+use sanctuary_wire::{AttachFrame, GoBytes, WireMode, WireScrollMode};
 use std::time::{Duration, Instant};
 
 async fn read_until(stream: &mut AttachClientStream, needle: &str, limit: Duration) -> Res<String> {
@@ -125,6 +125,10 @@ async fn native_pty_attach_and_stop() -> TestResult {
     assert!(pid > 1);
     let (resp, mut stream) = client(&host.cfg).attach_stream("pty", 24, 80).await?;
     assert_eq!(resp.code, "ok");
+    assert_eq!(
+        resp.state.interactive_scroll_mode,
+        Some(WireScrollMode::Passthrough)
+    );
     stream.send_frame(&input("echo hel''lo-pty\n")).await?;
     read_until(&mut stream, "hello-pty", Duration::from_secs(10)).await?;
     let busy = client(&host.cfg).attach_stream("pty", 24, 80).await;
@@ -277,8 +281,13 @@ while True:
 
     let mut c = cfg(home.path(), "pty-redraw")?;
     c.mode = WireMode::Interactive;
+    c.scroll_mode = "native".parse()?;
     c.cmd = Some(format!("exec python3 -u {}", script_path.display()));
     let host = start(c).await?;
+    assert_eq!(
+        status(&host.cfg).await?.state.interactive_scroll_mode,
+        Some(WireScrollMode::Native)
+    );
     wait_for_scrollback(&host.cfg, "OLD_FRAME_7\r\nLATEST_PRE_RESIZE\r\n").await?;
 
     for _ in 0..2 {
@@ -286,7 +295,7 @@ while True:
         let seen = read_redraw(&mut stream, "FINAL_LATEST_MSG\r\n\x1b[?2026l").await?;
         assert_eq!(
             seen,
-            "\x1b[?2026h\x1b[r\x1b[2J\x1b[HRESIZED_55x180\r\nWINCH_COUNT=1\r\nFINAL_LATEST_MSG\r\n\x1b[?2026l"
+            "\x1b[?2026h\x1b[0m\x1b(B\x1b[?7h\x1b[r\x1b[2J\x1b[HRESIZED_55x180\r\nWINCH_COUNT=1\r\nFINAL_LATEST_MSG\r\n\x1b[?2026l"
         );
         detach(stream).await?;
     }
@@ -444,6 +453,47 @@ async fn attach_lifecycle_logging_and_write_timeout_resilience() -> TestResult {
     drop(stall_stream);
     stop(stall_host).await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_attach_output_still_allows_input_and_detach() -> TestResult {
+    let home = tmp_home()?;
+    let burst_done = home.path().join("burst-done");
+    let received = home.path().join("received");
+    let mut c = cfg(home.path(), "pty-backpressure")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(format!(
+        "echo READY; read -r start; /bin/dd if=/dev/zero bs=65536 count=32 2>/dev/null; \
+         touch '{}'; IFS= read -r line; printf %s \"$line\" > '{}'; exec /bin/sleep 20",
+        burst_done.display(), received.display()
+    ));
+    let host = start(c).await?;
+    let mut stream = attach(&host, "pty-backpressure", 40, 120).await?;
+    read_until(&mut stream, "READY", Duration::from_secs(5)).await?;
+    stream.send_frame(&input("burst\n")).await?;
+    let result = async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !burst_done.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        // Keep the read half open and unread through both acknowledgements.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            stream.send_frame(&input("after-burst\n")).await?;
+            while std::fs::read(&received).unwrap_or_default() != b"after-burst" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stream.send_frame(&AttachFrame { kind: "detach".into(), ..Default::default() }).await?;
+            let log = host.cfg.state_dir.join("host.log");
+            while !std::fs::read_to_string(&log)?.contains("execution=pty-backpressure reason=detach") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }).await?
+    }.await;
+    drop(stream);
+    stop(host).await?;
+    result
 }
 
 // Regression test (DIR-081): a child that enables DECSET 2004 once at boot

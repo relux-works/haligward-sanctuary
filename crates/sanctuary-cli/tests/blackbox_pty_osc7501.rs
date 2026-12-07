@@ -298,7 +298,10 @@ impl Attach {
     fn start(home: &Path, exec: &str, mode: &str, tty: Option<(u16, u16)>) -> R<Self> {
         let flag = format!("--osc7501={mode}");
         let mut cmd = cli(home, &["attach", "--execution", exec, &flag]);
-        cmd.stdin(Stdio::piped()).stderr(Stdio::null());
+        cmd.env_remove("TERM_PROGRAM")
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null());
         let mut pty_master = None;
         if let Some((ws_row, ws_col)) = tty {
             let ws = nix::pty::Winsize {

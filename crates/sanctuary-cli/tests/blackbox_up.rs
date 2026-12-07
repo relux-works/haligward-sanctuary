@@ -982,6 +982,43 @@ fn up_json_errors_keep_the_exit_code_and_have_one_envelope() -> Res<()> {
 }
 
 #[test]
+fn up_reports_quarantine_skipped_for_requested_continuation() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let seat = "worker";
+    let fake = sb.fake_str()?;
+    let timestamp = "2026-01-01T00:00:00Z";
+    sb.write_seat(seat, &json!({
+        "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"continue",
+    }), Some(&json!({
+        "version":"seat-runtime/v1", "seat":seat, "quarantined_conversation_id":"saved",
+        "quarantined_reason":"content_safety_poisoned", "quarantined_at":timestamp,
+    })))?;
+    let human = sb.up(&[seat, "--dry-run", "--json=false", "--haligward-bin", &fake])?;
+    assert!(human.status.success(), "{}", text(&human));
+    assert!(String::from_utf8(human.stderr)?.lines().any(|line| line == format!(
+        "[WARN] worker: skipped --continue/--resume because runtime.json quarantined saved (reason=content_safety_poisoned, at={timestamp}); starting fresh session"
+    )));
+    for fresh in [false, true] {
+        let mut args = vec![seat, "--dry-run", "--json", "--haligward-bin", &fake];
+        if fresh { args.push("--fresh"); }
+        let out = sb.up(&args)?;
+        assert!(out.status.success(), "{}", text(&out));
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        let row = seat_report(&report, seat)?;
+        if fresh {
+            assert!(row.get("quarantine_skipped").is_none());
+        } else {
+            assert_eq!(row["quarantine_skipped"], json!({
+                "conversation_id":"saved", "reason":"content_safety_poisoned", "quarantined_at":timestamp,
+            }));
+        }
+        let argv = json_strings(&row["haligward_args"]);
+        assert!(!argv.iter().any(|arg| matches!(arg.as_str(), "--resume" | "--continue")));
+    }
+    Ok(())
+}
+
+#[test]
 fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()> {
     use std::{io::{BufRead, BufReader}, os::unix::net::UnixListener};
     let sb = Sandbox::new()?;
@@ -1040,6 +1077,7 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
     let report: Value = serde_json::from_slice(&out.stdout)?;
     let row = seat_report(&report, seat)?;
     assert_eq!(row["action"], "restarted");
+    assert_eq!(row["quarantine_skipped"]["conversation_id"], "late-id");
     let args = json_strings(&row["haligward_args"]);
     assert!(args.iter().all(|arg| !matches!(arg.as_str(), "--resume" | "--continue" | "late-id")));
     let calls = sb.wait_invocations(1)?;
