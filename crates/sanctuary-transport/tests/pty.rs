@@ -591,3 +591,113 @@ while True:
     stop(host).await?;
     Ok(())
 }
+
+// Regression test for BUG-023 (secondary symptom): `observe` on a native PTY
+// whose scrollback exceeds MAX_FRAME_BYTES (>128 KiB) must return `code=ok`
+// with the bounded newest tail instead of failing with `host_response_unknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observe_bounds_large_native_replay_within_frame_limit() -> TestResult {
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "pty-obs-big")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(
+        "/bin/sh -c 'i=0; while [ $i -lt 1600 ]; do printf \"line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\" $i; i=$((i+1)); done; printf \"OBSERVE_TAIL_OK\\n\"; sleep 30'"
+            .into(),
+    );
+    let host = start(c).await?;
+    wait_for_scrollback(&host.cfg, "OBSERVE_TAIL_OK").await?;
+    let obs = call(&host.cfg, "observe", |_| {}).await?;
+    assert_eq!(obs.code, "ok");
+    let data = obs.runner.ok_or("missing runner")?.data;
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains("OBSERVE_TAIL_OK"), "missing tail marker in bounded observe");
+    stop(host).await?;
+    Ok(())
+}
+
+// Regression test for BUG-023 (primary): Tier-2 auto-paste fires cleanly on a
+// native PTY displaying a real Antigravity CLI (`agy` 1.5.26) idle screen
+// (after exiting alt-screen trust modal + Kitty keyboard CSI + mode
+// placeholder), while still refusing delivery when a user draft is visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier2_auto_paste_fires_on_idle_agy_placeholder_and_blocks_on_draft() -> TestResult {
+    let home = tmp_home()?;
+    let paste_log = home.path().join("pasted.log");
+    let script = home.path().join("fake-agy.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, time
+out = sys.stdout.buffer
+rule = ("─" * 80).encode("utf-8")
+# 1. Boot trust modal on alt-screen, then exit alt-screen with Kitty CSI + idle auto placeholder.
+out.write(b"\x1b[?1049h\x1b[H\x1b[2J> Yes, I trust this folder\r\n  \xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 enter Confirm")
+out.flush()
+time.sleep(0.05)
+out.write(
+    b"\x1b[>4m\x1b[<1u\x1b[?1049l\x1b[>4;2m\x1b[>5u\x1b[?u\x1b[0 q\r\n"
+    + rule + b"\r\n"
+    + b"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n"
+    + rule + b"\r\n"
+    + b"? for shortcuts                                    auto \xc2\xb7 Gemini 4 Neon \xc2\xb7 xhigh\r\n"
+)
+out.flush()
+line = sys.stdin.readline()
+with open({:?}, "a", encoding="utf-8") as f:
+    f.write(line)
+# 2. Switch screen to active user draft: subsequent notice MUST stay queued.
+out.write(
+    b"\x1b[H\x1b[2J"
+    + rule + b"\r\n"
+    + b"> user draft in progress\r\n"
+    + rule + b"\r\n"
+    + b"? for shortcuts                                    auto \xc2\xb7 Gemini 4 Neon \xc2\xb7 xhigh\r\n"
+)
+out.flush()
+time.sleep(30)
+"#,
+            paste_log.display().to_string()
+        ),
+    )?;
+    let mut c = cfg(home.path(), "pty-agy-tier2")?;
+    c.mode = WireMode::Interactive;
+    c.interactive_delivery = sanctuary_wire::WireInteractiveDelivery::Auto;
+    c.cmd = Some(format!("python3 {}", script.display()));
+    let host = start(c).await?;
+
+    // Wait for Sanctuary to classify idle `agy` screen as Idle.
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.input_state == Some(sanctuary_wire::WireInputState::Idle)
+    })
+    .await?;
+
+    // Enqueue with 0 waiters -> Tier-2 must auto-paste and drain queue.
+    assert_eq!(enqueue(&host.cfg, "agy-1", "tier2-auto-paste-works").await?.code, "ok");
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.pending_interactive.is_empty()
+    })
+    .await?;
+    let pasted = std::fs::read_to_string(&paste_log)?;
+    assert!(
+        pasted.contains("tier2-auto-paste-works"),
+        "expected Tier-2 paste in log, got {pasted:?}"
+    );
+
+    // Wait for child to render active user draft -> input_state becomes Busy,
+    // and a second notice MUST remain queued (draft guard intact).
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.input_state == Some(sanctuary_wire::WireInputState::Busy)
+    })
+    .await?;
+    assert_eq!(enqueue(&host.cfg, "agy-2", "must-wait-for-draft").await?.code, "ok");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let st = status(&host.cfg).await?.state;
+    assert_eq!(
+        st.pending_interactive.len(),
+        1,
+        "draft guard must hold agy-2 while user draft is visible"
+    );
+
+    stop(host).await?;
+    Ok(())
+}

@@ -1270,7 +1270,8 @@ fn has_paste_indicator(line: &str) -> bool {
 fn prompt_content(line: &str) -> Option<(char, &str)> {
     let t = strip_box_chrome(line);
     if let Some(rest) = t.strip_prefix('>') {
-        Some(('>', rest.trim()))
+        let rest = rest.trim();
+        Some(('>', if is_agy_placeholder(rest) { "" } else { rest }))
     } else if let Some(rest) = t.strip_prefix('❯') {
         let rest = rest.trim();
         Some(('❯', if is_claude_placeholder(rest) { "" } else { rest }))
@@ -1302,6 +1303,47 @@ fn has_nonempty_corner_box_below(tail: &[&str], prompt_idx: usize) -> bool {
         }
     }
     false
+}
+
+const AGY_PLACEHOLDERS: [&str; 4] = [
+    "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "plan mode: research & plan only (shift+tab to cycle)",
+    "best-of-n mode: parallel arms, /model to pick models (shift+tab to cycle)",
+];
+
+/// Matches Antigravity CLI (`agy`) idle input-box placeholders: exact match
+/// (whitespace-normalized) or an exact truncated prefix (`>= 18` chars ending
+/// with `…`/`...`). Never matches arbitrary user text mentioning a mode name.
+fn is_agy_placeholder(s: &str) -> bool {
+    let l = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if l.is_empty() {
+        return true;
+    }
+    if AGY_PLACEHOLDERS.iter().any(|p| l == *p) {
+        return true;
+    }
+    if let Some(prefix) = l.strip_suffix('…').or_else(|| l.strip_suffix("...")) {
+        let prefix = prefix.trim_end();
+        if prefix.len() >= 18 && AGY_PLACEHOLDERS.iter().any(|p| p.starts_with(prefix)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_agy_footer(s: &str) -> bool {
+    let l = s.trim().to_lowercase();
+    l.starts_with("? for shortcuts")
+        || (l.contains(" · ")
+            && (l.starts_with("auto · ")
+                || l.starts_with("plan · ")
+                || l.starts_with("accept-edits · ")
+                || l.starts_with("best-of-n · ")))
 }
 
 fn is_claude_placeholder(s: &str) -> bool {
@@ -1346,10 +1388,11 @@ const ACTIVE_GENERATION_MARKERS: [&str; 5] = [
     "(alt+m to send immediately)",
 ];
 
-const MODAL_MARKERS: [&str; 6] = [
+const MODAL_MARKERS: [&str; 7] = [
     "enter to confirm",
     "enter to select",
     "↑/↓ to navigate",
+    "↑/↓ navigate",
     "enter continue · esc skip",
     "safeguards flagged this session",
     "☐ model switch",
@@ -1380,7 +1423,11 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
         }
     }
     for raw in tail {
-        let lower = raw.trim().to_lowercase();
+        let lower = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         if MODAL_MARKERS.iter().any(|m| lower.contains(m)) {
             return (false, "modal_menu");
         }
@@ -1407,11 +1454,30 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
     if is_modal_cursor_option(after) {
         return (false, "modal_menu");
     }
-    if !after.is_empty() {
-        return (false, "user_typing");
-    }
     let bottom_border = (idx + 1..tail.len()).find(|&j| is_box_border_line(tail[j]));
     let top_border = (0..idx).rev().find(|&k| is_box_border_line(tail[k]));
+    let paste_end = bottom_border.unwrap_or(tail.len());
+    let wrapped_agy_placeholder = if marker == '>' && !after.is_empty() {
+        let mut combined = after.to_owned();
+        let mut saw_continuation = false;
+        for raw in &tail[idx + 1..paste_end] {
+            let t = strip_box_chrome(raw);
+            if bottom_border.is_none() && is_agy_footer(t) {
+                break;
+            }
+            if !t.is_empty() {
+                combined.push(' ');
+                combined.push_str(t);
+                saw_continuation = true;
+            }
+        }
+        saw_continuation && is_agy_placeholder(&combined)
+    } else {
+        false
+    };
+    if !after.is_empty() && !wrapped_agy_placeholder {
+        return (false, "user_typing");
+    }
     if let (Some(top), Some(bottom)) = (top_border, bottom_border)
         && is_paired_box_borders(tail[top], tail[bottom])
         && tail[top + 1..idx]
@@ -1444,20 +1510,24 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
         }
     }
     let paste_start = top_border.map_or_else(|| idx.saturating_sub(4), |t| t + 1);
-    let paste_end = bottom_border.unwrap_or(tail.len());
     if tail[paste_start..paste_end]
         .iter()
         .any(|raw| has_paste_indicator(raw))
     {
         return (false, "user_typing_multiline");
     }
-    for raw in &tail[idx + 1..paste_end] {
-        let t = strip_box_chrome(raw);
-        if codex && is_codex_footer(t) {
-            break;
-        }
-        if !t.is_empty() {
-            return (false, "user_typing_multiline");
+    if !wrapped_agy_placeholder {
+        for raw in &tail[idx + 1..paste_end] {
+            let t = strip_box_chrome(raw);
+            if codex && is_codex_footer(t) {
+                break;
+            }
+            if bottom_border.is_none() && marker == '>' && is_agy_footer(t) {
+                break;
+            }
+            if !t.is_empty() {
+                return (false, "user_typing_multiline");
+            }
         }
     }
     (true, "input_empty")
@@ -2437,5 +2507,113 @@ message = "Updated soft notice."
 
         let scrolled_bordered_paste = "Transcript line\n> \nAssistant replied.\n╭────────────────────────╮\n│ line 15 of huge paste  │\n│ line 16 of huge paste  │\n╰────────────────────────╯";
         assert_eq!(is_input_ready(scrolled_bordered_paste), (false, "user_typing_multiline"));
+    }
+
+    // Claim (BUG-023): real Antigravity CLI (`agy` 1.5.26) idle screens across
+    // all agent modes (auto, plan, accept-edits, best-of-n, default, narrow
+    // truncated/wrapped placeholder, borderless footer) classify as
+    // `input_empty`, while active drafts, multiline pastes, generation, and
+    // `agy` modals (trust, slash menu, /model) remain strictly blocked.
+    #[test]
+    fn is_input_ready_handles_real_agy_tui_screens() {
+        let rule = "─".repeat(80);
+        // Real captured `agy` 1.5.26 idle screen (auto mode + dismissible tip banner).
+        let agy_idle_auto = format!(
+            "      ▄▀▀▄        Antigravity CLI 1.5.26\n\
+             {rule}\n\
+              ┃ Auto is now the default agent mode\n\
+              ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.\n\
+              ┃ esc to dismiss\n\
+             {rule}\n\
+             > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+             {rule}\n\
+             ? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+        );
+        assert_eq!(is_input_ready(&agy_idle_auto), (true, "input_empty"));
+
+        for placeholder in [
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            "Plan mode: research & plan only (shift+tab to cycle)",
+            "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+            "",
+            "Auto mode: edits & safe commands auto-appro…",
+            "Plan mode: research & plan only...",
+        ] {
+            let screen = format!(
+                "Assistant replied cleanly.\n{rule}\n> {placeholder}\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+            );
+            assert_eq!(
+                is_input_ready(&screen),
+                (true, "input_empty"),
+                "idle agy placeholder {placeholder:?} should be ready"
+            );
+        }
+
+        // Narrow terminal wrapped `agy` placeholder inside horizontal rules.
+        let wrapped = format!(
+            "{rule}\n> Auto mode: edits & safe commands auto-approved\n  (shift+tab to cycle)\n{rule}\n? for shortcuts"
+        );
+        assert_eq!(is_input_ready(&wrapped), (true, "input_empty"));
+
+        // Borderless `agy` footer directly below empty prompt.
+        let borderless = "Assistant done.\n>\n? for shortcuts   auto · Gemini 4 Neon · xhigh";
+        assert_eq!(is_input_ready(borderless), (true, "input_empty"));
+
+        // Negative: single-line user drafts (including text starting with mode prefix).
+        for draft in [
+            "hello draft",
+            "Auto mode: please fix the auth bug",
+            "Plan mode: inspect server.rs",
+            "auto mode...",
+        ] {
+            let screen = format!(
+                "{rule}\n> {draft}\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+            );
+            assert_eq!(
+                is_input_ready(&screen),
+                (false, "user_typing"),
+                "draft {draft:?} must block Tier-2 paste"
+            );
+        }
+
+        // Negative: multiline user draft inside `agy` rules.
+        let agy_multiline = format!(
+            "{rule}\n> first line\n  second line\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        );
+        assert_eq!(is_input_ready(&agy_multiline), (false, "user_typing"));
+        let agy_multiline_blank_first = format!(
+            "{rule}\n> \n  second line\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        );
+        assert_eq!(
+            is_input_ready(&agy_multiline_blank_first),
+            (false, "user_typing_multiline")
+        );
+        // Pasted `? for shortcuts` inside a bordered box must NOT bypass multiline guard.
+        let pasted_footer_in_box = format!("{rule}\n> \n? for shortcuts\n{rule}");
+        assert_eq!(
+            is_input_ready(&pasted_footer_in_box),
+            (false, "user_typing_multiline")
+        );
+
+        // Negative: `agy` generating / tool execution.
+        let agy_generating = format!(
+            "⣷  Generating...\n{rule}\n> \n{rule}\nesc to cancel                                      auto · Gemini 4 Neon · xhigh"
+        );
+        assert_eq!(is_input_ready(&agy_generating), (false, "agent_generating"));
+
+        // Negative: real `agy` modals (trust dialog, slash completion menu, /model modal).
+        let agy_trust_modal = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm";
+        assert_eq!(is_input_ready(agy_trust_modal), (false, "modal_menu"));
+
+        let agy_slash_menu = format!(
+            "{rule}\n> /add-dir               Add a directory to the workspace\n  /model                 Set a model\n  ↑/↓  Navigate ·  enter  Select ·  tab  Complete\n{rule}"
+        );
+        assert_eq!(is_input_ready(&agy_slash_menu), (false, "modal_menu"));
+
+        let agy_model_modal = format!(
+            "{rule}\n>\n{rule}\nSwitch Model\nSearch:\n> Gemini 4 Neon      (current)\n  Claude Opus 5.5\nKeyboard:  ↑/↓   Navigate    ←/→   Effort    enter   Select    esc   Go Back"
+        );
+        assert_eq!(is_input_ready(&agy_model_modal), (false, "modal_menu"));
     }
 }

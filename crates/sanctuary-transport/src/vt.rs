@@ -12,6 +12,13 @@ enum Parse {
     Charset,
 }
 
+struct SavedScreen {
+    grid: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+    saved: (usize, usize),
+}
+
 pub(crate) struct Screen {
     rows: usize,
     cols: usize,
@@ -22,6 +29,7 @@ pub(crate) struct Screen {
     params: Vec<u8>,
     utf8: Vec<u8>,
     saved: (usize, usize),
+    alt_saved: Option<SavedScreen>,
 }
 
 impl Screen {
@@ -38,20 +46,32 @@ impl Screen {
             params: Vec::new(),
             utf8: Vec::new(),
             saved: (0, 0),
+            alt_saved: None,
+        }
+    }
+
+    fn resize_grid(grid: &mut Vec<Vec<char>>, rows: usize, cols: usize) {
+        for line in grid.iter_mut() {
+            line.resize(cols, ' ');
+        }
+        while grid.len() > rows {
+            grid.remove(0);
+        }
+        while grid.len() < rows {
+            grid.push(vec![' '; cols]);
         }
     }
 
     pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
         let rows = usize::from(rows.max(2));
         let cols = usize::from(cols.max(10));
-        for line in &mut self.grid {
-            line.resize(cols, ' ');
-        }
-        while self.grid.len() > rows {
-            self.grid.remove(0);
-        }
-        while self.grid.len() < rows {
-            self.grid.push(vec![' '; cols]);
+        Self::resize_grid(&mut self.grid, rows, cols);
+        if let Some(alt) = &mut self.alt_saved {
+            Self::resize_grid(&mut alt.grid, rows, cols);
+            alt.row = alt.row.min(rows - 1);
+            alt.col = alt.col.min(cols - 1);
+            alt.saved.0 = alt.saved.0.min(rows - 1);
+            alt.saved.1 = alt.saved.1.min(cols - 1);
         }
         self.rows = rows;
         self.cols = cols;
@@ -128,6 +148,44 @@ impl Screen {
     }
 
     fn csi(&mut self, final_byte: u8) {
+        let has_intermediate = self.params.iter().any(|&b| (0x20..=0x2f).contains(&b));
+        if has_intermediate {
+            return;
+        }
+        let prefix = self.params.first().copied();
+        if matches!(prefix, Some(b'?' | b'>' | b'<' | b'=')) {
+            if prefix == Some(b'?') && matches!(final_byte, b'h' | b'l') {
+                let params = self.params();
+                if params.iter().any(|&m| matches!(m, 47 | 1047 | 1049)) {
+                    if final_byte == b'h' {
+                        if self.alt_saved.is_none() {
+                            let grid = std::mem::replace(
+                                &mut self.grid,
+                                vec![vec![' '; self.cols]; self.rows],
+                            );
+                            self.alt_saved = Some(SavedScreen {
+                                grid,
+                                row: self.row,
+                                col: self.col,
+                                saved: self.saved,
+                            });
+                            self.row = 0;
+                            self.col = 0;
+                            self.saved = (0, 0);
+                        }
+                    } else if let Some(alt) = self.alt_saved.take() {
+                        self.grid = alt.grid;
+                        self.row = alt.row;
+                        self.col = alt.col;
+                        self.saved = alt.saved;
+                        self.clamp_cursor();
+                    }
+                }
+            }
+            // Never dispatch private CSI sequences (e.g. Kitty keyboard
+            // `\x1b[>5u`, `\x1b[<1u`, `\x1b[?u`) to standard cursor ops.
+            return;
+        }
         let params = self.params();
         let p = |i: usize, default: usize| -> usize {
             match params.get(i).copied() {
@@ -420,5 +478,43 @@ mod tests {
         screen.feed(b"\x1b8\x1b[KX\x1b[uY");
         assert!(screen.row < screen.rows);
         assert!(screen.col <= screen.cols);
+    }
+
+    // Claim (BUG-023): private CSI sequences (Kitty keyboard `\x1b[>5u`,
+    // `\x1b[<1u`, `\x1b[?u`) never trigger SCORC cursor restore, and entering
+    // + exiting alt-screen (`\x1b[?1049h`..`\x1b[?1049l`) restores the primary
+    // grid cleanly so closed `agy` modals leave zero ghost lines in `text()`.
+    #[test]
+    fn alt_screen_and_kitty_private_csi_preserve_idle_agy_screen() {
+        let mut screen = Screen::new(20, 120);
+        // Enter alt-screen and draw a trust modal (as `agy` does on boot).
+        screen.feed(b"\x1b[?1049h\x1b[H\x1b[2JDo you trust?\r\n> Yes, I trust this folder\r\n  \xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 enter Confirm");
+        assert!(screen.text().contains("Navigate"));
+        assert_eq!(
+            crate::unstuck::is_input_ready(&screen.text()),
+            (false, "modal_menu")
+        );
+        // Resize while inside alt-screen must also keep primary screen valid.
+        screen.resize(24, 120);
+        // Leave alt-screen with Kitty keyboard sequences and draw idle `agy` TUI.
+        screen.feed(
+            concat!(
+                "\x1b[>4m\x1b[<1u\x1b[?1049l\x1b[>4;2m\x1b[>5u\x1b[?u\x1b[0 q",
+                "\r\nAntigravity CLI 1.5.26\r\n",
+                "────────────────────────────────────────────────────────────────────────────────\r\n",
+                "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n",
+                "────────────────────────────────────────────────────────────────────────────────\r\n",
+                "? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+            )
+            .as_bytes(),
+        );
+        let rendered = screen.text();
+        assert!(!rendered.contains("Yes, I trust"), "ghost modal leaked: {rendered}");
+        assert!(!rendered.contains("Navigate"), "ghost footer leaked: {rendered}");
+        assert_eq!(
+            crate::unstuck::is_input_ready(&rendered),
+            (true, "input_empty"),
+            "idle agy screen after alt-screen exit was not input_empty:\n{rendered}"
+        );
     }
 }

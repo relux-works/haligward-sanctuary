@@ -71,6 +71,75 @@ fn response(code: impl Into<String>, state: State) -> Response {
     }
 }
 
+/// Trims `resp.runner.data` so an `observe` `Response` is guaranteed to encode
+/// within `MAX_FRAME_BYTES` (avoiding `frame_too_large` -> socket EOF ->
+/// `host_response_unknown`).
+///
+/// - Native interactive replay (`keep_tail == true`): retains the newest UTF-8-
+///   aligned tail of `session.replay()`.
+/// - Headless `output_log` (`keep_tail == false`): retains the longest prefix
+///   from `start_offset`, setting `offset = start_offset + taken` and
+///   `at_tail = false` so callers can stream incrementally.
+pub(crate) fn bound_observe_response(
+    mut resp: Response,
+    keep_tail: bool,
+    start_offset: i64,
+) -> Response {
+    resp = bound_response(resp);
+    if ipc::encode(&resp).is_ok() {
+        return resp;
+    }
+    let Some(runner) = resp.runner.as_mut() else {
+        return resp;
+    };
+    let raw = std::mem::take(&mut runner.data).0.unwrap_or_default();
+    if raw.is_empty() {
+        return resp;
+    }
+    if !keep_tail {
+        runner.at_tail = false;
+    }
+    let base_len = match ipc::encode(&resp) {
+        Ok(frame) => frame.len(),
+        Err(_) => {
+            resp.state = crate::host::compact_wait_offer_state(
+                &resp.state,
+                usize::try_from(resp.state.wait_subscribers).unwrap_or(0),
+                resp.state.background_work,
+            );
+            match ipc::encode(&resp) {
+                Ok(frame) => frame.len(),
+                Err(_) => return resp,
+            }
+        }
+    };
+    // Leave small margin for `offset` digit changes and base64 padding.
+    let avail_b64 = MAX_FRAME_BYTES.saturating_sub(base_len.saturating_add(32));
+    let mut cap = (avail_b64 / 4).saturating_mul(3).min(raw.len());
+    loop {
+        let slice = if keep_tail {
+            let mut from = raw.len().saturating_sub(cap);
+            while from < raw.len() && (raw[from] & 0xc0) == 0x80 {
+                from += 1;
+            }
+            &raw[from..]
+        } else {
+            &raw[..cap]
+        };
+        if let Some(r) = resp.runner.as_mut() {
+            r.data = GoBytes::from(slice.to_vec());
+            if !keep_tail {
+                r.offset = start_offset.saturating_add(i64::try_from(slice.len()).unwrap_or(0));
+                r.at_tail = slice.len() == raw.len();
+            }
+        }
+        if ipc::encode(&resp).is_ok() || cap == 0 {
+            return resp;
+        }
+        cap = cap.saturating_sub(256);
+    }
+}
+
 fn bound_response(mut resp: Response) -> Response {
     if ipc::encode(&resp).is_ok() {
         return resp;
@@ -152,6 +221,7 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         return response("host_unavailable", state);
     }
     let mut runner = None;
+    let mut observe_bounds = None;
     let mut interrupted = Vec::new();
     let result: Result<(), TransportError> = match op {
         ControlOp::Status => {
@@ -163,7 +233,9 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         | ControlOp::ReminderList
         | ControlOp::ModelStatus => Ok(()),
         ControlOp::Observe => {
-            runner = Some(host.op_observe(req.offset));
+            let (obs, is_native, start) = host.op_observe(req.offset);
+            runner = Some(obs);
+            observe_bounds = Some((is_native, start));
             Ok(())
         }
         ControlOp::Enqueue => host.op_enqueue(req).await.map(|p| interrupted = p),
@@ -201,7 +273,7 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         Ok(()) => "ok".to_owned(),
         Err(e) => error_code(&e),
     };
-    Response {
+    let resp = Response {
         code,
         state: host.snapshot(),
         runner,
@@ -216,6 +288,11 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         } else {
             None
         },
+    };
+    if let Some((is_native, start)) = observe_bounds {
+        bound_observe_response(resp, is_native, start)
+    } else {
+        resp
     }
 }
 
@@ -1073,4 +1150,89 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
     }
     host.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bound_observe_response;
+    use crate::ipc;
+    use sanctuary_wire::{GoBytes, MAX_FRAME_BYTES, Response, RunnerResponse, State};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn bound_observe_response_caps_native_tail_and_headless_prefix() -> TestResult {
+        // 1. Huge native replay (200 KiB of multi-byte UTF-8 + tail marker):
+        //    must fit within MAX_FRAME_BYTES, preserve UTF-8 boundary, and keep tail.
+        let mut native_raw = "─".repeat(68_000).into_bytes();
+        native_raw.extend_from_slice(b"TAIL_MARKER_END\n");
+        let native_resp = Response {
+            code: "ok".into(),
+            state: State {
+                execution: "cto".into(),
+                ..State::default()
+            },
+            runner: Some(RunnerResponse {
+                code: "ok".into(),
+                data: GoBytes::from(native_raw),
+                at_tail: true,
+                ..RunnerResponse::default()
+            }),
+            ..Response::default()
+        };
+        let bounded = bound_observe_response(native_resp, true, 0);
+        let frame = ipc::encode(&bounded)?;
+        assert!(frame.len() <= MAX_FRAME_BYTES);
+        let data: &[u8] = &bounded.runner.as_ref().ok_or("missing runner")?.data;
+        assert!(!data.is_empty());
+        assert_eq!(data[0] & 0xc0, 0xc0, "leading byte should be valid UTF-8 start");
+        assert!(std::str::from_utf8(data)?.ends_with("TAIL_MARKER_END\n"));
+
+        // 2. Huge headless output_log (64 KiB from offset 100):
+        //    must keep prefix, set at_tail=false, and advance offset accurately.
+        let headless_raw = vec![b'x'; 64 * 1024];
+        let headless_resp = Response {
+            code: "ok".into(),
+            state: State {
+                execution: "lead".into(),
+                ..State::default()
+            },
+            runner: Some(RunnerResponse {
+                code: "ok".into(),
+                data: GoBytes::from(headless_raw.clone()),
+                offset: 100 + headless_raw.len() as i64,
+                base_offset: 100,
+                at_tail: true,
+                ..RunnerResponse::default()
+            }),
+            ..Response::default()
+        };
+        let bounded = bound_observe_response(headless_resp, false, 100);
+        let frame = ipc::encode(&bounded)?;
+        assert!(frame.len() <= MAX_FRAME_BYTES);
+        let runner = bounded.runner.as_ref().ok_or("missing runner")?;
+        assert!(!runner.at_tail);
+        assert!(runner.data.len() > 30_000 && runner.data.len() < headless_raw.len());
+        assert_eq!(runner.offset, 100 + runner.data.len() as i64);
+
+        // 3. Positive control: small observe payload stays untouched.
+        let small = Response {
+            code: "ok".into(),
+            state: State {
+                execution: "small".into(),
+                ..State::default()
+            },
+            runner: Some(RunnerResponse {
+                code: "ok".into(),
+                data: GoBytes::from(b"hello".to_vec()),
+                offset: 5,
+                at_tail: true,
+                ..RunnerResponse::default()
+            }),
+            ..Response::default()
+        };
+        let bounded = bound_observe_response(small.clone(), true, 0);
+        assert_eq!(bounded, small);
+        Ok(())
+    }
 }

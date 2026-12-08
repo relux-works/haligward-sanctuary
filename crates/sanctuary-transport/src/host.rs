@@ -2834,30 +2834,36 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) fn op_observe(&self, offset: i64) -> RunnerResponse {
+    pub(crate) fn op_observe(&self, offset: i64) -> (RunnerResponse, bool, i64) {
         let inner = self.lock();
         let base = inner.output_base;
         let end = base + i64::try_from(inner.output_log.len()).unwrap_or(0);
         let start = offset.clamp(base, end);
         let from = usize::try_from(start - base).unwrap_or(0);
+        let mut is_native = false;
         let mut data = inner.output_log[from..].to_vec();
         if let Some(Interactive::Native(session)) = lock(&self.interactive).as_ref() {
             data = session.replay();
+            is_native = true;
         }
-        RunnerResponse {
-            protocol_version: sanctuary_wire::RUNNER_PROTOCOL_VERSION,
-            write_receipt_version: sanctuary_wire::RUNNER_WRITE_RECEIPT_VERSION,
-            code: "ok".to_owned(),
-            instance: inner.state.runner_instance.clone(),
-            epoch: inner.state.epoch,
-            pid: inner.state.runner_pid,
-            data: GoBytes::from(data),
-            offset: end,
-            base_offset: base,
-            at_tail: true,
-            writes: inner.runner_writes,
-            ..RunnerResponse::default()
-        }
+        (
+            RunnerResponse {
+                protocol_version: sanctuary_wire::RUNNER_PROTOCOL_VERSION,
+                write_receipt_version: sanctuary_wire::RUNNER_WRITE_RECEIPT_VERSION,
+                code: "ok".to_owned(),
+                instance: inner.state.runner_instance.clone(),
+                epoch: inner.state.epoch,
+                pid: inner.state.runner_pid,
+                data: GoBytes::from(data),
+                offset: end,
+                base_offset: base,
+                at_tail: true,
+                writes: inner.runner_writes,
+                ..RunnerResponse::default()
+            },
+            is_native,
+            start,
+        )
     }
 
     /// `stop`: core `request_stop`, stop runner (term -> SIGTERM -> SIGKILL)
