@@ -761,6 +761,11 @@ async fn up(args: &[String]) -> Result<u8> {
             fresh: bool,
             seats: &'a [transport::UpSeatResult],
         }
+        for r in &results {
+            if let Some(skip) = &r.quarantine_skipped {
+                warn_quarantine_skipped(&r.seat, skip);
+            }
+        }
         match to_go_json_pretty(&UpReport {
             home_dir: &home_dir,
             dry_run,
@@ -779,10 +784,7 @@ async fn up(args: &[String]) -> Result<u8> {
         }
         for r in &results {
             if let Some(skip) = &r.quarantine_skipped {
-                eprintln!(
-                    "[WARN] {}: skipped --continue/--resume because runtime.json quarantined {} (reason={}, at={}); starting fresh session",
-                    r.seat, skip.conversation_id, skip.reason, skip.quarantined_at
-                );
+                warn_quarantine_skipped(&r.seat, skip);
             }
             warn_startup_attachments(&r.seat, r.startup_attachments.as_ref());
             if !r.ok {
@@ -1191,6 +1193,27 @@ async fn freeze(command: &str, args: &[String]) -> Result<u8> {
     )?;
     Ok(response_exit(&response))
 }
+fn warn_quarantine_skipped(seat: &str, skip: &transport::QuarantineSkipped) {
+    let conv = if skip.conversation_id.trim().is_empty() {
+        "<unknown>"
+    } else {
+        skip.conversation_id.trim()
+    };
+    let reason = if skip.reason.trim().is_empty() {
+        "unknown"
+    } else {
+        skip.reason.trim()
+    };
+    let at = if skip.quarantined_at.trim().is_empty() {
+        "unknown"
+    } else {
+        skip.quarantined_at.trim()
+    };
+    eprintln!(
+        "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined {conv} (reason={reason}, at={at}); starting fresh session (--resume new); clear with: haligward up {seat} --fresh --attach"
+    );
+}
+
 fn warn_startup_attachments(seat: &str, summary: Option<&StartupAttachments>) {
     if let Some(banner) = summary.and_then(|sa| format_degraded_attachments_banner(seat, sa)) {
         eprintln!("{banner}");

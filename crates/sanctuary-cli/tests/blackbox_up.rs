@@ -1000,36 +1000,79 @@ fn up_json_errors_keep_the_exit_code_and_have_one_envelope() -> Res<()> {
 #[test]
 fn up_reports_quarantine_skipped_for_requested_continuation() -> Res<()> {
     let sb = Sandbox::new()?;
-    let seat = "worker";
     let fake = sb.fake_str()?;
     let timestamp = "2026-01-01T00:00:00Z";
-    sb.write_seat(seat, &json!({
-        "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":"continue",
+    for (seat, resume_mode) in [("worker-cont", "continue"), ("worker-last", "last")] {
+        sb.write_seat(seat, &json!({
+            "version":"launch-spec/v1", "seat":seat, "harness":"codex", "resume":resume_mode,
+        }), Some(&json!({
+            "version":"seat-runtime/v1", "seat":seat, "quarantined_conversation_id":"saved",
+            "quarantined_reason":"content_safety_poisoned", "quarantined_at":timestamp,
+        })))?;
+        let expected_warn = format!(
+            "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined saved (reason=content_safety_poisoned, at={timestamp}); starting fresh session (--resume new); clear with: haligward up {seat} --fresh --attach"
+        );
+        let human = sb.up(&[seat, "--dry-run", "--json=false", "--haligward-bin", &fake])?;
+        assert!(human.status.success(), "{}", text(&human));
+        assert!(
+            String::from_utf8(human.stderr)?.lines().any(|line| line == expected_warn),
+            "missing expected quarantine warning for {seat}"
+        );
+        for fresh in [false, true] {
+            let mut args = vec![seat, "--dry-run", "--json", "--haligward-bin", &fake];
+            if fresh { args.push("--fresh"); }
+            let out = sb.up(&args)?;
+            assert!(out.status.success(), "{}", text(&out));
+            let stderr = String::from_utf8(out.stderr)?;
+            let report: Value = serde_json::from_slice(&out.stdout)?;
+            let row = seat_report(&report, seat)?;
+            if fresh {
+                assert!(row.get("quarantine_skipped").is_none());
+                assert!(stderr.is_empty(), "unexpected stderr on --fresh: {stderr}");
+            } else {
+                assert_eq!(row["quarantine_skipped"], json!({
+                    "conversation_id":"saved", "reason":"content_safety_poisoned", "quarantined_at":timestamp,
+                }));
+                assert!(
+                    stderr.lines().any(|line| line == expected_warn),
+                    "missing expected quarantine warning in --json stderr for {seat}: {stderr}"
+                );
+            }
+            let argv = json_strings(&row["haligward_args"]);
+            assert!(
+                argv.windows(2).any(|w| w == ["--resume", "new"]),
+                "expected --resume new for {seat} (fresh={fresh}): {argv:?}"
+            );
+            assert!(!argv.iter().any(|arg| matches!(arg.as_str(), "--continue" | "saved")));
+        }
+    }
+    // Negative control: unquarantined seats resume normally with zero quarantine warning.
+    sb.write_seat("healthy-id", &json!({
+        "version":"launch-spec/v1", "seat":"healthy-id", "harness":"codex", "resume":"last",
     }), Some(&json!({
-        "version":"seat-runtime/v1", "seat":seat, "quarantined_conversation_id":"saved",
-        "quarantined_reason":"content_safety_poisoned", "quarantined_at":timestamp,
+        "version":"seat-runtime/v1", "seat":"healthy-id", "last_conversation_id":"conv-ok",
     })))?;
-    let human = sb.up(&[seat, "--dry-run", "--json=false", "--haligward-bin", &fake])?;
-    assert!(human.status.success(), "{}", text(&human));
-    assert!(String::from_utf8(human.stderr)?.lines().any(|line| line == format!(
-        "[WARN] worker: skipped --continue/--resume because runtime.json quarantined saved (reason=content_safety_poisoned, at={timestamp}); starting fresh session"
-    )));
-    for fresh in [false, true] {
-        let mut args = vec![seat, "--dry-run", "--json", "--haligward-bin", &fake];
-        if fresh { args.push("--fresh"); }
-        let out = sb.up(&args)?;
+    sb.write_seat("healthy-cont", &json!({
+        "version":"launch-spec/v1", "seat":"healthy-cont", "harness":"codex", "resume":"continue",
+    }), None)?;
+    for (seat, expected_pair, expected_single) in [
+        ("healthy-id", Some(["--resume", "conv-ok"]), None),
+        ("healthy-cont", None, Some("--continue")),
+    ] {
+        let out = sb.up(&[seat, "--dry-run", "--json", "--haligward-bin", &fake])?;
         assert!(out.status.success(), "{}", text(&out));
+        assert!(out.stderr.is_empty(), "unexpected stderr for unquarantined {seat}");
         let report: Value = serde_json::from_slice(&out.stdout)?;
         let row = seat_report(&report, seat)?;
-        if fresh {
-            assert!(row.get("quarantine_skipped").is_none());
-        } else {
-            assert_eq!(row["quarantine_skipped"], json!({
-                "conversation_id":"saved", "reason":"content_safety_poisoned", "quarantined_at":timestamp,
-            }));
-        }
+        assert!(row.get("quarantine_skipped").is_none());
         let argv = json_strings(&row["haligward_args"]);
-        assert!(!argv.iter().any(|arg| matches!(arg.as_str(), "--resume" | "--continue")));
+        if let Some(pair) = expected_pair {
+            assert!(argv.windows(2).any(|w| w == pair), "{argv:?}");
+        }
+        if let Some(flag) = expected_single {
+            assert!(argv.iter().any(|a| a == flag), "{argv:?}");
+        }
+        assert!(!argv.windows(2).any(|w| w == ["--resume", "new"]), "{argv:?}");
     }
     Ok(())
 }
@@ -1095,7 +1138,14 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
     assert_eq!(row["action"], "restarted");
     assert_eq!(row["quarantine_skipped"]["conversation_id"], "late-id");
     let args = json_strings(&row["haligward_args"]);
-    assert!(args.iter().all(|arg| !matches!(arg.as_str(), "--resume" | "--continue" | "late-id")));
+    assert!(args.windows(2).any(|w| w == ["--resume", "new"]), "{args:?}");
+    assert!(args.iter().all(|arg| !matches!(arg.as_str(), "--continue" | "late-id")));
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr.contains("quarantined late-id")
+            && stderr.contains("haligward up late-quarantine --fresh --attach"),
+        "expected quarantine warning on stderr: {stderr}"
+    );
     let calls = sb.wait_invocations(1)?;
     assert_eq!(calls.first().map(|(_, argv, _)| argv), Some(&args));
     assert!(sb.run(&["stop", "--execution", seat])?.status.success());
@@ -1343,11 +1393,9 @@ fn up_fresh_restarts_live_seat_and_keeps_durable_state() -> Res<()> {
     assert_eq!(plan["dry_run"], true);
     let planned = seat_report(&plan, seat)?;
     assert_eq!(planned["action"], "dry_run");
-    assert!(
-        json_strings(&planned["haligward_args"])
-            .iter()
-            .all(|a| a != "--resume" && a != "--continue")
-    );
+    let planned_args = json_strings(&planned["haligward_args"]);
+    assert!(planned_args.windows(2).any(|w| w == ["--resume", "new"]), "{planned_args:?}");
+    assert!(planned_args.iter().all(|a| a != "--continue" && a != "conv-1"));
     assert_eq!(std::fs::read(&rt_path)?, before);
     assert_eq!(sb.status(seat)?["state"]["epoch"], epoch);
 
@@ -1370,7 +1418,8 @@ fn up_fresh_restarts_live_seat_and_keeps_durable_state() -> Res<()> {
         .find(|(p, _, _)| *p != pid)
         .ok_or("no new workload")?;
     assert_eq!(*argv, json_strings(&row["haligward_args"]));
-    assert!(argv.iter().all(|a| a != "--continue" && a != "--resume"));
+    assert!(argv.windows(2).any(|w| w == ["--resume", "new"]), "{argv:?}");
+    assert!(argv.iter().all(|a| a != "--continue" && a != "conv-1"));
     let rt: Value = serde_json::from_slice(&std::fs::read(&rt_path)?)?;
     let mut wanted = runtime;
     wanted

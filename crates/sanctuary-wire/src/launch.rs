@@ -337,22 +337,36 @@ impl RuntimeSnapshot {
     }
 }
 
-/// Resume flags for `haligward run`: `""`/`new` start fresh, `last`/`continue`
-/// resume the recorded conversation (or `--continue` without a valid one).
-/// Quarantine disables implicit continuation when no valid ID is recorded
-/// and blocks explicit resumption of the quarantined ID. If the recorded ID
-/// is the quarantined ID, all resume flags are disabled. `runtime` must
-/// already be checked with [`RuntimeSnapshot::is_valid_for`].
+/// Resume flags for `haligward run`:
+/// - `""` without quarantine omits resume flags (backward-compatible)
+/// - `"new"` (case-insensitive) emits `["--resume", "new"]` so `haligward run
+///   --seat <seat>` never falls back to a saved `resume` field in `launch.json`
+/// - `"last"` / `"continue"` resolves to `["--resume", id]` for a valid
+///   unquarantined `last_conversation_id`, `["--resume", "new"]` when
+///   quarantined, or `["--continue"]` otherwise
+/// - explicit `<id>` resolves to `["--resume", "new"]` when quarantined (either
+///   `last_conversation_id == quarantined_conversation_id` or
+///   `quarantined_conversation_id == <id>`), else `["--resume", <id>]`
+///
+/// `runtime` must already be checked with [`RuntimeSnapshot::is_valid_for`].
 pub fn resume_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnapshot>) -> Vec<String> {
+    let fresh = || vec!["--resume".to_owned(), "new".to_owned()];
     let resume = spec.resume.trim();
-    if resume.is_empty() || resume.eq_ignore_ascii_case("new") {
-        return Vec::new();
+    if resume.eq_ignore_ascii_case("new") {
+        return fresh();
+    }
+    if resume.is_empty() {
+        return if runtime.is_some_and(RuntimeSnapshot::is_quarantined) {
+            fresh()
+        } else {
+            Vec::new()
+        };
     }
     if runtime.is_some_and(|rt| {
-        !rt.quarantined_conversation_id.is_empty()
+        !rt.quarantined_conversation_id.trim().is_empty()
             && rt.last_conversation_id.trim() == rt.quarantined_conversation_id.trim()
     }) {
-        return Vec::new();
+        return fresh();
     }
     if resume.eq_ignore_ascii_case("last") || resume.eq_ignore_ascii_case("continue") {
         let recorded = runtime
@@ -362,14 +376,15 @@ pub fn resume_args(spec: &LaunchSpec, runtime: Option<&RuntimeSnapshot>) -> Vec<
             .filter(|id| !id.is_empty() && valid_option_value(id));
         return match recorded {
             Some(id) => vec!["--resume".to_owned(), id.to_owned()],
-            None if runtime.is_some_and(RuntimeSnapshot::is_quarantined) => Vec::new(),
+            None if runtime.is_some_and(RuntimeSnapshot::is_quarantined) => fresh(),
             None => vec!["--continue".to_owned()],
         };
     }
     if runtime.is_some_and(|rt| {
-        !rt.quarantined_conversation_id.is_empty() && rt.quarantined_conversation_id.trim() == resume
+        !rt.quarantined_conversation_id.trim().is_empty()
+            && rt.quarantined_conversation_id.trim() == resume
     }) {
-        return Vec::new();
+        return fresh();
     }
     vec!["--resume".to_owned(), resume.to_owned()]
 }

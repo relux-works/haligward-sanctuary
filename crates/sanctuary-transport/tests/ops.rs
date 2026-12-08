@@ -130,7 +130,9 @@ async fn startup_attachments_refresh_on_tick_and_status_and_feed_doctor_and_up()
     let reports = run_up(options).await?;
     let report = reports.first().ok_or("no up report")?;
     assert!(report.ok && report.action == "dry_run");
-    assert!(!report.haligward_args.iter().any(|a| matches!(a.as_str(), "--continue" | "--resume")));
+    assert!(report.quarantine_skipped.is_none());
+    assert!(report.haligward_args.windows(2).any(|w| w == ["--resume", "new"]));
+    assert!(!report.haligward_args.iter().any(|a| a == "--continue" || a == "active-id"));
     assert!(report.sanctuary_args.iter().any(|a| a == "--resume-stopped=true"));
     assert_eq!(report.startup_attachments.as_ref().map(|s| s.overall_status.as_str()), Some("degraded"));
     assert_eq!(std::fs::read_to_string(offline.join("runtime.json"))?, snapshot);

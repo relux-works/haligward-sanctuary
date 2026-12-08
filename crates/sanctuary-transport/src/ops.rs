@@ -904,7 +904,7 @@ pub fn build_up_launch_with_plan(
         let quarantine_skipped = runtime
             .filter(|rt| {
                 rt.is_quarantined()
-                    && resume.is_empty()
+                    && resume.as_slice() == ["--resume", "new"]
                     && !spec.resume.trim().is_empty()
                     && !spec.resume.trim().eq_ignore_ascii_case("new")
             })
@@ -1550,7 +1550,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             }
         };
         if opts.fresh {
-            spec.resume.clear();
+            spec.resume = "new".to_owned();
         }
         let backend = opts
             .backend
@@ -2380,6 +2380,57 @@ mod tests {
         );
         let minimal = LaunchSpec { seat: "w".into(), harness: "codex_cli".into(), ..LaunchSpec::default() };
         assert_eq!(build_haligward_run_args(&minimal, None), strings(&["run", "codex_cli", "--seat", "w", "--no-save"]));
+
+        // Explicit resume="new" and quarantined runtimes emit ["--resume", "new"]
+        // so `haligward run --seat` cannot fall back to saved `launch.json` resume.
+        let fresh_spec = LaunchSpec { resume: "new".into(), ..minimal.clone() };
+        assert_eq!(
+            build_haligward_run_args(&fresh_spec, None),
+            strings(&["run", "codex_cli", "--seat", "w", "--resume", "new", "--no-save"])
+        );
+        let quarantined = RuntimeSnapshot {
+            version: "seat-runtime/v1".into(),
+            seat: "cto".into(),
+            quarantined_conversation_id: "conv-bad".into(),
+            quarantined_reason: "content_safety_poisoned".into(),
+            quarantined_at: "2026-12-08T00:00:00Z".into(),
+            ..RuntimeSnapshot::default()
+        };
+        for resume_mode in ["last", "continue", "conv-bad"] {
+            let mut s = spec.clone();
+            s.resume = resume_mode.into();
+            let args = build_haligward_run_args(&s, Some(&quarantined));
+            assert!(
+                args.windows(2).any(|w| w == ["--resume", "new"]),
+                "expected --resume new for {resume_mode}: {args:?}"
+            );
+            assert!(!args.iter().any(|a| a == "--continue" || a == "conv-bad"));
+            let up = build_up_launch(
+                Path::new("/tmp/h"),
+                "haligward",
+                &s,
+                "native",
+                Some(&quarantined),
+                Path::new("/tmp"),
+                &[],
+            );
+            assert_eq!(
+                up.quarantine_skipped.as_ref().map(|q| q.conversation_id.as_str()),
+                Some("conv-bad")
+            );
+        }
+        // Negative control: unquarantined runtime resumes normally with no quarantine_skipped.
+        let unquarantined_up = build_up_launch(
+            Path::new("/tmp/h"),
+            "haligward",
+            &spec,
+            "native",
+            Some(&rt),
+            Path::new("/tmp"),
+            &[],
+        );
+        assert!(unquarantined_up.quarantine_skipped.is_none());
+        assert!(unquarantined_up.haligward_args.windows(2).any(|w| w == ["--resume", "conv-1"]));
     }
 
     // Claim: haligward binary precedence is explicit > HALIGWARD_BIN > PATH >

@@ -409,9 +409,10 @@ fn launch_spec_validation_table() -> TestResult {
     Ok(())
 }
 
-// Claim: resume_args maps ""/new to no flags, last/continue to the recorded
-// valid conversation (else --continue), and anything else to --resume <v>;
-// an unsafe recorded ID is ignored rather than forwarded.
+// Claim: resume_args maps "" (unquarantined) to no flags, "new" to
+// ["--resume", "new"], last/continue to the recorded valid conversation
+// (else --continue), and anything else to --resume <v>; an unsafe recorded ID
+// is ignored rather than forwarded.
 #[test]
 fn resume_args_resolution() {
     let spec = |resume: &str| LaunchSpec { resume: resume.into(), ..LaunchSpec::default() };
@@ -423,7 +424,8 @@ fn resume_args_resolution() {
     };
     let none: Vec<String> = Vec::new();
     assert_eq!(resume_args(&spec(""), Some(&rt("c1"))), none);
-    assert_eq!(resume_args(&spec("NEW"), Some(&rt("c1"))), none);
+    assert_eq!(resume_args(&spec("NEW"), Some(&rt("c1"))), ["--resume", "new"]);
+    assert_eq!(resume_args(&spec("new"), None), ["--resume", "new"]);
     for r in ["last", "LAST", "continue", "Continue"] {
         assert_eq!(resume_args(&spec(r), Some(&rt(" c1 "))), ["--resume", "c1"]);
         assert_eq!(resume_args(&spec(r), None), ["--continue"]);
@@ -517,13 +519,13 @@ fn quarantined_runtime_suppresses_only_poisoned_resume() -> TestResult {
     rt.validate_for("s")?;
     assert!(rt.is_quarantined());
     let spec = |resume: &str| LaunchSpec { resume: resume.into(), ..LaunchSpec::default() };
-    for resume in ["last", "continue", "conv-1"] {
-        assert!(resume_args(&spec(resume), Some(&rt)).is_empty());
+    for resume in ["", "new", "last", "continue", "conv-1"] {
+        assert_eq!(resume_args(&spec(resume), Some(&rt)), ["--resume", "new"], "{resume:?}");
     }
     assert_eq!(resume_args(&spec("conv-2"), Some(&rt)), ["--resume", "conv-2"]);
     rt.last_conversation_id = "conv-1  ".into();
     for resume in ["last", "continue", "conv-1", "conv-2"] {
-        assert!(resume_args(&spec(resume), Some(&rt)).is_empty());
+        assert_eq!(resume_args(&spec(resume), Some(&rt)), ["--resume", "new"], "{resume:?}");
     }
     rt.last_conversation_id = "conv-2".into();
     for resume in ["last", "continue", "conv-2"] {
@@ -531,13 +533,14 @@ fn quarantined_runtime_suppresses_only_poisoned_resume() -> TestResult {
     }
     rt.last_conversation_id.clear();
     rt.quarantined_conversation_id.clear();
-    assert!(resume_args(&spec("continue"), Some(&rt)).is_empty());
+    assert_eq!(resume_args(&spec("continue"), Some(&rt)), ["--resume", "new"]);
     rt.last_conversation_id = "conv-2".into();
     assert_eq!(resume_args(&spec("last"), Some(&rt)), ["--resume", "conv-2"]);
     rt.last_conversation_id.clear();
     rt.quarantined_reason = "   ".into();
     assert!(!rt.is_quarantined());
     assert_eq!(resume_args(&spec("last"), Some(&rt)), ["--continue"]);
+    assert!(resume_args(&spec(""), Some(&rt)).is_empty());
     Ok(())
 }
 
