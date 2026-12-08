@@ -840,3 +840,209 @@ fn cli_hold_and_release_fence_commands() -> Result<(), Box<dyn std::error::Error
     assert!(applied, "queued notice did not flush after CLI release");
     Ok(())
 }
+
+// Regression test for BUG-022: black-box `haligward-sanctuary wait` must drain
+// both an 11-item ~31 KiB backlog across bounded batches and a single near-max
+// (32,700 B) notice with exit 0 and zero `host_response_unknown` errors.
+#[test]
+fn cli_wait_drains_large_queue_and_near_max_notice_without_frame_overflow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::Builder::new()
+        .prefix("scli-wait-batch-")
+        .tempdir_in("/tmp")?;
+    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let base_cmd = || {
+        let mut c = Command::new(bin);
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("TMPDIR", "/tmp")
+            .env("HALIGWARD_SANCTUARY_HOME", home.path())
+            .env("ARCHON_SANCTUARY_HOME", home.path());
+        c
+    };
+
+    struct StopGuard<'a> {
+        bin: &'a str,
+        home: &'a std::path::Path,
+    }
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.home.to_str() {
+                let _ = Command::new(self.bin)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", self.home)
+                    .env("TMPDIR", "/tmp")
+                    .args(["stop", "--execution", "wait-batch-cli", "--home", h])
+                    .output();
+            }
+        }
+    }
+    let _host_guard = StopGuard {
+        bin,
+        home: home.path(),
+    };
+
+    let home_str = home.path().to_str().ok_or("utf8 home")?;
+    let started = base_cmd()
+        .args([
+            "start",
+            "--execution",
+            "wait-batch-cli",
+            "--home",
+            home_str,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--interactive-delivery",
+            "wait_only",
+            "--cmd",
+            "/bin/sh -c 'sleep 30'",
+            "--fresh",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        started.status.success(),
+        "start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    // Enqueue 11 large notices (~32 KiB raw, ~41 KiB JSON-escaped so
+    // `items + combined` alone exceeds 64 KiB and requires multi-batching).
+    let mut expected = Vec::new();
+    for i in 0..11usize {
+        let id = format!("cli-b-{i:02}");
+        let fill = char::from(b'a' + u8::try_from(i).unwrap_or(0));
+        let prompt = format!(
+            "[cli-batch-{i:02}] {}{}",
+            "<\"&>\n".repeat(40),
+            fill.to_string().repeat(2700)
+        );
+        let enq = base_cmd()
+            .args([
+                "enqueue",
+                "--execution",
+                "wait-batch-cli",
+                "--home",
+                home_str,
+                "--id",
+                &id,
+                "--prompt",
+                &prompt,
+            ])
+            .output()?;
+        assert!(
+            enq.status.success(),
+            "enqueue {id} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&enq.stdout),
+            String::from_utf8_lossy(&enq.stderr)
+        );
+        expected.push(prompt);
+    }
+
+    // Drain sequentially via `wait --format json` until exit 124 (timeout).
+    let mut delivered = Vec::new();
+    let mut batches = 0usize;
+    for _ in 0..16 {
+        let out = base_cmd()
+            .args([
+                "wait",
+                "--execution",
+                "wait-batch-cli",
+                "--home",
+                home_str,
+                "--format",
+                "json",
+                "--timeout",
+                "400ms",
+            ])
+            .output()?;
+        if out.status.code() == Some(124) {
+            break;
+        }
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "wait batch {batches} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["code"], "ok");
+        assert!(
+            v["combined"].as_str().is_some_and(|s| !s.is_empty()),
+            "missing combined in batch {batches}"
+        );
+        let items = v["items"].as_array().ok_or("missing items array")?;
+        assert!(!items.is_empty());
+        for item in items {
+            let prompt = item["prompt"].as_str().ok_or("missing prompt")?;
+            delivered.push(prompt.to_owned());
+        }
+        batches += 1;
+    }
+    assert!(batches >= 2, "expected >=2 CLI wait batches, got {batches}");
+    assert_eq!(delivered, expected);
+
+    // Enqueue and drain a single near-MAX_NOTICE_PAYLOAD (32,700 B) notice via `--format text`.
+    let max_prompt = "z".repeat(32_700);
+    let enq_max = base_cmd()
+        .args([
+            "enqueue",
+            "--execution",
+            "wait-batch-cli",
+            "--home",
+            home_str,
+            "--id",
+            "cli-max",
+            "--prompt",
+            &max_prompt,
+        ])
+        .output()?;
+    assert!(
+        enq_max.status.success(),
+        "enqueue near-max failed: {}",
+        String::from_utf8_lossy(&enq_max.stderr)
+    );
+    let max_out = base_cmd()
+        .args([
+            "wait",
+            "--execution",
+            "wait-batch-cli",
+            "--home",
+            home_str,
+            "--format",
+            "text",
+            "--timeout",
+            "5s",
+        ])
+        .output()?;
+    assert_eq!(
+        max_out.status.code(),
+        Some(0),
+        "near-max wait failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&max_out.stdout),
+        String::from_utf8_lossy(&max_out.stderr)
+    );
+    let text = String::from_utf8(max_out.stdout)?;
+    assert!(text.contains(&max_prompt), "near-max text payload mismatch");
+    assert!(max_out.stderr.is_empty());
+
+    // Confirm queue is completely empty.
+    let st = base_cmd()
+        .args(["status", "--execution", "wait-batch-cli", "--home", home_str])
+        .output()?;
+    assert!(st.status.success());
+    let v: Value = serde_json::from_slice(&st.stdout)?;
+    assert!(
+        v["state"]
+            .get("pending_interactive")
+            .is_none_or(|p| p.is_null() || p.as_array().is_some_and(Vec::is_empty)),
+        "pending_interactive not empty: {v}"
+    );
+    Ok(())
+}

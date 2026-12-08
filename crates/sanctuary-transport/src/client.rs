@@ -189,7 +189,10 @@ pub(crate) async fn wait(
     };
     let first = read_response(&mut reader, overall).await?;
     match (first.code.as_str(), first.wait_delivery) {
-        ("ok", Some(delivery)) => {
+        ("ok", Some(mut delivery)) => {
+            if delivery.combined.is_empty() && !delivery.items.is_empty() {
+                delivery.combined = crate::host::coalesce_items(&delivery.items);
+            }
             let ack = WaitAck {
                 delivery_id: delivery.delivery_id.clone(),
             };

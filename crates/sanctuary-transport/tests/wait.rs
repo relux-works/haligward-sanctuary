@@ -174,3 +174,156 @@ async fn wait_with_zero_io_and_unlimited_wait_timeout_delivers_and_acks() -> Tes
     stop_res?;
     Ok(())
 }
+
+// Regression test for BUG-022: a queue of 11 large notices (~31 KiB total,
+// reproducing the live CTO deadlock where `state + items + combined > 64 KiB`
+// caused `ipc::encode` to fail and close the socket with `host_response_unknown`)
+// must drain cleanly across bounded `<= MAX_FRAME_BYTES` batches with zero
+// loss, zero duplicates, and preserved FIFO order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_drains_large_multi_item_queue_across_bounded_batches() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "wait-batch")?).await?;
+    // Hold fence and park a waiter so all 11 notices route into
+    // `pending_interactive` without flushing until we drain them.
+    assert_eq!(call(&host.cfg, "hold", |_| {}).await?.code, "ok");
+    let c = client(&host.cfg);
+    let parked = tokio::spawn(async move { c.wait("wait-batch", Duration::from_secs(30)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+
+    let mut expected = Vec::new();
+    for i in 0..11usize {
+        let id = format!("b-{i:02}");
+        let fill = char::from(b'a' + u8::try_from(i).unwrap_or(0));
+        let prompt = format!(
+            "[batch-{i:02}] {}{}",
+            "<\"&>\n".repeat(40),
+            fill.to_string().repeat(2700)
+        );
+        let resp = enqueue(&host.cfg, &id, &prompt).await?;
+        assert_eq!(resp.code, "ok", "enqueue {id} failed: {}", resp.code);
+        expected.push(prompt);
+    }
+    assert_eq!(status(&host.cfg).await?.state.pending_interactive.len(), 11);
+
+    parked.abort();
+    wait_state(&host.cfg, Duration::from_secs(10), |s| s.wait_subscribers == 0).await?;
+    assert_eq!(call(&host.cfg, "release", |_| {}).await?.code, "ok");
+
+    // Verify unacked disconnect on batch 1 retains all 11 items and emits a
+    // wire frame strictly <= MAX_FRAME_BYTES.
+    {
+        let mut raw = tokio::net::UnixStream::connect(&host.cfg.host_socket).await?;
+        raw.write_all(b"{\"op\":\"wait\",\"execution\":\"wait-batch\",\"wait_timeout_ms\":10000}\n")
+            .await?;
+        let mut reader = BufReader::new(raw);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert!(!line.is_empty(), "server closed socket without sending offer");
+        assert!(
+            line.len() <= sanctuary_wire::MAX_FRAME_BYTES,
+            "offer frame exceeded MAX_FRAME_BYTES: {}",
+            line.len()
+        );
+        let offer: sanctuary_wire::Response = serde_json::from_str(&line)?;
+        assert_eq!(offer.code, "ok");
+        let wd = offer.wait_delivery.ok_or("missing wait_delivery")?;
+        assert!(!wd.items.is_empty());
+        assert!(
+            wd.items.len() < 11,
+            "expected multi-batch split on 11 large items, got all {}",
+            wd.items.len()
+        );
+    }
+    wait_state(&host.cfg, Duration::from_secs(10), |s| s.wait_subscribers == 0).await?;
+    assert_eq!(status(&host.cfg).await?.state.pending_interactive.len(), 11);
+
+    // Drain sequentially via ControlClient::wait until empty.
+    let mut delivered = Vec::new();
+    let mut batches = 0usize;
+    loop {
+        match client(&host.cfg)
+            .wait("wait-batch", Duration::from_millis(400))
+            .await?
+        {
+            WaitResult::Delivered { delivery, .. } => {
+                assert!(!delivery.items.is_empty());
+                assert!(!delivery.combined.is_empty());
+                for item in delivery.items.iter() {
+                    delivered.push(item.prompt.clone());
+                }
+                batches += 1;
+            }
+            WaitResult::Timeout { state } => {
+                assert!(state.pending_interactive.is_empty());
+                break;
+            }
+        }
+    }
+    assert!(batches >= 2, "expected >=2 batches, got {batches}");
+    assert_eq!(delivered, expected);
+    assert!(status(&host.cfg).await?.state.pending_interactive.is_empty());
+    stop(host).await?;
+    Ok(())
+}
+
+// Regression test for BUG-022: a single near-MAX_NOTICE_PAYLOAD item (32,700 B)
+// and a single heavily JSON-escaped item (9,000 `<` chars -> 54,000 JSON bytes)
+// followed by another item must both deliver cleanly via `wait` with lossless
+// `items` and client-reconstructed `combined`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_delivers_single_near_max_and_escaped_notices() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "wait-max")?).await?;
+
+    // 1. Single near-MAX_NOTICE_PAYLOAD ASCII notice (32,700 B).
+    let max_ascii = "m".repeat(32_700);
+    let c = client(&host.cfg);
+    let waiter = tokio::spawn(async move { c.wait("wait-max", Duration::from_secs(15)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+    assert_eq!(enqueue(&host.cfg, "max1", &max_ascii).await?.code, "ok");
+    match waiter.await?? {
+        WaitResult::Delivered { delivery, state } => {
+            assert_eq!(delivery.items.len(), 1);
+            assert_eq!(delivery.items[0].prompt, max_ascii);
+            assert_eq!(delivery.combined, max_ascii);
+            assert!(state.pending_interactive.is_empty());
+        }
+        WaitResult::Timeout { .. } => return Err("near-max ASCII notice timed out".into()),
+    }
+
+    // 2. Heavily JSON-escaped notice (`<` -> `\u003c`, 54,000 JSON bytes) + trailing notice.
+    assert_eq!(call(&host.cfg, "hold", |_| {}).await?.code, "ok");
+    let c = client(&host.cfg);
+    let parked = tokio::spawn(async move { c.wait("wait-max", Duration::from_secs(30)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+
+    let escaped = "<".repeat(9_000);
+    assert_eq!(enqueue(&host.cfg, "esc1", &escaped).await?.code, "ok");
+    assert_eq!(enqueue(&host.cfg, "esc2", "after-escaped").await?.code, "ok");
+    parked.abort();
+    wait_state(&host.cfg, Duration::from_secs(10), |s| s.wait_subscribers == 0).await?;
+    assert_eq!(call(&host.cfg, "release", |_| {}).await?.code, "ok");
+
+    match client(&host.cfg).wait("wait-max", Duration::from_secs(10)).await? {
+        WaitResult::Delivered { delivery, state } => {
+            assert_eq!(delivery.items.len(), 1);
+            assert_eq!(delivery.items[0].prompt, escaped);
+            assert_eq!(delivery.combined, escaped);
+            assert_eq!(state.pending_interactive.len(), 1);
+        }
+        WaitResult::Timeout { .. } => return Err("escaped notice batch 1 timed out".into()),
+    }
+    match client(&host.cfg).wait("wait-max", Duration::from_secs(10)).await? {
+        WaitResult::Delivered { delivery, state } => {
+            assert_eq!(delivery.items.len(), 1);
+            assert_eq!(delivery.items[0].prompt, "after-escaped");
+            assert_eq!(delivery.combined, "after-escaped");
+            assert!(state.pending_interactive.is_empty());
+        }
+        WaitResult::Timeout { .. } => return Err("trailing notice batch 2 timed out".into()),
+    }
+
+    stop(host).await?;
+    Ok(())
+}

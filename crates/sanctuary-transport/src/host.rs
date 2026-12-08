@@ -8,6 +8,7 @@
 
 use crate::{
     ControlClient, HostConfig, TransportError,
+    ipc,
     pty::{NativeSession, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
     seat_files::{quarantine_runtime, unquarantine_runtime},
@@ -25,11 +26,11 @@ use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
     IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
-    Record, Reminder, Request, RunnerRequest, RunnerResponse, Selection, StartupAttachments, State,
-    UnstuckEvent, WaitDelivery, WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState,
-    WireGoalStepState, WireInputState, WireInteractiveBackend, WireInteractiveDelivery, WireMode,
-    WireRecordState,
-    digest_notice_mode, is_scalar, validate_notice, validate_selection,
+    Record, Reminder, Request, Response, RunnerRequest, RunnerResponse, Selection,
+    StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook, WireAccessMode,
+    WireFence, WireGoalState, WireGoalStepState, WireInputState, WireInteractiveBackend,
+    WireInteractiveDelivery, WireMode, WireRecordState, digest_notice_mode, is_scalar,
+    validate_notice, validate_selection,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -683,6 +684,119 @@ fn effective_reference(n: &Notice) -> &str {
 
 fn flatten(prompt: &str) -> String {
     prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pre-encoded Tier-1 `wait` offer whose NDJSON wire frame is already verified
+/// `<= MAX_FRAME_BYTES`.
+pub(crate) struct WaitOffer {
+    pub delivery: WaitDelivery,
+    pub frame: Vec<u8>,
+}
+
+/// Compact `State` envelope for pre-ACK Tier-1 `wait` offers.
+///
+/// The post-ACK `"acked"` response carries the full authoritative
+/// `host.snapshot()`; omitting heavy slices (`pending_interactive`, `records`,
+/// `program_status`, hooks, reminders, goal) on the pre-ACK offer avoids
+/// triplicating `pending_interactive` on the wire.
+pub(crate) fn compact_wait_offer_state(s: &State, waiters: usize, background: i64) -> State {
+    State {
+        version: s.version,
+        notice_mode: s.notice_mode.clone(),
+        execution: s.execution.clone(),
+        runner_instance: s.runner_instance.clone(),
+        adapter: s.adapter.clone(),
+        selection: s.selection.clone(),
+        epoch: s.epoch,
+        sequence: s.sequence,
+        fence: s.fence,
+        stop_requested: s.stop_requested,
+        input_state: s.input_state,
+        security_stopped: s.security_stopped,
+        mode: s.mode,
+        access_mode: s.access_mode,
+        interactive_backend: s.interactive_backend,
+        interactive_delivery: s.interactive_delivery,
+        frozen: s.frozen,
+        background_work: background,
+        wait_subscribers: i64::try_from(waiters).unwrap_or(i64::MAX),
+        ..State::default()
+    }
+}
+
+fn try_encode_wait_offer(
+    state: &State,
+    delivery_id: &str,
+    items: &[InteractiveQueueItem],
+    include_combined: bool,
+) -> Option<WaitOffer> {
+    let delivery = WaitDelivery {
+        delivery_id: delivery_id.to_owned(),
+        combined: if include_combined {
+            coalesce_items(items)
+        } else {
+            String::new()
+        },
+        items: GoSlice::from(items.to_vec()),
+    };
+    let resp = Response {
+        code: "ok".to_owned(),
+        state: state.clone(),
+        wait_delivery: Some(delivery.clone()),
+        ..Response::default()
+    };
+    let frame = ipc::encode(&resp).ok()?;
+    Some(WaitOffer { delivery, frame })
+}
+
+/// Builds a `WaitOffer` guaranteed to fit within `MAX_FRAME_BYTES` by selecting
+/// the longest eligible prefix `eligible[..k]` (`k >= 1`) that encodes within
+/// the frame budget.
+///
+/// 1. Fast path: try all `eligible` items with full `combined`.
+/// 2. Multi-item batching: binary-search the longest prefix `k in 1..len` that
+///    fits with both `items` and `combined` populated on the wire.
+/// 3. Single-item fallback: if `k == 1` still exceeds `MAX_FRAME_BYTES`
+///    because a single near-max or heavily JSON-escaped prompt is duplicated in
+///    both `items[0].prompt` and `combined`, elide wire `combined` (`""`) so
+///    the item still fits cleanly; `client::wait` reconstructs `combined`
+///    locally via `coalesce_items`.
+pub(crate) fn build_bounded_wait_offer(
+    state: State,
+    delivery_id: String,
+    eligible: &[InteractiveQueueItem],
+) -> Option<WaitOffer> {
+    if eligible.is_empty() {
+        return None;
+    }
+    if let Some(offer) = try_encode_wait_offer(&state, &delivery_id, eligible, true) {
+        return Some(offer);
+    }
+    let mut lo = 1usize;
+    let mut hi = eligible.len().saturating_sub(1);
+    let mut best: Option<WaitOffer> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(offer) = try_encode_wait_offer(&state, &delivery_id, &eligible[..mid], true) {
+            best = Some(offer);
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    let first = &eligible[..1];
+    if let Some(offer) = try_encode_wait_offer(&state, &delivery_id, first, false) {
+        return Some(offer);
+    }
+    let minimal_state = State {
+        execution: state.execution,
+        epoch: state.epoch,
+        ..State::default()
+    };
+    try_encode_wait_offer(&minimal_state, &delivery_id, first, false)
 }
 
 pub(crate) fn coalesce_items(items: &[InteractiveQueueItem]) -> String {
@@ -2314,7 +2428,7 @@ impl Host {
             && core::check_fence_open(g.fence).is_ok()
     }
 
-    pub(crate) fn claim_for_wait(&self) -> Option<WaitDelivery> {
+    pub(crate) fn claim_for_wait(&self) -> Option<WaitOffer> {
         let mut inner = self.lock();
         if self.is_shutting_down()
             || inner.poisoned
@@ -2324,21 +2438,24 @@ impl Host {
         {
             return None;
         }
-        let items: Vec<_> = inner.state.pending_interactive.iter()
+        let items: Vec<_> = inner
+            .state
+            .pending_interactive
+            .iter()
             .filter(|item| !inner.safety_poisoned || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
             .cloned()
             .collect();
         if items.is_empty() {
             return None;
         }
+        let next_seq = inner.wait_seq + 1;
+        let delivery_id = format!("wd-{}-{}", util::now_nanos(), next_seq);
+        let offer_state =
+            compact_wait_offer_state(&inner.state, inner.waiters.len(), inner.background);
+        let offer = build_bounded_wait_offer(offer_state, delivery_id, &items)?;
         inner.wait_delivering = true;
-        inner.wait_seq += 1;
-        let delivery_id = format!("wd-{}-{}", util::now_nanos(), inner.wait_seq);
-        Some(WaitDelivery {
-            delivery_id,
-            combined: coalesce_items(&items),
-            items: GoSlice::from(items),
-        })
+        inner.wait_seq = next_seq;
+        Some(offer)
     }
 
     pub(crate) fn ack_wait(&self, items: &[InteractiveQueueItem]) -> Result<(), TransportError> {
@@ -5663,5 +5780,155 @@ mod tests {
         let sp2 = ingress_notice_id("board", "provider with space", "evt-1");
         assert_ne!(sp1, sp2);
         assert!(is_scalar(&sp1) && is_scalar(&sp2));
+    }
+
+    #[test]
+    fn bounded_wait_offer_batches_large_queue_and_compacts_state() -> TestResult {
+        let mut state = State {
+            version: 1,
+            execution: "cto".into(),
+            epoch: 7,
+            fence: Some(WireFence::Open),
+            mode: Some(WireMode::Interactive),
+            interactive_delivery: Some(WireInteractiveDelivery::WaitOnly),
+            ..State::default()
+        };
+        // Populate 11 realistic notices (~32 KiB raw, ~41 KiB JSON-escaped so
+        // `items + combined` alone is ~80 KiB > MAX_FRAME_BYTES) plus heavy
+        // records and transient program_status to simulate the live CTO queue.
+        let mut eligible = Vec::new();
+        for i in 0..11usize {
+            let prompt = format!(
+                "[msg-{i:02}] {}{}",
+                "<\"&>\n".repeat(40),
+                "a".repeat(2700)
+            );
+            eligible.push(InteractiveQueueItem {
+                id: format!("msg-{i:02}"),
+                source: "notice".into(),
+                prompt,
+                created_at: "2026-12-08T00:00:00Z".into(),
+                urgent: i == 0,
+            });
+        }
+        state.pending_interactive = GoSlice::from(eligible.clone());
+        state.records = GoSlice::from(vec![Record {
+            notice: Notice {
+                id: "rec-1".into(),
+                reference: "rec-1".into(),
+                prompt: "r".repeat(4096),
+                ..Notice::default()
+            },
+            digest: "sha256:test".into(),
+            sequence: 1,
+            state: WireRecordState::Applied,
+            ..Record::default()
+        }]);
+        state.program_status = Some(sanctuary_wire::ProgramStatus {
+            state: sanctuary_wire::Osc7501State::Working,
+            msg: "p".repeat(1024),
+            updated_at: "2026-12-08T00:00:00Z".into(),
+            ..Default::default()
+        });
+
+        let compact = compact_wait_offer_state(&state, 1, 0);
+        assert!(compact.pending_interactive.is_empty());
+        assert!(compact.records.is_empty());
+        assert!(compact.program_status.is_none());
+        assert_eq!(compact.execution, "cto");
+        assert_eq!(compact.epoch, 7);
+
+        let mut remaining = eligible.as_slice();
+        let mut delivered_ids = Vec::new();
+        let mut batches = 0usize;
+        while !remaining.is_empty() {
+            let offer = build_bounded_wait_offer(
+                compact.clone(),
+                format!("wd-test-{batches}"),
+                remaining,
+            )
+            .ok_or("expected bounded wait offer")?;
+            assert!(
+                offer.frame.len() <= MAX_FRAME_BYTES,
+                "batch {batches} exceeded MAX_FRAME_BYTES: {}",
+                offer.frame.len()
+            );
+            assert!(offer.frame.ends_with(b"\n"));
+            let decoded: Response = serde_json::from_slice(&offer.frame)?;
+            assert_eq!(decoded.code, "ok");
+            assert!(decoded.state.pending_interactive.is_empty());
+            assert!(decoded.state.records.is_empty());
+            let wd = decoded.wait_delivery.ok_or("missing wait_delivery")?;
+            assert!(!wd.items.is_empty());
+            assert!(!wd.combined.is_empty());
+            for item in wd.items.iter() {
+                delivered_ids.push(item.id.clone());
+            }
+            remaining = &remaining[wd.items.len()..];
+            batches += 1;
+        }
+        assert!(batches >= 2, "expected >=2 bounded batches, got {batches}");
+        let expected_ids: Vec<String> = eligible.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(delivered_ids, expected_ids);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_wait_offer_handles_single_near_max_and_escaped_items() -> TestResult {
+        let compact = compact_wait_offer_state(
+            &State {
+                version: 1,
+                execution: "near-max".into(),
+                epoch: 2,
+                ..State::default()
+            },
+            1,
+            0,
+        );
+        // Negative control: empty eligible queue produces None.
+        assert!(build_bounded_wait_offer(compact.clone(), "wd-empty".into(), &[]).is_none());
+
+        // Single 32,700-byte ASCII item: items + combined would exceed 65,536, so wire
+        // combined is elided while preserving the full item within MAX_FRAME_BYTES.
+        let big_ascii = InteractiveQueueItem {
+            id: "big-ascii".into(),
+            source: "notice".into(),
+            prompt: "a".repeat(32_700),
+            created_at: "2026-12-08T00:00:00Z".into(),
+            urgent: false,
+        };
+        let offer = build_bounded_wait_offer(
+            compact.clone(),
+            "wd-ascii".into(),
+            std::slice::from_ref(&big_ascii),
+        )
+        .ok_or("expected bounded offer for near-max ASCII item")?;
+        assert!(offer.frame.len() <= MAX_FRAME_BYTES);
+        assert_eq!(offer.delivery.items.len(), 1);
+        assert_eq!(offer.delivery.items[0].prompt, big_ascii.prompt);
+        assert!(
+            offer.delivery.combined.is_empty(),
+            "expected wire combined elision when single item + combined exceeds frame cap"
+        );
+
+        // Single heavily JSON-escaped item (`<` -> `\u003c`, 6x expansion: 9,800 -> 58,800 B).
+        let big_escaped = InteractiveQueueItem {
+            id: "big-escaped".into(),
+            source: "notice".into(),
+            prompt: "<".repeat(9_800),
+            created_at: "2026-12-08T00:00:00Z".into(),
+            urgent: false,
+        };
+        let offer = build_bounded_wait_offer(
+            compact,
+            "wd-escaped".into(),
+            std::slice::from_ref(&big_escaped),
+        )
+        .ok_or("expected bounded offer for heavily escaped item")?;
+        assert!(offer.frame.len() <= MAX_FRAME_BYTES);
+        assert_eq!(offer.delivery.items.len(), 1);
+        assert_eq!(offer.delivery.items[0].prompt, big_escaped.prompt);
+        assert!(offer.delivery.combined.is_empty());
+        Ok(())
     }
 }

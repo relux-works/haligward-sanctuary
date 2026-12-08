@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWrite, BufReader, ReadHalf},
+    io::{AsyncWrite, AsyncWriteExt, BufReader, ReadHalf},
     net::{TcpListener, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore, broadcast, broadcast::error::RecvError, mpsc, watch},
     time::{Instant, sleep_until},
@@ -71,6 +71,22 @@ fn response(code: impl Into<String>, state: State) -> Response {
     }
 }
 
+fn bound_response(mut resp: Response) -> Response {
+    if ipc::encode(&resp).is_ok() {
+        return resp;
+    }
+    if resp.state.program_status.is_some() {
+        resp.state.program_status = None;
+        if ipc::encode(&resp).is_ok() {
+            return resp;
+        }
+    }
+    if !resp.state.ingress.is_empty() {
+        resp.state.ingress = GoSlice::default();
+    }
+    resp
+}
+
 async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(
     w: &mut W,
     value: &T,
@@ -80,6 +96,26 @@ async fn send<W: AsyncWrite + Unpin, T: serde::Serialize>(
         tokio::time::timeout(timeout, ipc::write_frame(w, value)).await,
         Ok(Ok(()))
     )
+}
+
+async fn send_raw<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8], timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, async {
+            w.write_all(frame).await?;
+            w.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send_bounded_response<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    resp: Response,
+    timeout: Duration,
+) -> bool {
+    let resp = bound_response(resp);
+    send(w, &resp, timeout).await
 }
 
 async fn send_attach<W: AsyncWrite + Unpin, T: serde::Serialize>(
@@ -213,11 +249,8 @@ pub(super) async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePer
             serve_attach(host, reader, w, req).await;
         }
         _ => {
-            let mut resp = execute(&host, &req).await;
-            if resp.state.program_status.is_some() && ipc::encode(&resp).is_err() {
-                resp.state.program_status = None;
-            }
-            send(&mut w, &resp, timeout).await;
+            let resp = execute(&host, &req).await;
+            send_bounded_response(&mut w, resp, timeout).await;
             drop(permit);
         }
     }
@@ -285,13 +318,13 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
     let timeout = io_timeout(&host);
     let state = host.snapshot();
     if !req.execution.is_empty() && req.execution != state.execution {
-        send(&mut w, &response("stale_session", state), timeout).await;
+        send_bounded_response(&mut w, response("stale_session", state), timeout).await;
         return;
     }
     let (id, notify) = match host.register_waiter() {
         Ok(v) => v,
         Err(e) => {
-            send(&mut w, &response(error_code(&e), host.snapshot()), timeout).await;
+            send_bounded_response(&mut w, response(error_code(&e), host.snapshot()), timeout).await;
             return;
         }
     };
@@ -306,25 +339,20 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
     });
     let mut shutdown = host.shutdown_rx();
     loop {
-        if let Some(delivery) = host.claim_for_wait() {
-            let offer = Response {
-                code: "ok".to_owned(),
-                state: host.snapshot(),
-                wait_delivery: Some(delivery.clone()),
-                ..Response::default()
-            };
-            if !send(&mut w, &offer, timeout).await {
+        if let Some(offer) = host.claim_for_wait() {
+            if !send_raw(&mut w, &offer.frame, timeout).await {
                 host.release_wait();
                 break;
             }
             match tokio::time::timeout(timeout, frames.recv()).await {
                 Ok(Some(frame)) => match ipc::decode::<WaitAck>(&frame) {
-                    Ok(ack) if ack.delivery_id == delivery.delivery_id => {
-                        let code = match host.ack_wait(&delivery.items) {
+                    Ok(ack) if ack.delivery_id == offer.delivery.delivery_id => {
+                        let code = match host.ack_wait(&offer.delivery.items) {
                             Ok(()) => "acked".to_owned(),
                             Err(e) => error_code(&e),
                         };
-                        send(&mut w, &response(code, host.snapshot()), timeout).await;
+                        send_bounded_response(&mut w, response(code, host.snapshot()), timeout)
+                            .await;
                     }
                     _ => host.release_wait(),
                 },
@@ -346,7 +374,7 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 }
             }
             () = sleep => {
-                send(&mut w, &response("timeout", host.snapshot()), timeout).await;
+                send_bounded_response(&mut w, response("timeout", host.snapshot()), timeout).await;
                 break;
             }
             () = crate::util::until_true(&mut shutdown) => break,
