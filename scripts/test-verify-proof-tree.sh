@@ -61,11 +61,13 @@ WORK_BASE="$(mktemp -d "${TMPDIR:-/tmp}/sanctuary-proof-tamper.XXXXXX")"
 chmod 0700 "$WORK_BASE"
 trap 'rm -rf "$WORK_BASE"' EXIT
 
-# Snapshot live spec revisions + structured rule_ids once into a reusable JSON fixture.
+# Snapshot live spec revisions + tracked file list once into reusable fixtures
+# (single-pass rsync in clone_tracked avoids per-file fork churn).
 LIVE_SPEC_REVS="$WORK_BASE/live-spec-revs.json"
-python3 - "$ROOT_DIR" "$LIVE_SPEC_REVS" << 'PYEOF'
+TRACKED_FILES="$WORK_BASE/tracked-files.lst"
+python3 - "$ROOT_DIR" "$LIVE_SPEC_REVS" "$TRACKED_FILES" << 'PYEOF'
 import json, pathlib, subprocess, sys
-root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+root, out, flist = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 manifest = json.loads((root / "lean/proof-manifest.json").read_text())
 live = {}
 for key in sorted(manifest["specs"]):
@@ -79,25 +81,20 @@ for key in sorted(manifest["specs"]):
         "rule_ids": (node.get("props") or {}).get("rule_ids") or "",
     }
 out.write_text(json.dumps(live, indent=2))
+
+raw_files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+paths = [p.decode("utf-8", "surrogateescape") for p in raw_files.split(b"\0") if p]
+keep = [p for p in paths if (root / p).is_file()]
+if (root / "lean/proof-attestation.json").is_file() and "lean/proof-attestation.json" not in keep:
+    keep.append("lean/proof-attestation.json")
+flist.write_bytes(b"\0".join(p.encode("utf-8", "surrogateescape") for p in keep) + (b"\0" if keep else b""))
 PYEOF
 
 clone_tracked() {
   local dst="$1"
   mkdir -p "$dst"
   chmod 0700 "$dst"
-  (
-    cd "$ROOT_DIR"
-    git ls-files -z | while IFS= read -r -d '' f; do
-      if [ -f "$f" ]; then
-        mkdir -p "$dst/$(dirname "$f")"
-        cp "$f" "$dst/$f"
-      fi
-    done
-  )
-  # Copy staged attestation if not yet tracked.
-  if [ -f "$ROOT_DIR/lean/proof-attestation.json" ] && [ ! -f "$dst/lean/proof-attestation.json" ]; then
-    cp "$ROOT_DIR/lean/proof-attestation.json" "$dst/lean/proof-attestation.json"
-  fi
+  rsync -a --from0 --files-from="$TRACKED_FILES" "$ROOT_DIR/" "$dst/"
   (
     cd "$dst"
     git init -q
