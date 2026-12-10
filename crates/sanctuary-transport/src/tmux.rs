@@ -1,21 +1,16 @@
 //! `tmux` interactive backend (`SPEC-006`). Fails closed with an explicit
 //! `tmux_unavailable` refusal when the binary is missing (never a silent no-op).
 
-use crate::{
-    TransportError,
-    pty::{PasteOutcome, sanitize_pty_paste_text},
-    util::coded,
-};
+use crate::{TransportError, pty::sanitize_pty_paste_text, util::coded};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncWriteExt;
 
 const TMUX_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 static TMUX_BUFFER_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Resolves `tmux` on `PATH`.
@@ -40,6 +35,7 @@ pub(crate) fn tmux_binary() -> Result<std::path::PathBuf, TransportError> {
 /// from the SHA-256 digest of `(pid, monotonic_nonce, timestamp, identity)` so
 /// concurrent executions or hooks sharing an ID can never overwrite each
 /// other's paste buffer in tmux's server-global buffer namespace.
+#[cfg(test)]
 pub(crate) fn sanitize_buffer_id(id: &str) -> String {
     let nonce = TMUX_BUFFER_NONCE.fetch_add(1, Ordering::Relaxed);
     let mut hasher = Sha256::new();
@@ -165,73 +161,18 @@ impl TmuxBackend {
             .find_map(|l| l.trim().parse::<i64>().ok())
     }
 
-    /// Phase 1 of Tier-2 tmux delivery: loads and pastes the bracketed buffer
-    /// into the pinned resolved `target` pane (`%<id>`), returning the settle
-    /// delay before Enter or [`PasteOutcome::EmptySanitizedPayload`].
-    pub(crate) async fn paste_text(
-        &self,
-        target: &str,
-        buffer_id: &str,
-        text: &str,
-    ) -> Result<PasteOutcome, TransportError> {
-        let target = require_resolved_pane_id(target)?;
+    /// WakeHook tmux submission boundary: fails closed with
+    /// `empty_sanitized_payload` when sanitization leaves no safe text (never
+    /// returning `Ok(())` after 0 bytes written), and holds automatic Enter
+    /// fail-closed (`tmux_unmediated_ownership`) because direct `tmux attach`
+    /// clients cannot be serialized with revocable Enter submission.
+    pub(crate) async fn paste(&self, _buffer_id: &str, text: &str) -> Result<(), TransportError> {
         let sanitized = sanitize_pty_paste_text(text);
-        let trimmed = sanitized.trim_end_matches('\n');
-        if trimmed.is_empty() {
-            return Ok(PasteOutcome::EmptySanitizedPayload);
+        if sanitized.trim_end_matches('\n').is_empty() {
+            return Err(coded("empty_sanitized_payload"));
         }
-        let name = format!("sanctuary-{}", sanitize_buffer_id(buffer_id));
-        run(&["load-buffer", "-b", &name, "-"], Some(trimmed.as_bytes())).await?;
-        if let Err(e) = run(
-            &["paste-buffer", "-d", "-p", "-b", &name, "-t", target],
-            None,
-        )
-        .await
-        {
-            let _ = run(&["delete-buffer", "-b", &name], None).await;
-            if e.code() == "tmux_timeout" {
-                return Err(coded("pty_write_uncertain"));
-            }
-            return Err(e);
-        }
-        let settle = (150 + trimmed.len() as u64 / 40).min(450);
-        Ok(PasteOutcome::Pasted {
-            settle: Duration::from_millis(settle),
-        })
-    }
-
-    /// Phase 2 of Tier-2 tmux delivery: sends the submitting Enter key to the
-    /// pinned resolved `target` pane (`%<id>`).
-    pub(crate) async fn submit_enter(&self, target: &str) -> Result<(), TransportError> {
-        let target = require_resolved_pane_id(target)?;
-        run(&["send-keys", "-t", target, "Enter"], None)
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                if e.code() == "tmux_timeout" {
-                    coded("pty_write_uncertain")
-                } else {
-                    e
-                }
-            })
-    }
-
-    /// Atomic WakeHook delivery to a resolved tmux pane: fails closed if
-    /// `active_pane_id()` cannot resolve a `%<id>` target, skips Enter when
-    /// sanitization leaves no safe text, and allocates a unique buffer name.
-    pub(crate) async fn paste(&self, buffer_id: &str, text: &str) -> Result<(), TransportError> {
-        let target = self.active_pane_id().await?;
-        let PasteOutcome::Pasted { settle } = self.paste_text(&target, buffer_id, text).await?
-        else {
-            return Ok(());
-        };
-        if !settle.is_zero() {
-            tokio::time::sleep(settle).await;
-        }
-        if self.active_pane_id().await.ok().as_deref() != Some(target.as_str()) {
-            return Err(coded("tmux_pane_unavailable"));
-        }
-        self.submit_enter(&target).await
+        let _target = self.active_pane_id().await?;
+        Err(coded("tmux_unmediated_ownership"))
     }
 
     /// Sends translated keys strictly to an already-resolved immutable tmux

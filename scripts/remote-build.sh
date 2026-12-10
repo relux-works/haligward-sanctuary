@@ -67,14 +67,32 @@ case "$REMOTE_PARENT" in
 esac
 
 REMOTE_STAGE="$REMOTE_PARENT/$REPO"
+REMOTE_ARTIFACT="$REMOTE_PARENT/haligward-sanctuary.out"
 ssh "$REMOTE" "mkdir -p '$REMOTE_STAGE'"
 rsync -az --from0 --files-from="$FILE_LIST" "$ROOT/" "$REMOTE:$REMOTE_STAGE/"
 
-ssh "$REMOTE" "export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin\" CARGO_TARGET_DIR=\"\$HOME/.cache/rust-test/target/$REPO\"; cd '$REMOTE_STAGE' && cargo build --release --bin haligward-sanctuary"
+# Serialize access to the shared remote Cargo target directory with an exclusive
+# kernel flock held through copying the produced binary into our invocation-private
+# `$REMOTE_ARTIFACT`, so concurrent builds of different commits can never swap artifacts.
+ssh "$REMOTE" "export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin\" CARGO_TARGET_DIR=\"\$HOME/.cache/rust-test/target/$REPO\"; python3 - \"\$CARGO_TARGET_DIR\" '$REMOTE_STAGE' '$REMOTE_ARTIFACT' <<'PY'
+import fcntl, os, shutil, subprocess, sys
+target_dir, stage_dir, out_artifact = sys.argv[1:4]
+os.makedirs(target_dir, mode=0o700, exist_ok=True)
+lock_path = target_dir + '.build.lock'
+with open(lock_path, 'w') as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    subprocess.run(
+        ['cargo', 'build', '--release', '--bin', 'haligward-sanctuary'],
+        cwd=stage_dir,
+        check=True,
+    )
+    built = os.path.join(target_dir, 'release', 'haligward-sanctuary')
+    shutil.copy2(built, out_artifact)
+PY"
 
 mkdir -p "$(dirname "$OUT_BIN")"
 TMP_OUT="${OUT_BIN}.tmp.$$"
-scp -q "$REMOTE:.cache/rust-test/target/$REPO/release/haligward-sanctuary" "$TMP_OUT"
+scp -q "$REMOTE:$REMOTE_ARTIFACT" "$TMP_OUT"
 chmod 0755 "$TMP_OUT"
 mv -f "$TMP_OUT" "$OUT_BIN"
 echo "BUILT_REMOTE_BINARY=$OUT_BIN"

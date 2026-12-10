@@ -274,6 +274,8 @@ pub struct QueueStarvationFinding {
     pub escalation_notice_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub escalation_payload: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub escalation_rendered: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_escalation_error: String,
 }
@@ -297,6 +299,12 @@ pub struct PendingPtySubmit {
     pub items: Vec<PendingPtySubmitItem>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub created_at: String,
+    /// Fixed-width lifecycle phase: `"pasted"` (Phase-1 reservation persisted
+    /// BEFORE paste; blocks blind Tier-2 re-paste across restart while keeping
+    /// Tier-1 recovery open) or `"submit"` (Phase-2 Enter in-flight; blocks
+    /// BOTH tiers across restart). Legacy empty phase defaults to `"submit"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

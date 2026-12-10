@@ -36,7 +36,7 @@ use sanctuary_wire::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -565,6 +565,15 @@ impl Inner {
     /// item's own timestamp).
     fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) {
         self.item_rev_next = self.item_rev_next.max(self.state.item_rev_seq);
+        let max_persisted_token = self
+            .state
+            .pending_pty_submit
+            .iter()
+            .chain(self.state.pending_pty_submits.iter())
+            .map(|p| p.token)
+            .max()
+            .unwrap_or(0);
+        self.claim_token_next = self.claim_token_next.max(max_persisted_token);
         let floor = self
             .state
             .starvation
@@ -602,10 +611,15 @@ impl Inner {
             }
             self.first_pending_origin.insert(id, (now_mono, prior_ms));
         }
-        // Reconcile every persisted in-flight PTY Enter submission across
-        // crash/restart: match strictly on restart-stable identity (`id`,
-        // persisted `rev`, `created_at`, `prompt_digest`) so earlier ambiguous
-        // items remain protected while newly replaced items are never poisoned.
+        // Reconcile every persisted in-flight PTY submission across crash/restart:
+        // match strictly on restart-stable identity (`id`, persisted `rev`,
+        // `created_at`, `prompt_digest`) so earlier ambiguous items remain
+        // protected while newly replaced items are never poisoned.
+        // - `phase == "pasted"` means Phase 1 paste capacity was reserved (or
+        //   Enter was definitively unsent): block blind Tier-2 re-paste while
+        //   keeping explicit Tier-1 `wait`/`drain` recovery open.
+        // - `phase == "submit"` (or legacy `""`) means Enter may have reached
+        //   the PTY: block BOTH Tier-1 and Tier-2 blind replay.
         let mut unresolved = Vec::new();
         if let Some(legacy) = self.state.pending_pty_submit.as_ref() {
             unresolved.push(legacy);
@@ -614,6 +628,7 @@ impl Inner {
             unresolved.push(sub);
         }
         for pending in unresolved {
+            let pasted_only = pending.phase == "pasted";
             for item in &pending.items {
                 if self
                     .state
@@ -622,7 +637,9 @@ impl Inner {
                     .any(|live| pending_submit_item_matches(item, live))
                 {
                     self.uncertain_items.insert(item.id.clone());
-                    self.submit_uncertain_items.insert(item.id.clone());
+                    if !pasted_only {
+                        self.submit_uncertain_items.insert(item.id.clone());
+                    }
                 }
             }
         }
@@ -873,6 +890,31 @@ fn pending_submit_item_matches(sub: &PendingPtySubmitItem, live: &InteractiveQue
         return false;
     }
     true
+}
+
+fn pending_submit_matches_claimed(
+    sub: &PendingPtySubmit,
+    token: u64,
+    claimed_revs: &[(String, u64)],
+) -> bool {
+    sub.token == token
+        && sub.items.len() == claimed_revs.len()
+        && sub
+            .items
+            .iter()
+            .zip(claimed_revs.iter())
+            .all(|(item, (id, rev))| item.id == *id && item.rev == *rev)
+}
+
+fn retain_without_claimed_submit(s: &mut State, token: u64, claimed_revs: &[(String, u64)]) {
+    s.pending_pty_submits
+        .retain(|p| !pending_submit_matches_claimed(p, token, claimed_revs));
+    if s.pending_pty_submit
+        .as_ref()
+        .is_some_and(|p| pending_submit_matches_claimed(p, token, claimed_revs))
+    {
+        s.pending_pty_submit = None;
+    }
 }
 
 fn prune_stale_pending_submits(s: &mut State) {
@@ -1414,17 +1456,37 @@ impl Host {
                         {
                             inner.safety_seen_busy_since_quarantine = true;
                         }
+                        let hard_was_open = !inner.state.frozen
+                            && !inner.state.security_stopped
+                            && !inner.state.stop_requested
+                            && inner.state.fence == Some(WireFence::Open);
                         let hard_closed = next.frozen
                             || next.security_stopped
                             || next.stop_requested
                             || next.fence != Some(WireFence::Open);
                         let delivery_closed = core::admit_delivery(guard_of(&next)).is_err();
+                        let delivery_newly_closed =
+                            core::admit_delivery(guard_of(&inner.state)).is_ok()
+                                && delivery_closed;
+                        let has_pty_claim = inner
+                            .active_claim
+                            .as_ref()
+                            .is_some_and(|c| c.kind == ClaimKind::Pty && !c.revoked);
                         if hard_closed {
+                            let had_claim = inner.active_claim.is_some();
                             inner.revoke_all_claims();
-                            inner.bump_native_input_epoch_locked();
-                        } else if delivery_closed {
+                            if hard_was_open || had_claim {
+                                inner.bump_native_input_epoch_locked();
+                            }
+                        } else if delivery_closed && (delivery_newly_closed || has_pty_claim) {
+                            let has_preempt = inner
+                                .active_claim
+                                .as_ref()
+                                .is_some_and(|c| c.kind == ClaimKind::Preempt);
                             inner.revoke_pty_claim();
-                            inner.bump_native_input_epoch_locked();
+                            if !has_preempt {
+                                inner.bump_native_input_epoch_locked();
+                            }
                         }
                         inner.state = next;
                     }
@@ -2602,12 +2664,14 @@ impl Host {
                 let mut item = item;
                 let mut normal_index = s.pending_interactive.len();
                 let mut prior_id: Option<String> = None;
+                let mut prior_rev: u64 = 0;
                 let mut deduped_same_item = false;
                 let mut exact_noop = false;
                 if let Some(idx) = existing {
                     let prior = s.pending_interactive.make_mut().remove(idx);
                     normal_index = idx;
                     prior_id = Some(prior.id.clone());
+                    prior_rev = prior.rev;
                     let preserved_first = if !prior.first_pending_at.is_empty() {
                         prior.first_pending_at.clone()
                     } else if !prior.created_at.is_empty() {
@@ -2659,6 +2723,25 @@ impl Host {
                 if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                     return Err(coded("queue_capacity_exceeded"));
                 }
+                // Priority-only re-enqueue (same ID & prompt, escalating
+                // `urgent`/`interrupt`) carries any unresolved durable PTY
+                // submit marker forward to the new revision so restart recovery
+                // cannot drop protection for the already-submitted item.
+                if deduped_same_item && !exact_noop && prior_rev != final_rev {
+                    let carry = |sub: &mut PendingPtySubmit| {
+                        for entry in &mut sub.items {
+                            if entry.id == final_id && (entry.rev == prior_rev || entry.rev == 0) {
+                                entry.rev = final_rev;
+                            }
+                        }
+                    };
+                    if let Some(legacy) = s.pending_pty_submit.as_mut() {
+                        carry(legacy);
+                    }
+                    for sub in &mut s.pending_pty_submits {
+                        carry(sub);
+                    }
+                }
                 prune_stale_pending_submits(s);
                 Ok((prior_id, final_id, final_rev, deduped_same_item, exact_noop))
             },
@@ -2701,7 +2784,7 @@ impl Host {
                 inner.prune_tracking();
                 if reserve_preempt
                     && interrupt
-                    && let Some(interactive) = inner.interactive.clone()
+                    && let Some(interactive @ Interactive::Native(_)) = inner.interactive.clone()
                     && Self::wait_delivery_admitted(&inner.state)
                     && inner.waiters.is_empty()
                     && inner.active_claim.is_none()
@@ -3332,117 +3415,187 @@ impl Host {
             self.append_host_log("tier2 event=self_heal_busy_to_idle");
         }
 
-        // Acquire the unified revocable owner-token claim under the host lock,
-        // re-evaluating `core::decide_interactive` and screen revision right
-        // before PTY I/O.
-        let claimed = {
-            let mut inner = self.lock();
-            let screen_unchanged = match (&interactive, output_seq) {
-                (Interactive::Native(sess), Some(seq)) => sess.current_screen_seq() == seq,
-                _ => true,
-            };
-            let now = Instant::now();
-            let burst_due = self.burst_deadline(&inner, now).is_none();
-            let eligible_items: Vec<InteractiveQueueItem> = inner
-                .state
-                .pending_interactive
-                .iter()
-                .filter(|i| {
-                    !inner.uncertain_items.contains(&i.id)
-                        && (!i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
-                            || inner.unstuck_binding_current(&i.id).is_some())
-                })
-                .cloned()
-                .collect();
-            let probe = self.build_interactive_probe(
-                &inner,
-                now,
-                counters,
-                ready,
-                screen_stable,
-                burst_due && !eligible_items.is_empty(),
-            );
-            if inner.workload_epoch != sampled_epoch
-                || !screen_unchanged
-                || core::decide_interactive(probe).action != PtyAction::DeliverNow
-            {
-                None
-            } else {
-                let token = inner.next_claim_token();
-                let claimed_revs: Vec<(String, u64)> = eligible_items
+        // Atomically sanitize per item, persist a fixed-width `"pasted"` marker
+        // reserving durable `state.json` capacity BEFORE writing any bytes to
+        // the PTY, and install the unified revocable owner-token claim under
+        // the host lock. Control-only items that sanitize to empty are excluded
+        // from the batch (NEVER joined with `" | "` or settled) and preserved
+        // verbatim in the queue for explicit Tier-1 delivery.
+        struct Phase1Claimed {
+            token: u64,
+            claimed_items: Vec<InteractiveQueueItem>,
+            claimed_revs: Vec<(String, u64)>,
+            combined: String,
+            empty_sanitized_ids: Vec<String>,
+            workload_epoch: u64,
+            attach_input_seq: u64,
+            program_status_seq: u64,
+            paste_epoch: Option<u64>,
+        }
+        enum Phase1Outcome {
+            None,
+            AllEmpty(Vec<String>),
+            Claimed(Box<Phase1Claimed>),
+        }
+
+        let phase1_res = self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                let screen_unchanged = match (&interactive, output_seq) {
+                    (Interactive::Native(sess), Some(seq)) => sess.current_screen_seq() == seq,
+                    _ => true,
+                };
+                let now = Instant::now();
+                let burst_due = self.burst_deadline(inner, now).is_none();
+                let eligible_items: Vec<InteractiveQueueItem> = s
+                    .pending_interactive
                     .iter()
-                    .map(|i| (i.id.clone(), inner.item_revs.get(&i.id).copied().unwrap_or(0)))
+                    .filter(|i| {
+                        !inner.uncertain_items.contains(&i.id)
+                            && (!i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                                || inner.unstuck_binding_current(&i.id).is_some())
+                    })
+                    .cloned()
+                    .collect();
+                let probe = self.build_interactive_probe(
+                    inner,
+                    now,
+                    counters,
+                    ready,
+                    screen_stable,
+                    burst_due && !eligible_items.is_empty(),
+                );
+                if inner.workload_epoch != sampled_epoch
+                    || !screen_unchanged
+                    || core::decide_interactive(probe).action != PtyAction::DeliverNow
+                {
+                    return Ok(Phase1Outcome::None);
+                }
+                let mut deliverable_items = Vec::new();
+                let mut empty_sanitized_ids = Vec::new();
+                let mut seen_parts = HashSet::new();
+                let mut sanitized_parts = Vec::new();
+                for item in eligible_items {
+                    let clean = flatten(&crate::pty::sanitize_pty_paste_text(&item.prompt));
+                    if clean.is_empty() {
+                        empty_sanitized_ids.push(item.id);
+                    } else {
+                        if seen_parts.insert(clean.clone()) {
+                            sanitized_parts.push(clean);
+                        }
+                        deliverable_items.push(item);
+                    }
+                }
+                if deliverable_items.is_empty() {
+                    return Ok(Phase1Outcome::AllEmpty(empty_sanitized_ids));
+                }
+                let token = inner.claim_token_next.wrapping_add(1).max(1);
+                let claimed_revs: Vec<(String, u64)> = deliverable_items
+                    .iter()
+                    .map(|i| {
+                        let rev = inner.item_revs.get(&i.id).copied().unwrap_or(i.rev);
+                        (i.id.clone(), rev)
+                    })
                     .collect();
                 let pending_submit = PendingPtySubmit {
                     token,
-                    items: eligible_items
+                    items: deliverable_items
                         .iter()
                         .map(|i| PendingPtySubmitItem {
                             id: i.id.clone(),
-                            rev: inner
-                                .item_revs
-                                .get(&i.id)
-                                .copied()
-                                .unwrap_or(i.rev),
+                            rev: inner.item_revs.get(&i.id).copied().unwrap_or(i.rev),
                             created_at: i.created_at.clone(),
                             prompt_digest: item_content_digest(i),
                         })
                         .collect(),
                     created_at: util::now_rfc3339(),
+                    phase: "pasted".to_owned(),
                 };
-                // Reserve marker persistence capacity BEFORE pasting any bytes
-                // into the PTY so a near-capacity store cannot accept Phase 1
-                // text and then fail Phase 2 `pending_pty_submits` commit.
-                let mut probe_state = inner.state.clone();
-                probe_state.pending_pty_submits.push(pending_submit.clone());
-                let _ = compact_applied_to_fit(&mut probe_state);
-                if !serialized_state_len(&probe_state).is_some_and(|n| n <= MAX_FRAME_BYTES) {
-                    inner.last_delivery_error = Some("state_capacity_exceeded".to_owned());
-                    None
-                } else {
-                    let workload_epoch = inner.workload_epoch;
-                    let attach_input_seq = inner.attach_input_seq;
-                    let program_status_seq = inner.program_status_seq;
-                    let paste_epoch = Some(session.current_input_epoch());
+                prune_stale_pending_submits(s);
+                s.pending_pty_submits.push(pending_submit);
+                let workload_epoch = inner.workload_epoch;
+                let attach_input_seq = inner.attach_input_seq;
+                let program_status_seq = inner.program_status_seq;
+                let paste_epoch = Some(session.current_input_epoch());
+                Ok(Phase1Outcome::Claimed(Box::new(Phase1Claimed {
+                    token,
+                    claimed_items: deliverable_items,
+                    claimed_revs,
+                    combined: sanitized_parts.join(" | "),
+                    empty_sanitized_ids,
+                    workload_epoch,
+                    attach_input_seq,
+                    program_status_seq,
+                    paste_epoch,
+                })))
+            },
+            |inner, outcome| match outcome {
+                Phase1Outcome::None => {}
+                Phase1Outcome::AllEmpty(ids) => {
+                    for id in ids {
+                        inner.uncertain_items.insert(id.clone());
+                    }
+                    inner.last_delivery_error = Some("empty_sanitized_payload".to_owned());
+                }
+                Phase1Outcome::Claimed(c) => {
+                    inner.claim_token_next = inner.claim_token_next.max(c.token);
+                    for id in &c.empty_sanitized_ids {
+                        inner.uncertain_items.insert(id.clone());
+                    }
                     inner.active_claim = Some(ActiveDeliveryClaim {
-                        token,
+                        token: c.token,
                         kind: ClaimKind::Pty,
-                        items: claimed_revs.clone(),
-                        workload_epoch,
-                        attach_input_seq,
-                        program_status_seq,
+                        items: c.claimed_revs.clone(),
+                        workload_epoch: c.workload_epoch,
+                        attach_input_seq: c.attach_input_seq,
+                        program_status_seq: c.program_status_seq,
                         revoked: false,
                     });
-                    Some((
-                        token,
-                        eligible_items,
-                        claimed_revs,
-                        pending_submit,
-                        workload_epoch,
-                        attach_input_seq,
-                        program_status_seq,
-                        paste_epoch,
-                    ))
                 }
+            },
+        );
+
+        let claimed = match phase1_res {
+            Ok(Phase1Outcome::None) => return Ok(false),
+            Ok(Phase1Outcome::AllEmpty(ids)) => {
+                self.append_host_log(&format!(
+                    "tier2 event=empty_sanitized_payload_preserved count={}",
+                    ids.len()
+                ));
+                return Ok(false);
+            }
+            Ok(Phase1Outcome::Claimed(c)) => {
+                if !c.empty_sanitized_ids.is_empty() {
+                    self.append_host_log(&format!(
+                        "tier2 event=empty_sanitized_payload_preserved count={}",
+                        c.empty_sanitized_ids.len()
+                    ));
+                }
+                *c
+            }
+            Err(err) if err.code() == "state_capacity_exceeded" => {
+                self.lock().last_delivery_error = Some(err.code().to_owned());
+                return Ok(false);
+            }
+            Err(err) => {
+                self.lock().last_delivery_error = Some(err.code().to_owned());
+                return Err(err);
             }
         };
 
-        let Some((
+        let Phase1Claimed {
             token,
             claimed_items,
             claimed_revs,
-            pending_submit,
+            combined,
+            empty_sanitized_ids: _,
             workload_epoch,
             attach_input_seq,
             program_status_seq,
             paste_epoch,
-        )) = claimed
-        else {
-            return Ok(false);
-        };
+        } = claimed;
         let mut claim_guard = LocalClaimGuard::new(self, token);
 
-        let combined = coalesce_items(&claimed_items);
         let write_timeout = if self.cfg.io_timeout.is_zero() {
             Duration::from_secs(5)
         } else {
@@ -3456,36 +3609,55 @@ impl Host {
         let settle = match paste_res {
             Ok(PasteOutcome::Pasted { settle }) => settle,
             Ok(PasteOutcome::EmptySanitizedPayload) => {
-                // Sanitization removed the entire payload: NEVER send a bare
-                // Enter or drop the item; suppress automatic Tier-2 retries
-                // while preserving the original verbatim notice for Tier-1.
-                {
-                    let mut inner = self.lock();
+                // Defensive guard: 0 bytes written; remove reserved `"pasted"`
+                // marker and preserve verbatim notices for Tier-1 delivery.
+                let _ = self.commit(|inner, s| {
+                    retain_without_claimed_submit(s, token, &claimed_revs);
                     for (id, _) in &claimed_revs {
                         inner.uncertain_items.insert(id.clone());
                     }
                     inner.last_delivery_error = Some("empty_sanitized_payload".to_owned());
-                }
+                    Ok(())
+                });
                 self.append_host_log(&format!(
                     "tier2 event=empty_sanitized_payload_preserved count={}",
                     claimed_revs.len()
                 ));
                 return Ok(false);
             }
-            Err(err) if err.code() == "pty_write_cancelled" => {
-                self.append_host_log(&format!(
-                    "tier2 event=paste_cancelled_before_write count={}",
-                    claimed_revs.len()
-                ));
-                return Ok(false);
+            Err(err)
+                if matches!(
+                    err.code(),
+                    "pty_write_cancelled" | "pty_write_stalled" | "native_session_closed"
+                ) =>
+            {
+                // Writer confirmed 0 bytes reached the PTY: release ONLY this
+                // submission's `"pasted"` reservation marker.
+                let cancelled = err.code() == "pty_write_cancelled";
+                let _ = self.commit(|inner, s| {
+                    retain_without_claimed_submit(s, token, &claimed_revs);
+                    if !cancelled {
+                        inner.last_delivery_error = Some(err.code().to_owned());
+                    }
+                    Ok(())
+                });
+                if cancelled {
+                    self.append_host_log(&format!(
+                        "tier2 event=paste_cancelled_before_write count={}",
+                        claimed_revs.len()
+                    ));
+                    return Ok(false);
+                }
+                return Err(err);
             }
             Err(err) => {
+                // Partial paste may have reached the PTY: keep the `"pasted"`
+                // marker on disk so blind Tier-2 re-paste stays suppressed
+                // across restart while explicit Tier-1 recovery stays open.
                 {
                     let mut inner = self.lock();
-                    if err.code() == "pty_write_uncertain" {
-                        for (id, _) in &claimed_revs {
-                            inner.uncertain_items.insert(id.clone());
-                        }
+                    for (id, _) in &claimed_revs {
+                        inner.uncertain_items.insert(id.clone());
                     }
                     inner.last_delivery_error = Some(err.code().to_owned());
                 }
@@ -3503,9 +3675,9 @@ impl Host {
 
         // Phase 2 gate: revalidate claim, guards, waiters, attach input,
         // child authority, item revisions, and workload epoch right before
-        // submitting Enter, and append an independent `pending_pty_submits`
-        // marker BEFORE sending Enter so earlier ambiguous items remain
-        // protected and a crash before Phase 3 cannot blindly replay.
+        // submitting Enter, and flip the pre-reserved `"pasted"` marker in-place
+        // to `"submit"` (identical 6-byte wire width, zero state growth) BEFORE
+        // sending Enter so a crash before Phase 3 cannot blindly replay.
         let commit_res = self.commit(|inner, s| {
             let now = Instant::now();
             let ok = !self.is_shutting_down()
@@ -3539,8 +3711,18 @@ impl Host {
                 inner.last_delivery_error = Some("submit_aborted_before_enter".to_owned());
                 return Ok(None);
             }
-            prune_stale_pending_submits(s);
-            s.pending_pty_submits.push(pending_submit.clone());
+            let Some(marker) = s
+                .pending_pty_submits
+                .iter_mut()
+                .find(|p| pending_submit_matches_claimed(p, token, &claimed_revs))
+            else {
+                for (id, _) in &claimed_revs {
+                    inner.uncertain_items.insert(id.clone());
+                }
+                inner.last_delivery_error = Some("submit_aborted_before_enter".to_owned());
+                return Ok(None);
+            };
+            marker.phase = "submit".to_owned();
             Ok(Some(Some(session.current_input_epoch())))
         });
         let enter_epoch = match commit_res {
@@ -3553,9 +3735,8 @@ impl Host {
                 return Ok(false);
             }
             Err(err) => {
-                // Phase 1 text was already pasted into the PTY, while Enter
-                // was definitely NOT sent: suppress blind Tier-2 re-paste
-                // while keeping items recoverable via explicit Tier-1 delivery.
+                // Phase 1 text was already pasted into the PTY while Enter was
+                // definitely NOT sent; the `"pasted"` marker remains on disk.
                 {
                     let mut inner = self.lock();
                     for (id, _) in &claimed_revs {
@@ -3581,17 +3762,21 @@ impl Host {
             );
             let cancelled = err.code() == "pty_write_cancelled";
             if definitely_unsent {
-                // Enter never reached the PTY: remove ONLY this submission's
-                // persisted marker so Tier-1 `wait`/`drain` can cleanly recover
-                // these items while preserving any earlier unresolved entries
-                // and suppressing blind Tier-2 re-paste.
-                let _ = self.commit(|inner, s| {
-                    s.pending_pty_submits.retain(|p| p.token != token);
-                    if s.pending_pty_submit
-                        .as_ref()
-                        .is_some_and(|p| p.token == token)
+                // Enter never reached the PTY, while Phase 1 text did: flip
+                // ONLY this submission's marker back from `"submit"` to
+                // `"pasted"` (exact 6-byte swap) so Tier-1 `wait`/`drain` can
+                // cleanly recover across restarts while blind Tier-2 re-paste
+                // remains suppressed and earlier unresolved markers stay intact.
+                let downgraded = self.commit(|inner, s| {
+                    for sub in &mut s.pending_pty_submits {
+                        if pending_submit_matches_claimed(sub, token, &claimed_revs) {
+                            sub.phase = "pasted".to_owned();
+                        }
+                    }
+                    if let Some(legacy) = s.pending_pty_submit.as_mut()
+                        && pending_submit_matches_claimed(legacy, token, &claimed_revs)
                     {
-                        s.pending_pty_submit = None;
+                        legacy.phase = "pasted".to_owned();
                     }
                     for (id, _) in &claimed_revs {
                         inner.uncertain_items.insert(id.clone());
@@ -3599,6 +3784,13 @@ impl Host {
                     inner.last_delivery_error = Some(err.code().to_owned());
                     Ok(())
                 });
+                if downgraded.is_err() {
+                    let mut inner = self.lock();
+                    for (id, _) in &claimed_revs {
+                        inner.uncertain_items.insert(id.clone());
+                    }
+                    inner.last_delivery_error = Some(err.code().to_owned());
+                }
             } else {
                 let mut inner = self.lock();
                 for (id, _) in &claimed_revs {
@@ -3626,23 +3818,20 @@ impl Host {
         }
 
         // Phase 3: settle ONLY this submission's claimed `(id, rev)` entries
-        // and remove ONLY its matching `pending_pty_submits` entry so any
+        // and remove ONLY its matching `(token, claimed_revs)` marker so any
         // earlier unresolved ambiguous submission remains durably protected.
-        let claimed_map: HashMap<String, u64> = claimed_revs.into_iter().collect();
+        let claimed_map: HashMap<&str, u64> = claimed_revs
+            .iter()
+            .map(|(id, rev)| (id.as_str(), *rev))
+            .collect();
         self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
                 s.pending_interactive.make_mut().retain(|i| {
-                    let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(0);
-                    claimed_map.get(&i.id).copied() != Some(cur_rev)
+                    let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(i.rev);
+                    claimed_map.get(i.id.as_str()).copied() != Some(cur_rev)
                 });
-                s.pending_pty_submits.retain(|p| p.token != token);
-                if s.pending_pty_submit
-                    .as_ref()
-                    .is_some_and(|p| p.token == token)
-                {
-                    s.pending_pty_submit = None;
-                }
+                retain_without_claimed_submit(s, token, &claimed_revs);
                 prune_stale_pending_submits(s);
                 if s.pending_interactive.is_empty() {
                     s.starvation = None;
@@ -3738,37 +3927,25 @@ impl Host {
                         if let Some(exp) = expected {
                             // Hold `ClaimKind::Preempt` until the PTY writer
                             // thread confirms `<Esc>` was written or cancelled.
-                            let _ = s.send_keys_confirmed("<Esc>", exp, write_timeout).await;
-                        }
-                    }
-                    Interactive::Tmux(t) => {
-                        if !t.has_attached_client().await.unwrap_or(true)
-                            && let Ok(pane) = t.active_pane_id().await
-                        {
-                            let still_owned = {
-                                let inner = self.lock();
-                                let now = Instant::now();
-                                !self.is_shutting_down()
-                                    && !inner.poisoned
-                                    && Self::wait_delivery_admitted(&inner.state)
-                                    && inner.waiters.is_empty()
-                                    && self.pty_delivery_allowed(&inner, now)
-                                    && inner.active_claim.as_ref().is_some_and(|c| {
-                                        c.token == token
-                                            && c.kind == ClaimKind::Preempt
-                                            && !c.revoked
-                                            && c.items.iter().all(|(id, rev)| {
-                                                inner.item_revs.get(id).copied() == Some(*rev)
-                                            })
-                                    })
-                            };
-                            if still_owned {
-                                let _ = t.send_keys(&pane, "<Esc>").await;
+                            if let Err(err) =
+                                s.send_keys_confirmed("<Esc>", exp, write_timeout).await
+                            {
+                                self.append_host_log(&format!(
+                                    "interrupt event=preempt_esc_failed err={}",
+                                    err.code()
+                                ));
                             }
                         }
                     }
+                    Interactive::Tmux(_) => {
+                        self.append_host_log("interrupt event=tmux_preempt_held_unmediated");
+                    }
                 }
                 drop(_preempt_guard);
+            } else if notice.interrupt
+                && matches!(self.lock().interactive, Some(Interactive::Tmux(_)))
+            {
+                self.append_host_log("interrupt event=tmux_preempt_held_unmediated");
             }
             return Ok(Vec::new());
         }
@@ -4528,12 +4705,43 @@ impl Host {
         detail: &str,
     ) {
         let execution = self.cfg.execution.clone();
-        let message = render_hook_message(&hook, event, &execution, detail);
+        let mut persist_err: Option<String> = None;
+        let message = if key.starts_with("queue_starvation:") {
+            // Persist the final rendered starvation outbound message per hook
+            // destination BEFORE the first delivery attempt and reuse it
+            // verbatim on every retry (even across template edits or restarts)
+            // so retries never trigger `request_conflict`.
+            let fallback = render_hook_message(&hook, event, &execution, detail);
+            match self.commit(|_, s| {
+                if let Some(st) = s.starvation.as_mut()
+                    && st.escalation_key == key
+                {
+                    if let Some(existing) = st.escalation_rendered.get(&hook.id)
+                        && !existing.is_empty()
+                    {
+                        return Ok(existing.clone());
+                    }
+                    st.escalation_rendered
+                        .insert(hook.id.clone(), fallback.clone());
+                }
+                Ok(fallback.clone())
+            }) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    persist_err = Some(err.code().to_owned());
+                    fallback
+                }
+            }
+        } else {
+            render_hook_message(&hook, event, &execution, detail)
+        };
         let mut attempts = 0usize;
         let mut last_error = String::new();
         let mut shutdown = self.shutdown_rx();
         let mut delivered = false;
-        if let Err(err) = self.check_input_guard(&format!("wake_hook:{}", hook.id), &message) {
+        if let Some(err) = persist_err {
+            last_error = err;
+        } else if let Err(err) = self.check_input_guard(&format!("wake_hook:{}", hook.id), &message) {
             last_error = err.to_string();
         } else {
             for delay in std::iter::once(0).chain(HOOK_BACKOFF_MS) {
@@ -5261,6 +5469,8 @@ impl Host {
                         escalation_key: key.clone(),
                         escalation_notice_id: notice_id,
                         escalation_payload: outbound_payload.clone(),
+                        escalation_rendered: same_ep
+                            .map_or_else(BTreeMap::new, |cur| cur.escalation_rendered.clone()),
                         last_escalation_error: escalation_note,
                     };
                     s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
@@ -8161,6 +8371,7 @@ mod tests {
                         prompt_digest: item_content_digest(&item_a),
                     }],
                     created_at: util::now_rfc3339(),
+                    phase: "submit".to_owned(),
                 },
                 PendingPtySubmit {
                     token: 102,
@@ -8171,6 +8382,7 @@ mod tests {
                         prompt_digest: item_content_digest(&item_b),
                     }],
                     created_at: util::now_rfc3339(),
+                    phase: "submit".to_owned(),
                 },
             ];
         })?;
@@ -8217,6 +8429,7 @@ mod tests {
         }
 
         // Committed `Idle -> Busy` MUST revoke active ClaimKind::Pty + bump epoch.
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
         let epoch_before = session.current_input_epoch();
         {
             let mut inner = host.lock();
@@ -8406,6 +8619,469 @@ mod tests {
         assert_eq!(retry.escalation_notice_id, first.escalation_notice_id);
         assert_eq!(retry.escalation_payload, first.escalation_payload);
         assert!(retry.oldest_age_ms > first.oldest_age_ms);
+
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (DIR-112 Final Polish #1 + #2):
+    // (a) Restart seeds `claim_token_next` strictly above recovered markers so a
+    //     fresh delivery after restart never collides with token 1, and marker
+    //     removal requires matching BOTH `token` and `(id, rev)` identities;
+    // (b) Priority-only re-enqueue (`urgent=true`, same ID/prompt) carries an
+    //     unresolved `pending_pty_submits` marker forward to the new revision so
+    //     replay protection survives both `prune_stale_pending_submits` and restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_token_collision_and_urgent_reenqueue_preserve_pending_submit() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _log) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        host.enqueue_interactive("enqueue", "ambiguous prompt A", false)?;
+        host.enqueue_interactive("enqueue", "deliverable prompt B", false)?;
+        let snap = host.snapshot();
+        let item_a = snap.pending_interactive[0].clone();
+        let item_b = snap.pending_interactive[1].clone();
+
+        // Persist ambiguous submission for A at token=1, then simulate cold
+        // restart where in-memory `claim_token_next` starts at 0.
+        set_state(&host, |s| {
+            s.pending_pty_submits = vec![PendingPtySubmit {
+                token: 1,
+                items: vec![PendingPtySubmitItem {
+                    id: item_a.id.clone(),
+                    rev: item_a.rev,
+                    created_at: item_a.created_at.clone(),
+                    prompt_digest: item_content_digest(&item_a),
+                }],
+                created_at: util::now_rfc3339(),
+                phase: "submit".to_owned(),
+            }];
+        })?;
+        {
+            let mut inner = host.lock();
+            inner.claim_token_next = 0;
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            assert!(
+                inner.claim_token_next >= 1,
+                "seed_pending_tracking must advance claim_token_next past persisted token 1"
+            );
+            inner.burst_first_at = Some(Instant::now() - Duration::from_secs(2));
+            inner.burst_last_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+
+        // Negative control: same token=1 with different `(id, rev)` MUST NOT
+        // remove A's marker.
+        {
+            let mut s = host.snapshot();
+            retain_without_claimed_submit(&mut s, 1, &[(item_b.id.clone(), item_b.rev)]);
+            assert_eq!(
+                s.pending_pty_submits.len(),
+                1,
+                "retain_without_claimed_submit removed marker on mismatched (id, rev)"
+            );
+        }
+
+        // Live Tier-2 flush delivers & settles B with token > 1 while keeping
+        // A and its token=1 marker intact.
+        assert!(
+            host.flush_interactive().await?,
+            "item B should deliver cleanly after restart"
+        );
+        let after_b = host.snapshot();
+        assert_eq!(after_b.pending_interactive.len(), 1);
+        assert_eq!(after_b.pending_interactive[0].id, item_a.id);
+        assert_eq!(after_b.pending_pty_submits.len(), 1);
+        assert_eq!(after_b.pending_pty_submits[0].token, 1);
+
+        // Priority-only urgent re-enqueue of A (same prompt, escalated urgent)
+        // bumps A.rev and MUST carry the unresolved marker forward to new rev.
+        let old_rev = after_b.pending_interactive[0].rev;
+        host.enqueue_interactive("enqueue", "ambiguous prompt A", true)?;
+        let after_urgent = host.snapshot();
+        assert_eq!(after_urgent.pending_interactive.len(), 1);
+        let new_rev = after_urgent.pending_interactive[0].rev;
+        assert!(new_rev > old_rev, "urgent escalation should bump item rev");
+        assert!(after_urgent.pending_interactive[0].urgent);
+        assert_eq!(
+            after_urgent.pending_pty_submits.len(),
+            1,
+            "priority-only urgent re-enqueue pruned unresolved pending_pty_submits marker"
+        );
+        assert_eq!(
+            after_urgent.pending_pty_submits[0].items[0].rev, new_rev,
+            "marker rev was not carried forward to escalated revision"
+        );
+
+        // Simulate another restart: A MUST remain blocked on both Tier-1 and Tier-2.
+        {
+            let mut inner = host.lock();
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            assert!(inner.uncertain_items.contains(&item_a.id));
+            assert!(inner.submit_uncertain_items.contains(&item_a.id));
+        }
+        assert!(host.claim_for_wait().is_none());
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (DIR-112 Final Polish #3 + #7):
+    // (a) Two control-only notices never synthesize a printable `" | "` batch;
+    //     0 bytes are written and both remain verbatim for Tier-1;
+    // (b) A mixed batch pastes & settles ONLY non-empty notices, preserving
+    //     control-only notices verbatim in the queue for Tier-1;
+    // (c) A persisted `phase == "pasted"` reservation blocks blind Tier-2
+    //     re-paste across restart while keeping explicit Tier-1 recovery open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_sanitization_per_item_and_pasted_phase_restart_recovery() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+
+        // (a) Two distinct control-only notices -> 0 bytes written, both preserved.
+        let ctrl1 = "\x1b[31m";
+        let ctrl2 = "\x1b[0m";
+        host.enqueue_interactive("enqueue", ctrl1, false)?;
+        host.enqueue_interactive("enqueue", ctrl2, false)?;
+        {
+            let mut inner = host.lock();
+            inner.burst_first_at = Some(Instant::now() - Duration::from_secs(2));
+            inner.burst_last_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+        assert!(!host.flush_interactive().await?);
+        assert!(
+            typed(&log).await?.is_empty(),
+            "two control-only notices must not turn separator into printable PTY bytes"
+        );
+        assert_eq!(host.snapshot().pending_interactive.len(), 2);
+        assert_eq!(
+            host.lock().last_delivery_error.as_deref(),
+            Some("empty_sanitized_payload")
+        );
+        let offer = host.claim_for_wait().ok_or("Tier-1 should recover both control notices")?;
+        assert_eq!(offer.delivery.items.len(), 2);
+        assert_eq!(offer.delivery.items[0].prompt, ctrl1);
+        assert_eq!(offer.delivery.items[1].prompt, ctrl2);
+        host.ack_wait(offer.token, &offer.delivery.items)?;
+
+        // (b) Mixed batch: normal item + control-only item -> only normal item
+        //     is pasted & settled; control-only stays untouched for Tier-1.
+        let ctrl_mix = "\x1b[201~\x07";
+        host.enqueue_interactive("enqueue", "normal-mix-payload", false)?;
+        host.enqueue_interactive("enqueue", ctrl_mix, false)?;
+        {
+            let mut inner = host.lock();
+            inner.burst_first_at = Some(Instant::now() - Duration::from_secs(2));
+            inner.burst_last_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+        assert!(host.flush_interactive().await?);
+        let written = String::from_utf8_lossy(&typed(&log).await?).into_owned();
+        assert!(written.contains("normal-mix-payload"));
+        assert!(
+            !written.contains(" | "),
+            "mixed batch leaked separator from stripped control-only item: {written:?}"
+        );
+        let rem = host.snapshot().pending_interactive;
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].prompt, ctrl_mix);
+        let offer_mix = host
+            .claim_for_wait()
+            .ok_or("Tier-1 should recover stripped control item from mixed batch")?;
+        assert_eq!(offer_mix.delivery.items.len(), 1);
+        assert_eq!(offer_mix.delivery.items[0].prompt, ctrl_mix);
+        host.ack_wait(offer_mix.token, &offer_mix.delivery.items)?;
+
+        // (c) `phase == "pasted"` reservation survives restart as Tier-2-only
+        //     suppression while Tier-1 cleanly recovers and prunes the marker.
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        host.enqueue_interactive("enqueue", "pasted-before-crash", false)?;
+        let item_c = host.snapshot().pending_interactive[0].clone();
+        set_state(&host, |s| {
+            s.pending_pty_submits = vec![PendingPtySubmit {
+                token: 500,
+                items: vec![PendingPtySubmitItem {
+                    id: item_c.id.clone(),
+                    rev: item_c.rev,
+                    created_at: item_c.created_at.clone(),
+                    prompt_digest: item_content_digest(&item_c),
+                }],
+                created_at: util::now_rfc3339(),
+                phase: "pasted".to_owned(),
+            }];
+        })?;
+        {
+            let mut inner = host.lock();
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            assert!(inner.uncertain_items.contains(&item_c.id));
+            assert!(
+                !inner.submit_uncertain_items.contains(&item_c.id),
+                "phase=pasted must keep Tier-1 recovery open"
+            );
+            inner.burst_first_at = Some(Instant::now() - Duration::from_secs(2));
+            inner.burst_last_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+        assert!(
+            !host.flush_interactive().await?,
+            "phase=pasted must block blind Tier-2 re-paste across restart"
+        );
+        let offer_c = host
+            .claim_for_wait()
+            .ok_or("phase=pasted must allow explicit Tier-1 recovery across restart")?;
+        assert_eq!(offer_c.delivery.items[0].id, item_c.id);
+        host.ack_wait(offer_c.token, &offer_c.delivery.items)?;
+        assert!(
+            host.snapshot().pending_pty_submits.is_empty(),
+            "Tier-1 ack_wait should prune resolved phase=pasted marker"
+        );
+
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (DIR-112 Final Polish #4 + #5):
+    // (a) An unrelated `Busy -> Busy` enqueue does NOT bump the native input
+    //     epoch or cancel an active `ClaimKind::Preempt` `<Esc>`, whereas a
+    //     hard safety closure (`frozen = true`) revokes it and bumps the epoch;
+    // (b) Tmux `paste` fails closed with `empty_sanitized_payload` on control-
+    //     only text, retaining one-shot hooks and never marking starvation
+    //     delivered; tmux `--interrupt` holds preemption fail-closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_enqueue_preserves_preempt_epoch_and_tmux_fails_closed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Working...").await?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Busy))?;
+
+        // Install an active Preempt claim while Busy and commit an unrelated enqueue.
+        let epoch_before = session.current_input_epoch();
+        {
+            let mut inner = host.lock();
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 888,
+                kind: ClaimKind::Preempt,
+                items: vec![("interrupt-item".to_owned(), 1)],
+                workload_epoch: inner.workload_epoch,
+                attach_input_seq: inner.attach_input_seq,
+                program_status_seq: inner.program_status_seq,
+                revoked: false,
+            });
+        }
+        host.enqueue_interactive("enqueue", "unrelated notice while busy", false)?;
+        assert_eq!(
+            session.current_input_epoch(),
+            epoch_before,
+            "unrelated Busy -> Busy enqueue must not bump native input epoch"
+        );
+        assert!(
+            host.lock()
+                .active_claim
+                .as_ref()
+                .is_some_and(|c| c.token == 888 && !c.revoked),
+            "unrelated Busy -> Busy enqueue must not revoke active Preempt claim"
+        );
+
+        // Hard closure (`frozen = true`) MUST revoke Preempt AND bump epoch.
+        set_state(&host, |s| s.frozen = true)?;
+        assert!(
+            host.lock()
+                .active_claim
+                .as_ref()
+                .is_some_and(|c| c.token == 888 && c.revoked),
+            "hard closure must revoke active Preempt claim"
+        );
+        assert!(
+            session.current_input_epoch() > epoch_before,
+            "hard closure must bump native input epoch"
+        );
+        set_state(&host, |s| s.frozen = false)?;
+        host.lock().active_claim = None;
+
+        // Tmux empty sanitized payload MUST return Err(empty_sanitized_payload)
+        // and retain one-shot hooks cleanly without marking starvation delivered.
+        let tmux = TmuxBackend {
+            session: "nonexistent-tmux-session".to_owned(),
+        };
+        let err = tmux
+            .paste("buf-1", "\x1b[31m\x07")
+            .await
+            .err()
+            .ok_or("tmux paste on control-only text must fail closed")?;
+        assert_eq!(err.code(), "empty_sanitized_payload");
+
+        let hook = WakeHook {
+            id: "oneshot-tmux-empty".to_owned(),
+            events: vec!["intervention_needed".to_owned()].into(),
+            tmux_session: "nonexistent-tmux-session".to_owned(),
+            prompt_template: "\x1b[31m\x07".to_owned(),
+            once: true,
+            ..WakeHook::default()
+        };
+        set_state(&host, |s| {
+            s.wake_hooks.make_mut().push(hook.clone());
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 7,
+                oldest_age_ms: 200_000,
+                oldest_item_id: "x".to_owned(),
+                blocking_reason: "test".to_owned(),
+                escalation_key: "queue_starvation:wake-009:ep7".to_owned(),
+                escalation_status: "pending".to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        let gen_id = {
+            let mut inner = host.lock();
+            let g = inner.hook_gen.entry(hook.id.clone()).or_insert(0);
+            *g += 1;
+            *g
+        };
+        host.clone()
+            .deliver_hook(
+                hook.clone(),
+                gen_id,
+                "intervention_needed",
+                "queue_starvation:wake-009:ep7",
+                "detail",
+            )
+            .await;
+        let snap = host.snapshot();
+        assert_eq!(
+            snap.wake_hooks.len(),
+            1,
+            "one-shot tmux hook must not be removed after empty_sanitized_payload"
+        );
+        assert!(
+            snap.wake_hooks[0]
+                .last_delivery_error
+                .contains("empty_sanitized_payload"),
+            "unexpected hook error: {:?}",
+            snap.wake_hooks[0].last_delivery_error
+        );
+        let st = snap.starvation.ok_or("missing starvation after empty tmux hook")?;
+        assert!(!st.escalated);
+        assert_eq!(st.escalation_status, "failed");
+
+        // Tmux `--interrupt` holds preemption fail-closed without reserving Preempt.
+        session.stop(Duration::from_secs(2)).await?;
+        host.lock().interactive = Some(Interactive::Tmux(tmux));
+        let notice = Notice {
+            id: "tmux-int-1".to_owned(),
+            reference: "tmux-int-1".to_owned(),
+            prompt: "interrupt on tmux".to_owned(),
+            urgent: true,
+            interrupt: true,
+        };
+        let snap_pre_int = host.snapshot();
+        let req = Request {
+            op: "enqueue".to_owned(),
+            execution: snap_pre_int.execution,
+            epoch: snap_pre_int.epoch,
+            notice,
+            ..Request::default()
+        };
+        host.op_enqueue_with_source(&req, "enqueue").await?;
+        let host_log = std::fs::read_to_string(host.host_log_path()).unwrap_or_default();
+        assert!(
+            host_log.contains("tmux_preempt_held_unmediated"),
+            "expected tmux_preempt_held_unmediated log entry, got: {host_log}"
+        );
+        Ok(())
+    }
+
+    // Claim (DIR-112 Final Polish #6): starvation `deliver_hook` persists the
+    // final rendered outbound message per destination BEFORE the first attempt
+    // and reuses it verbatim on retry even if `hook.prompt_template` changes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn starvation_escalation_reuses_persisted_rendered_prompt_across_template_edit()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Working...").await?;
+        let out_file = dir.path().join("captured-wake-message.txt");
+        let ep_key = "queue_starvation:wake-009:ep9";
+        let hook_v1 = WakeHook {
+            id: "sup-hook".to_owned(),
+            events: vec!["intervention_needed".to_owned()].into(),
+            command: "/usr/bin/false".to_owned(),
+            prompt_template: "V1_RENDER [{{execution}}] {{detail}}".to_owned(),
+            once: false,
+            ..WakeHook::default()
+        };
+        set_state(&host, |s| {
+            s.wake_hooks.make_mut().push(hook_v1.clone());
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 9,
+                oldest_age_ms: 210_000,
+                oldest_item_id: "item-1".to_owned(),
+                blocking_reason: "busy".to_owned(),
+                escalation_key: ep_key.to_owned(),
+                escalation_status: "pending".to_owned(),
+                escalation_payload: "QUEUE_STARVATION episode=9 oldest_age_ms=210000 reason=busy"
+                    .to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        let gen_id = {
+            let mut inner = host.lock();
+            let g = inner.hook_gen.entry(hook_v1.id.clone()).or_insert(0);
+            *g += 1;
+            *g
+        };
+        // First attempt fails, but MUST already have persisted the V1 rendered prompt.
+        host.clone()
+            .deliver_hook(
+                hook_v1.clone(),
+                gen_id,
+                "intervention_needed",
+                ep_key,
+                "QUEUE_STARVATION episode=9 oldest_age_ms=210000 reason=busy",
+            )
+            .await;
+        let persisted = host
+            .snapshot()
+            .starvation
+            .and_then(|st| st.escalation_rendered.get("sup-hook").cloned())
+            .ok_or("expected persisted escalation_rendered for sup-hook")?;
+        assert!(
+            persisted.starts_with("V1_RENDER ["),
+            "unexpected persisted rendered prompt: {persisted}"
+        );
+
+        // Mutate the hook's `prompt_template` AND detail on retry; the delivered
+        // message MUST match the persisted V1 string verbatim.
+        let hook_v2 = WakeHook {
+            command: format!(
+                "printf '%s' \"$HALIGWARD_WAKE_MESSAGE\" > '{}'",
+                out_file.display()
+            ),
+            prompt_template: "V2_MUTATED_TEMPLATE {{detail}}".to_owned(),
+            ..hook_v1
+        };
+        set_state(&host, |s| {
+            s.wake_hooks.make_mut()[0] = hook_v2.clone();
+        })?;
+        host.clone()
+            .deliver_hook(
+                hook_v2,
+                gen_id,
+                "intervention_needed",
+                ep_key,
+                "QUEUE_STARVATION episode=9 oldest_age_ms=999999 reason=changed",
+            )
+            .await;
+        let delivered_msg = std::fs::read_to_string(&out_file)?;
+        assert_eq!(
+            delivered_msg, persisted,
+            "retry did not reuse persisted rendered prompt verbatim"
+        );
+        let final_st = host
+            .snapshot()
+            .starvation
+            .ok_or("missing starvation after retry")?;
+        assert!(final_st.escalated);
+        assert_eq!(final_st.escalation_status, "delivered");
 
         session.stop(Duration::from_secs(2)).await?;
         Ok(())

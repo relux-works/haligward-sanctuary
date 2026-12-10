@@ -54,7 +54,7 @@
     "manifest_rules_sha256": "fcfdb0adbb82b9d4054dd16a22ead67e9d73bb66925d6fd7ef2eb273596651b4",
     "proofs_lean_sha256": "2a78a1c59e2090c1b71e583eb8768ba851da6b433d62c77bedac9a21c7c71961",
     "rust_core_files_sha256": "3cb34b79f4cca9a6967ff893bcff58f693aa4f8e6b645a2d7b46e0edf278773a",
-    "shell_crates_sha256": "17954f4427450320961f3b32b95a7d33313b1946f2843003f1e1d978bd1e00e5",
+    "shell_crates_sha256": "690c0bf2371de89db02102c5fe8eafef04075d11049d7373cd602dbd8ca31d9d",
     "spec_revs": {
       "FSPEC-001": "rev_rl4anataipfwoblwriijl77hne",
       "SPEC-011": "rev_roiqcvpea6uhgsm6uk7tu5wrdu"
@@ -62,11 +62,11 @@
     "spec_revs_sha256": "c5a3ebf4aa9a85238e4f9befedca6c1d823e95a3a735c85958fb8510b84c38f2",
     "strict_fspec": true,
     "strict_shell_seam": true,
-    "test_crates_sha256": "e9491cb23d09335e0030d920b7a500d838c76740cd4d887f2c85955b88750c09",
+    "test_crates_sha256": "5259325223e3a2d3e7930aa131cb41ae8a05e6767631ac75101dbb6a2fbb38f0",
     "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
   },
   "project": "haligward-sanctuary",
-  "proof_tree_sha256": "679fe4a19b2253d06251b0baf77a8a50b6c2f22ba2ba933293e1640655095ee4",
+  "proof_tree_sha256": "e30cc7c2cbde35e91ce52aa50119fa85953392b0497129be3290e2771a6ffb29",
   "schema_version": 2,
   "shell_seam_audit": {
     "binding_counts": {

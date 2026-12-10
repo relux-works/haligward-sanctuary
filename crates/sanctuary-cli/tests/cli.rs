@@ -1095,25 +1095,24 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             .filter(|s| !s.is_empty());
         (p, receipt, exp)
     } else {
-        // Build (or reuse warm) real release binary via Cargo and invoke the
-        // production staging script `scripts/stage-release.sh` (test itself
-        // NEVER signs anything).
+        // Always run incremental `cargo build --release --bin haligward-sanctuary`
+        // so the staged artifact is guaranteed to reflect the current workspace
+        // sources rather than a stale cached binary, then invoke `scripts/stage-release.sh`
+        // (test itself NEVER signs anything).
         let target_dir = std::env::var_os("CARGO_TARGET_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| repo_root.join("target"));
+        let build = Command::new("cargo")
+            .args(["build", "--release", "--bin", "haligward-sanctuary"])
+            .current_dir(&repo_root)
+            .output()?;
+        assert!(
+            build.status.success(),
+            "release build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
         let release_bin = target_dir.join("release/haligward-sanctuary");
-        if !release_bin.is_file() {
-            let build = Command::new("cargo")
-                .args(["build", "--release", "--bin", "haligward-sanctuary"])
-                .current_dir(&repo_root)
-                .output()?;
-            assert!(
-                build.status.success(),
-                "release build failed: {}",
-                String::from_utf8_lossy(&build.stderr)
-            );
-        }
         assert!(
             release_bin.is_file(),
             "release binary missing at {}",
@@ -1190,34 +1189,27 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         }
     }
 
-    // Verify native 64-bit executable architecture via `file`.
+    // Unconditionally require `aarch64-apple-darwin` Mach-O arm64 architecture
+    // AND valid existing macOS `codesign` signature (`HS-RSHELL-010`).
     let file_out = Command::new("file").arg(&staged).output()?;
     assert!(file_out.status.success(), "file inspection failed");
     let file_desc = String::from_utf8(file_out.stdout)?;
     assert!(
-        file_desc.contains("64-bit") && file_desc.contains("executable"),
-        "unexpected binary architecture: {file_desc}"
-    );
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    assert!(
         file_desc.contains("Mach-O 64-bit executable arm64"),
-        "expected arm64 Mach-O executable, got: {file_desc}"
+        "HS-RSHELL-010 requires Mach-O 64-bit executable arm64, got: {file_desc}"
     );
 
     // Verify EXISTING codesign signature on the staged artifact (never sign here!).
-    #[cfg(target_os = "macos")]
-    {
-        let verify = Command::new("codesign")
-            .args(["--verify", "--verbose=2"])
-            .arg(&staged)
-            .output()?;
-        assert!(
-            verify.status.success(),
-            "existing codesign signature invalid on {}: {}",
-            staged.display(),
-            String::from_utf8_lossy(&verify.stderr)
-        );
-    }
+    let verify = Command::new("codesign")
+        .args(["--verify", "--verbose=2"])
+        .arg(&staged)
+        .output()?;
+    assert!(
+        verify.status.success(),
+        "existing codesign signature invalid on {}: {}",
+        staged.display(),
+        String::from_utf8_lossy(&verify.stderr)
+    );
 
     // Verify computed SHA-256 equals recorded digest in `<staged>.sha256`
     // (and `SANCTUARY_STAGED_SHA256` when supplied).
@@ -1258,17 +1250,14 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         recorded_digest,
         "tampered binary unexpectedly matched recorded digest"
     );
-    #[cfg(target_os = "macos")]
-    {
-        let bad_sig = Command::new("codesign")
-            .args(["--verify", "--verbose=2"])
-            .arg(&tampered)
-            .output()?;
-        assert!(
-            !bad_sig.status.success(),
-            "tampered binary unexpectedly passed codesign --verify"
-        );
-    }
+    let bad_sig = Command::new("codesign")
+        .args(["--verify", "--verbose=2"])
+        .arg(&tampered)
+        .output()?;
+    assert!(
+        !bad_sig.status.success(),
+        "tampered binary unexpectedly passed codesign --verify"
+    );
 
     // Live execution smoke on the staged artifact itself (isolated env).
     let help = Command::new(&staged).arg("--help").output()?;
