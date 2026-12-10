@@ -528,12 +528,18 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         }
     };
     loop {
-        if let Some(d) = deadline
-            && tokio::time::Instant::now() >= d
-            && !bypass_burst
-        {
-            send_bounded_response(&mut w, response("timeout", timeout_state(&host)), timeout).await;
-            break;
+        let expired = deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+        if expired {
+            if final_flush_used {
+                send_bounded_response(&mut w, response("timeout", timeout_state(&host)), timeout)
+                    .await;
+                break;
+            }
+            // Unified expiry path: regardless of which `select!` branch woke
+            // first, attempt the final eligible coalesced claim exactly once
+            // before sending the terminal `"timeout"` frame.
+            final_flush_used = true;
+            bypass_burst = true;
         }
         let claim = host.claim_for_wait_with_burst(bypass_burst);
         let was_final_flush = bypass_burst;
@@ -581,7 +587,18 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 continue;
             }
             WaitClaim::CoalescingUntil(until) => Some(tokio::time::Instant::from_std(until)),
-            WaitClaim::None => None,
+            WaitClaim::None => {
+                if was_final_flush {
+                    send_bounded_response(
+                        &mut w,
+                        response("timeout", timeout_state(&host)),
+                        timeout,
+                    )
+                    .await;
+                    break;
+                }
+                None
+            }
         };
         let caller_sleep = async {
             match deadline {
@@ -603,24 +620,18 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                     break;
                 }
             }
-            () = caller_sleep => {
-                // If items are already queued inside a burst-coalesce window
-                // when the caller's deadline arrives, grant one final flush
-                // before emitting the terminal timeout frame.
-                if burst_until.is_some() && !final_flush_used {
-                    final_flush_used = true;
-                    bypass_burst = true;
-                    continue;
+            () = caller_sleep => {}
+            () = crate::util::until_true(&mut shutdown) => {
+                if req.wait_stream {
+                    send_bounded_response(
+                        &mut w,
+                        response("shutdown", host.compact_control_snapshot()),
+                        timeout,
+                    )
+                    .await;
                 }
-                send_bounded_response(
-                    &mut w,
-                    response("timeout", timeout_state(&host)),
-                    timeout,
-                )
-                .await;
                 break;
             }
-            () = crate::util::until_true(&mut shutdown) => break,
         }
     }
     reader_task.abort();

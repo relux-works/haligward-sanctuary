@@ -267,6 +267,7 @@ async fn ingress_delivers_to_interactive_tier1_wait_and_deduplicates_after_ack()
     write_launch_spec(&c.seat_dir, "ing-wait")?;
 
     let trigger = home.path().join("go.flag");
+    let trigger2 = home.path().join("go2.flag");
     let ack_log = home.path().join("wait-acks.jsonl");
     let bridge = write_exec_script(
         home.path(),
@@ -286,7 +287,8 @@ def send(eid, prompt):
         f.write(ack)
 
 send("wait-id-1", "first interactive alert")
-time.sleep(0.25)
+while not os.path.exists({trigger2:?}):
+    time.sleep(0.02)
 # Replay identical id AFTER wait subscriber already ACKed & drained pending_interactive.
 send("wait-id-1", "first interactive alert")
 send("wait-id-2", "second interactive alert")
@@ -294,6 +296,7 @@ for _ in sys.stdin:
     pass
 "#,
             trigger = trigger.display().to_string(),
+            trigger2 = trigger2.display().to_string(),
             ack_file = ack_log.display().to_string(),
         ),
     )?;
@@ -322,6 +325,9 @@ printf '{{"protocol":"haligward-attachments-resolved/v1","seat":"ing-wait","ingr
     assert_eq!(d1.items[0].id, "ingress:comms:mock/wait-id-1");
     assert_eq!(d1.items[0].source, "ingress:comms:mock");
     assert!(d1.items[0].urgent);
+
+    // Now trigger the replay + second alert deterministically AFTER d1 was ACKed.
+    std::fs::write(&trigger2, b"go2")?;
 
     // Second wait must receive wait-id-2, NEVER a duplicate of wait-id-1.
     let WaitResult::Delivered { delivery: d2, .. } =

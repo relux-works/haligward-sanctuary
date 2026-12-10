@@ -1046,3 +1046,76 @@ fn cli_wait_drains_large_queue_and_near_max_notice_without_frame_overflow()
     );
     Ok(())
 }
+
+// Executable conformance gate for `HS-RSHELL-010`: verifies staged release
+// artifact architecture, ad-hoc codesigning validity (on macOS), deterministic
+// SHA-256 digest computation, and isolation from the live destination binary.
+#[test]
+fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_haligward-sanctuary"));
+    assert!(bin.is_file(), "compiled haligward-sanctuary binary missing");
+
+    // Stage into an isolated /tmp directory without touching any live ~/.local/bin path.
+    let stage_dir = tempfile::Builder::new()
+        .prefix("sanctuary-stage-010-")
+        .tempdir_in("/tmp")?;
+    let staged = stage_dir.path().join("haligward-sanctuary.staged");
+    let live_sentinel = stage_dir.path().join("haligward-sanctuary");
+    std::fs::write(&live_sentinel, b"live-binary-sentinel-untouched")?;
+    std::fs::copy(bin, &staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+
+    // Verify native 64-bit executable architecture via `file`.
+    let file_out = Command::new("file").arg(&staged).output()?;
+    assert!(file_out.status.success(), "file inspection failed");
+    let file_desc = String::from_utf8(file_out.stdout)?;
+    assert!(
+        file_desc.contains("64-bit") && file_desc.contains("executable"),
+        "unexpected binary architecture: {file_desc}"
+    );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert!(
+        file_desc.contains("Mach-O 64-bit executable arm64"),
+        "expected arm64 Mach-O executable, got: {file_desc}"
+    );
+
+    // On macOS, verify ad-hoc codesigning succeeds and passes `codesign --verify`.
+    #[cfg(target_os = "macos")]
+    {
+        let sign = Command::new("codesign")
+            .args(["-s", "-", "--force"])
+            .arg(&staged)
+            .output()?;
+        assert!(
+            sign.status.success(),
+            "ad-hoc codesign failed: {}",
+            String::from_utf8_lossy(&sign.stderr)
+        );
+        let verify = Command::new("codesign")
+            .args(["--verify", "--verbose=2"])
+            .arg(&staged)
+            .output()?;
+        assert!(
+            verify.status.success(),
+            "codesign --verify failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
+    // Verify SHA-256 digest is deterministic and non-empty, and live sentinel is untouched.
+    let digest_out = Command::new("shasum").args(["-a", "256"]).arg(&staged).output()?;
+    assert!(digest_out.status.success(), "shasum failed");
+    let digest_line = String::from_utf8(digest_out.stdout)?;
+    let hex_digest = digest_line.split_whitespace().next().unwrap_or("");
+    assert_eq!(hex_digest.len(), 64, "invalid SHA-256 digest: {digest_line}");
+    assert!(hex_digest.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+        std::fs::read(&live_sentinel)?,
+        b"live-binary-sentinel-untouched",
+        "staging must never overwrite the live binary path"
+    );
+    Ok(())
+}

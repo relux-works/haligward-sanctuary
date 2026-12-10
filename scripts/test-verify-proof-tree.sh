@@ -32,23 +32,23 @@ if [ "$LOCAL_MODE" -eq 0 ]; then
   REMOTE_ARGS=(--remote "$REMOTE")
 fi
 
-if [ ! -x "$SHARED_VERIFIER" ]; then
-  echo "ERROR [VERIFIER_MISSING]: $SHARED_VERIFIER not executable" >&2
+SHARED_DIR="$(cd "$(dirname "$SHARED_VERIFIER")" && pwd -P)"
+CANONICAL_SH="$SHARED_DIR/verify-proof-tree.sh"
+CANONICAL_PY="$SHARED_DIR/verify_proof_tree.py"
+
+if [ ! -x "$CANONICAL_SH" ] || [ ! -f "$CANONICAL_PY" ]; then
+  echo "ERROR [VERIFIER_MISSING]: canonical verifier pair not found or not executable in $SHARED_DIR" >&2
   exit 1
 fi
 
 # Independently verify canonical SHA-256 of the shared verifier pair before running any gate.
-SHARED_DIR="$(cd "$(dirname "$SHARED_VERIFIER")" && pwd)"
-ACTUAL_SHA256="$(python3 - "$SHARED_DIR" <<'PY'
+ACTUAL_SHA256="$(python3 - "$CANONICAL_SH" "$CANONICAL_PY" <<'PY'
 import hashlib, pathlib, sys
-d = pathlib.Path(sys.argv[1])
-lines = []
-for name in ("verify-proof-tree.sh", "verify_proof_tree.py"):
-    p = d / name
-    if not p.is_file():
-        sys.stderr.write(f"ERROR [VERIFIER_INCOMPLETE]: missing {p}\n")
-        sys.exit(1)
-    lines.append(f"{name}:{hashlib.sha256(p.read_bytes()).hexdigest()}\n")
+sh, py = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+lines = [
+    f"verify-proof-tree.sh:{hashlib.sha256(sh.read_bytes()).hexdigest()}\n",
+    f"verify_proof_tree.py:{hashlib.sha256(py.read_bytes()).hexdigest()}\n",
+]
 print(hashlib.sha256("".join(lines).encode("utf-8")).hexdigest())
 PY
 )"
@@ -56,6 +56,7 @@ if [ "$ACTUAL_SHA256" != "$EXPECTED_VERIFIER_SHA256" ]; then
   echo "ERROR [VERIFIER_SHA256_MISMATCH]: expected $EXPECTED_VERIFIER_SHA256, got $ACTUAL_SHA256 ($SHARED_DIR)" >&2
   exit 1
 fi
+SHARED_VERIFIER="$CANONICAL_SH"
 
 WORK_BASE="$(mktemp -d "${TMPDIR:-/tmp}/sanctuary-proof-tamper.XXXXXX")"
 chmod 0700 "$WORK_BASE"
@@ -84,24 +85,29 @@ out.write_text(json.dumps(live, indent=2))
 
 raw_files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
 paths = [p.decode("utf-8", "surrogateescape") for p in raw_files.split(b"\0") if p]
-keep = [p for p in paths if (root / p).is_file()]
+keep = [p for p in paths if (root / p).is_symlink() or (root / p).is_file()]
 if (root / "lean/proof-attestation.json").is_file() and "lean/proof-attestation.json" not in keep:
     keep.append("lean/proof-attestation.json")
 flist.write_bytes(b"\0".join(p.encode("utf-8", "surrogateescape") for p in keep) + (b"\0" if keep else b""))
 PYEOF
 
+# Materialize ONE symlink-preserving tracked baseline and clone per gate.
+BASELINE_DIR="$WORK_BASE/baseline"
+mkdir -p "$BASELINE_DIR"
+chmod 0700 "$BASELINE_DIR"
+rsync -a --from0 --files-from="$TRACKED_FILES" "$ROOT_DIR/" "$BASELINE_DIR/"
+(
+  cd "$BASELINE_DIR"
+  git init -q
+  git config user.email "tamper-test@example.invalid"
+  git config user.name "Tamper Test"
+  git add -A
+)
+
 clone_tracked() {
   local dst="$1"
-  mkdir -p "$dst"
+  cp -R -p "$BASELINE_DIR" "$dst"
   chmod 0700 "$dst"
-  rsync -a --from0 --files-from="$TRACKED_FILES" "$ROOT_DIR/" "$dst/"
-  (
-    cd "$dst"
-    git init -q
-    git config user.email "tamper-test@example.invalid"
-    git config user.name "Tamper Test"
-    git add -A
-  )
 }
 
 PASS=0

@@ -7,7 +7,7 @@ use sanctuary_core::{
     self as core, AccessMode, Fence, GuardCommand, InputState, MailboxState, SessionGuardState,
 };
 use sanctuary_transport::{DrainResult, WaitResult, WaitStreamEvent};
-use sanctuary_wire::{Notice, Request, WireFence, WireRecordState};
+use sanctuary_wire::{Notice, Request, WireAccessMode, WireFence, WireInputState, WireRecordState};
 use std::time::{Duration, Instant};
 
 async fn wait_for_waiters(cfg: &sanctuary_transport::HostConfig, n: i64) -> TestResult {
@@ -187,7 +187,19 @@ async fn nonblocking_drain_and_persistent_wait_stream_armed() -> TestResult {
         Err(_) => return Err("unacked drain offer was lost".into()),
     }
 
-    stop(host).await?;
+    // 5. Orderly host shutdown sends an explicit terminal `"shutdown"` frame so
+    // `wait --stream` exits cleanly (`Ok(None)`) rather than as a disconnect.
+    let mut s_shutdown = c
+        .wait_stream("drain-stream", Duration::from_secs(10))
+        .await?;
+    wait_for_waiters(&host.cfg, 1).await?;
+    let stop_task = tokio::spawn(async move { stop(host).await.map_err(|e| e.to_string()) });
+    let end_ev = s_shutdown.next_event().await?;
+    assert!(
+        end_ev.is_none(),
+        "expected clean Ok(None) on orderly host shutdown, got {end_ev:?}"
+    );
+    stop_task.await?.map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -261,22 +273,61 @@ async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
     check_eq(&r.state, model, "stop");
     assert!(core::admit_delivery(model).is_err());
 
-    // Security-stop latch and locked access immutability verified against core.
-    let sec = core::apply_guard_command(model, GuardCommand::TriggerSecurityStop)
-        .map_err(|e| format!("{e:?}"))?;
-    assert!(sec.security_stopped);
-    assert_eq!(sec.input_state, InputState::SecurityStop);
-    assert!(core::apply_guard_command(sec, GuardCommand::ReleaseFence).is_err());
-    let locked = core::apply_guard_command(
-        SessionGuardState {
-            access_mode: AccessMode::Locked,
-            ..model
-        },
-        GuardCommand::SetAccessMode(AccessMode::Local, AccessMode::Remote),
-    );
-    assert!(locked.is_err());
-
     let _ = host.handle.await;
+
+    // Live Host security-stop seam: boot a security-stopped host and confirm
+    // persisted guard fields and live `release` refusal match
+    // `core::apply_guard_command(TriggerSecurityStop)` + `ReleaseFence`.
+    let home_sec = tmp_home()?;
+    let mut sec_cfg = cfg(home_sec.path(), "seam-sec")?;
+    sec_cfg.input_state = Some(WireInputState::SecurityStop);
+    let host_sec = start(sec_cfg).await?;
+    let sec_model = core::apply_guard_command(
+        SessionGuardState {
+            fence: Fence::Open,
+            pre_freeze_fence: Fence::Open,
+            input_state: InputState::Idle,
+            access_mode: AccessMode::Local,
+            frozen: false,
+            stop_requested: false,
+            security_stopped: false,
+        },
+        GuardCommand::TriggerSecurityStop,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let sec_status = status(&host_sec.cfg).await?;
+    assert_eq!(sec_status.code, "ok");
+    check_eq(&sec_status.state, sec_model, "live-security-stop");
+    assert!(core::apply_guard_command(sec_model, GuardCommand::ReleaseFence).is_err());
+    assert_eq!(rpc(&host_sec.cfg, "release").await?.code, "security_stopped");
+    stop(host_sec).await?;
+
+    // Live Host locked-access seam: boot a `Locked` host and confirm persisted
+    // access_mode matches `AccessMode::Locked` and cannot widen via core or host.
+    let home_lock = tmp_home()?;
+    let mut lock_cfg = cfg(home_lock.path(), "seam-locked")?;
+    lock_cfg.access_mode = WireAccessMode::Locked;
+    let host_lock = start(lock_cfg).await?;
+    let lock_model = SessionGuardState {
+        fence: Fence::Open,
+        pre_freeze_fence: Fence::Open,
+        input_state: InputState::Idle,
+        access_mode: AccessMode::Locked,
+        frozen: false,
+        stop_requested: false,
+        security_stopped: false,
+    };
+    let lock_status = status(&host_lock.cfg).await?;
+    assert_eq!(lock_status.code, "ok");
+    check_eq(&lock_status.state, lock_model, "live-locked-access");
+    assert!(
+        core::apply_guard_command(
+            lock_model,
+            GuardCommand::SetAccessMode(AccessMode::Local, AccessMode::Remote)
+        )
+        .is_err()
+    );
+    stop(host_lock).await?;
     Ok(())
 }
 

@@ -26,7 +26,8 @@
     "sanctuary-wire"
   ],
   "prebuild_bins_crates": [
-    "sanctuary-cli"
+    "sanctuary-cli",
+    "sanctuary-conformance"
   ],
   "proven": [
     {
@@ -392,14 +393,16 @@
       "lean_theorem": "SanctuaryCore.Proofs.interactive_decision_totality_and_exact_admission",
       "check_axioms_gated": true,
       "binding_kind": "direct_call",
-      "companion_conformance": {
-        "test_crate": "sanctuary-transport",
-        "test_symbol": "burst_coalescing_pairs_notices_and_interrupt_bypasses"
-      },
-      "companion_conformance": {
-        "test_crate": "sanctuary-transport",
-        "test_symbol": "self_heal_busy_to_idle_requires_stable_ready_and_expired_authority"
-      }
+      "companion_conformance": [
+        {
+          "test_crate": "sanctuary-transport",
+          "test_symbol": "burst_coalescing_pairs_notices_and_interrupt_bypasses"
+        },
+        {
+          "test_crate": "sanctuary-transport",
+          "test_symbol": "self_heal_busy_to_idle_requires_stable_ready_and_expired_authority"
+        }
+      ]
     },
     {
       "spec_key": "FSPEC-001",
@@ -409,7 +412,11 @@
       "aeneas_def": "interactive.heal_busy_to_idle",
       "lean_theorem": "SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety",
       "check_axioms_gated": true,
-      "binding_kind": "direct_call"
+      "binding_kind": "direct_call",
+      "companion_conformance": {
+        "test_crate": "sanctuary-transport",
+        "test_symbol": "heuristic_tick_preserves_draft_and_approval"
+      }
     },
     {
       "spec_key": "FSPEC-001",
@@ -439,7 +446,11 @@
       "aeneas_def": "interactive.step_starvation_episode",
       "lean_theorem": "SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility",
       "check_axioms_gated": true,
-      "binding_kind": "direct_call"
+      "binding_kind": "direct_call",
+      "companion_conformance": {
+        "test_crate": "sanctuary-transport",
+        "test_symbol": "queue_starvation_persists_dedups_and_surfaces_in_doctor"
+      }
     }
   ],
   "conformance_only": [
@@ -511,17 +522,17 @@
       "spec_key": "SPEC-011",
       "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
       "rule_id": "HS-RSHELL-009",
-      "boundary_reason": "io",
-      "test_crate": "sanctuary-wire",
-      "test_symbol": "strict_inbound_including_nested_objects"
+      "boundary_reason": "cli",
+      "test_crate": "sanctuary-conformance",
+      "test_symbol": "hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed"
     },
     {
       "spec_key": "SPEC-011",
       "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
       "rule_id": "HS-RSHELL-010",
-      "boundary_reason": "cli",
+      "boundary_reason": "os",
       "test_crate": "sanctuary-cli",
-      "test_symbol": "cli_wait_default_zero_timeout_delivers_acks_and_exits_zero"
+      "test_symbol": "hs_rshell_010_staged_release_artifact_signing_digest_and_isolation"
     },
     {
       "spec_key": "SPEC-011",

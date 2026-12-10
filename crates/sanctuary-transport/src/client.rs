@@ -336,6 +336,14 @@ fn normalize_wait_timeout(wait_timeout: Duration) -> (i64, Option<Duration>) {
     (ms, Some(clamped))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AckPhase {
+    Idle,
+    Offered(String),
+    Writing,
+    AwaitingResponse(String),
+}
+
 pub(crate) struct WaitStreamInner {
     pub(crate) armed_state: State,
     reader: BufReader<ReadHalf<BoxIo>>,
@@ -343,7 +351,7 @@ pub(crate) struct WaitStreamInner {
     writer: WriteHalf<BoxIo>,
     io_timeout: Duration,
     deadline: Option<tokio::time::Instant>,
-    awaiting_ack: bool,
+    ack_phase: AckPhase,
     closed: bool,
     broken: bool,
 }
@@ -356,7 +364,7 @@ impl WaitStreamInner {
         if self.closed {
             return Ok(None);
         }
-        if self.awaiting_ack {
+        if self.ack_phase != AckPhase::Idle {
             return Err(coded("stream_ack_pending"));
         }
         let wait = self.deadline.map(|d| {
@@ -403,7 +411,7 @@ impl WaitStreamInner {
                 if delivery.combined.is_empty() && !delivery.items.is_empty() {
                     delivery.combined = crate::host::coalesce_items(&delivery.items);
                 }
-                self.awaiting_ack = true;
+                self.ack_phase = AckPhase::Offered(delivery.delivery_id.clone());
                 Ok(Some(WaitStreamEvent::Batch {
                     delivery,
                     state: resp.state,
@@ -412,6 +420,10 @@ impl WaitStreamInner {
             ("timeout", _) => {
                 self.closed = true;
                 Ok(Some(WaitStreamEvent::Timeout { state: resp.state }))
+            }
+            ("shutdown", _) => {
+                self.closed = true;
+                Ok(None)
             }
             (code, _) => {
                 self.broken = true;
@@ -424,20 +436,39 @@ impl WaitStreamInner {
         if self.broken {
             return Err(coded("stream_disconnected"));
         }
-        let ack = WaitAck {
-            delivery_id: delivery_id.to_owned(),
-        };
-        let frame = ipc::encode(&ack)?;
-        match tokio::time::timeout(self.io_timeout, async {
-            self.writer.write_all(&frame).await?;
-            self.writer.flush().await
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
+        let need_write = match &self.ack_phase {
+            AckPhase::Offered(expected) if expected == delivery_id => true,
+            AckPhase::AwaitingResponse(expected) if expected == delivery_id => false,
+            AckPhase::Writing => {
+                // Previous `ack()` future was dropped mid-write: the wire may
+                // hold a partial NDJSON frame, so fail closed on this stream.
+                self.broken = true;
+                return Err(coded("stream_disconnected"));
+            }
             _ => {
                 self.broken = true;
-                return Err(coded("host_request_unknown"));
+                return Err(coded("invalid_ack"));
+            }
+        };
+        if need_write {
+            let ack = WaitAck {
+                delivery_id: delivery_id.to_owned(),
+            };
+            let frame = ipc::encode(&ack)?;
+            self.ack_phase = AckPhase::Writing;
+            match tokio::time::timeout(self.io_timeout, async {
+                self.writer.write_all(&frame).await?;
+                self.writer.flush().await
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    self.ack_phase = AckPhase::AwaitingResponse(delivery_id.to_owned());
+                }
+                _ => {
+                    self.broken = true;
+                    return Err(coded("host_request_unknown"));
+                }
             }
         }
         let fin_raw = match tokio::time::timeout(
@@ -456,7 +487,7 @@ impl WaitStreamInner {
             self.broken = true;
             coded("host_response_unknown")
         })?;
-        self.awaiting_ack = false;
+        self.ack_phase = AckPhase::Idle;
         if fin.code != "acked" {
             self.broken = true;
             return Err(TransportError::coded(fin.code.clone(), fin.code));
@@ -504,7 +535,7 @@ pub(crate) async fn wait_stream(
         writer,
         io_timeout,
         deadline,
-        awaiting_ack: false,
+        ack_phase: AckPhase::Idle,
         closed: false,
         broken: false,
     })

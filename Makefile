@@ -1,9 +1,10 @@
+CARGO ?= cargo
 GO ?= go
 RUST_TEST ?= rust-test
 RUST_TEST_REMOTE ?=
 PROOF_TREE_REMOTE ?= $(RUST_TEST_REMOTE)
 
-.PHONY: build vet test race spec-sync rust-lint rust-test rust-prop rust-security rust-proof rust-verify verify-proof-tree test-proof-tree
+.PHONY: build build-go-legacy vet-go-legacy test-go-legacy race-go-legacy spec-sync rust-lint rust-test rust-prop rust-security rust-proof rust-verify verify-proof-tree test-proof-tree
 
 define require_remote
 	@if [ -z "$(1)" ]; then \
@@ -12,16 +13,22 @@ define require_remote
 	fi
 endef
 
+# Authoritative production binary (`PRINC-002`): Rust `crates/` workspace.
+# Offload remote builds via `RUST_TEST_REMOTE=<alias>` or run on the build host.
 build:
+	$(CARGO) build --release --bin haligward-sanctuary
+
+# Retired legacy Go targets (retained strictly for historical interop checks).
+build-go-legacy:
 	$(GO) build -trimpath -o bin/haligward-sanctuary ./cmd/haligward-sanctuary
 
-vet:
+vet-go-legacy:
 	$(GO) vet ./...
 
-test:
+test-go-legacy:
 	$(GO) test -count=1 ./...
 
-race:
+race-go-legacy:
 	$(GO) test -race -count=1 ./...
 
 spec-sync:

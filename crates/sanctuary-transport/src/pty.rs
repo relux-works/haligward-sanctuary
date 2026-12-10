@@ -464,6 +464,10 @@ pub(crate) struct NativeSession {
     query_reply_pending: Arc<AtomicBool>,
     input: Mutex<Option<mpsc::SyncSender<PtyInput>>>,
     input_epoch: Arc<AtomicU64>,
+    /// Serializes revocation (`bump_input_epoch`) against the final
+    /// nonblocking `write()` syscall of guarded automatic writes so revocation
+    /// can never race between the epoch check and `write()`.
+    write_gate: Arc<Mutex<()>>,
     queued: Arc<AtomicUsize>,
     stall: Mutex<WriteStall>,
     on_stall: Option<StallCallback>,
@@ -535,6 +539,7 @@ impl NativeSession {
         let (input_tx, input_rx) = mpsc::sync_channel::<PtyInput>(PTY_INPUT_CAPACITY);
         let query_reply_pending = Arc::new(AtomicBool::new(false));
         let input_epoch = Arc::new(AtomicU64::new(0));
+        let write_gate = Arc::new(Mutex::new(()));
         let queued = Arc::new(AtomicUsize::new(0));
         let session = Arc::new(Self {
             pid,
@@ -542,6 +547,7 @@ impl NativeSession {
             query_reply_pending: query_reply_pending.clone(),
             input: Mutex::new(Some(input_tx)),
             input_epoch: input_epoch.clone(),
+            write_gate: write_gate.clone(),
             queued: queued.clone(),
             stall: Mutex::default(),
             on_stall,
@@ -679,14 +685,19 @@ impl NativeSession {
                     let since = Instant::now();
                     match pty_ready(&writer, PollFlags::POLLOUT) {
                         Ok(true) => {
-                            if wrote == 0
-                                && let Some(exp) = expected_epoch
-                                && session.input_epoch.load(Ordering::Acquire) != exp
-                            {
-                                cancelled = true;
-                                break;
-                            }
-                            match writer.write(bytes) {
+                            let write_res = if wrote == 0 && expected_epoch.is_some() {
+                                let _gate = lock(&session.write_gate);
+                                if expected_epoch
+                                    .is_some_and(|exp| session.input_epoch.load(Ordering::Acquire) != exp)
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
+                                writer.write(bytes)
+                            } else {
+                                writer.write(bytes)
+                            };
+                            match write_res {
                                 Ok(0) => {
                                     failed_code = Some(if wrote > 0 {
                                         "pty_write_uncertain"
@@ -837,6 +848,7 @@ impl NativeSession {
     }
 
     pub(crate) fn bump_input_epoch(&self) -> u64 {
+        let _gate = lock(&self.write_gate);
         self.input_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
@@ -984,15 +996,17 @@ impl NativeSession {
         targets.send_verified(signal, root_sid, alive);
     }
 
-    /// Phase 1 of Tier-2 bracketed paste: writes bracketed payload and awaits
-    /// PTY writer completion, returning the required settle window before Enter.
+    /// Phase 1 of Tier-2 bracketed paste: enforces a terminal-safe text policy
+    /// (stripping ESC/CSI/OSC/C0/C1 controls and embedded paste delimiters)
+    /// before writing the bracketed payload and awaiting writer confirmation.
     pub(crate) async fn paste_text(
         &self,
         text: &str,
         expected_epoch: Option<u64>,
         timeout: Duration,
     ) -> Result<Duration, TransportError> {
-        let trimmed = text.trim_end_matches('\n');
+        let sanitized = sanitize_pty_paste_text(text);
+        let trimmed = sanitized.trim_end_matches('\n');
         if trimmed.is_empty() {
             return Ok(Duration::ZERO);
         }
@@ -1161,6 +1175,71 @@ fn collect_targets_from_parts(
         }
     }
     Ok(targets)
+}
+
+/// Enforces a terminal-safe text policy at the Tier-2 PTY paste boundary:
+/// strips raw ESC (`0x1b`), CSI/OSC/DCS escape sequences (including embedded
+/// bracketed-paste end delimiters `\x1b[201~`), and C0/C1/DEL control chars so
+/// untrusted notice bytes can never break out of bracketed paste or inject
+/// terminal control actions before the Enter guard runs. Original queued
+/// notices remain untouched for structured Tier-1 `wait`/`drain` delivery.
+pub(crate) fn sanitize_pty_paste_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b'[' => {
+                        // CSI: ESC [ <params 0x20..=0x3f>* <final 0x40..=0x7e>
+                        i += 1;
+                        while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    b']' | b'P' | b'_' | b'^' | b'X' => {
+                        // OSC/DCS/APC/PM/SOS terminated by BEL or ST (ESC \).
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch == '\t' {
+            out.push(' ');
+        } else if ch == '\n' {
+            out.push('\n');
+        } else if ch.is_control() {
+            // Drop C0 (0x00..=0x1f), DEL (0x7f), and C1 (U+0080..=U+009F).
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Translates control-key tokens (`<Down>`, `<Esc>`, `<C-c>`, ...) into bytes;

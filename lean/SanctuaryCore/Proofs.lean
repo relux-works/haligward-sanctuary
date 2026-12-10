@@ -336,8 +336,10 @@ theorem mailbox_compaction_zero_loss (s c : mailbox.MailboxState) (o : mailbox.E
 /-! ## 11. `mailbox_batch_compaction_zero_loss` (`HS-THM-011`) -/
 
 /-- Batch compaction evicts exactly `drop` applied records while preserving `sequence`,
-    the non-applied (`Queued` / `Unknown`) count, and mailbox well-formedness; any positive
-    `drop` is refused with `QueueCapacityExceeded` whenever a notification is active or fewer
+    the non-applied (`Queued` / `Unknown`) count, and mailbox well-formedness; it is total and
+    succeeds across the entire consistent admissible domain (with exact zero-drop identity),
+    fails closed with `InvalidCompaction` on inconsistent mailboxes, and fails closed with
+    `QueueCapacityExceeded` for any positive `drop` whenever a notification is active or fewer
     than `drop` applied records exist. -/
 theorem mailbox_batch_compaction_zero_loss (s c : mailbox.MailboxState) (drop : Std.U32) :
     (mailbox.compact_applied_batch s drop = ok (core.result.Result.Ok c) →
@@ -354,8 +356,31 @@ theorem mailbox_batch_compaction_zero_loss (s c : mailbox.MailboxState) (drop : 
       0 < drop.val →
       (s.notification_active = true ∨ s.applied_count.val < drop.val) →
       mailbox.compact_applied_batch s drop =
-        ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)) := by
-  refine ⟨?_, ?_⟩
+        ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)) ∧
+    ((s.record_count.val < s.applied_count.val ∨ s.max_records.val < s.record_count.val) →
+      mailbox.compact_applied_batch s drop =
+        ok (core.result.Result.Err types.CoreError.InvalidCompaction)) ∧
+    (s.applied_count.val ≤ s.record_count.val →
+      s.record_count.val ≤ s.max_records.val →
+      mailbox.compact_applied_batch s 0#u32 = ok (core.result.Result.Ok s)) ∧
+    (s.applied_count.val ≤ s.record_count.val →
+      s.record_count.val ≤ s.max_records.val →
+      (drop.val = 0 ∨ (s.notification_active = false ∧ drop.val ≤ s.applied_count.val)) →
+      ∃ c', mailbox.compact_applied_batch s drop = ok (core.result.Result.Ok c') ∧
+        c'.sequence = s.sequence ∧ c'.max_records = s.max_records ∧
+        c'.notification_active = s.notification_active ∧
+        c'.record_count.val + drop.val = s.record_count.val ∧
+        c'.applied_count.val + drop.val = s.applied_count.val) := by
+  have hmk_cons : s.applied_count.val ≤ s.record_count.val →
+      s.record_count.val ≤ s.max_records.val →
+      mailbox.check_mailbox_consistent s = ok (core.result.Result.Ok ()) := by
+    intro hac hrm
+    have hnlt1 : ¬ (s.applied_count > s.record_count) := by
+      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hac
+    have hnlt2 : ¬ (s.record_count > s.max_records) := by
+      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hrm
+    simp [mailbox.check_mailbox_consistent, hnlt1, hnlt2]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro h
     unfold mailbox.compact_applied_batch at h
     obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
@@ -387,12 +412,7 @@ theorem mailbox_batch_compaction_zero_loss (s c : mailbox.MailboxState) (drop : 
               simp only <;> omega
         · simp [hna] at h
   · intro hac hrm hpos hno
-    have hnlt1 : ¬ (s.applied_count > s.record_count) := by
-      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hac
-    have hnlt2 : ¬ (s.record_count > s.max_records) := by
-      simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hrm
-    have hcons : mailbox.check_mailbox_consistent s = ok (core.result.Result.Ok ()) := by
-      simp [mailbox.check_mailbox_consistent, hnlt1, hnlt2]
+    have hcons := hmk_cons hac hrm
     have hne0 : drop ≠ 0#u32 := by
       intro hz
       have : drop.val = 0 := by rw [hz]; rfl
@@ -404,6 +424,39 @@ theorem mailbox_batch_compaction_zero_loss (s c : mailbox.MailboxState) (drop : 
     · have hgt : drop > s.applied_count := by
         simp only [gt_iff_lt, UScalar.lt_equiv]; exact hlt
       cases hna : s.notification_active <;> simp [hgt]
+  · intro hbad
+    rcases hbad with h1 | h2
+    · have hgt : s.applied_count > s.record_count := by
+        simp only [gt_iff_lt, UScalar.lt_equiv]; exact h1
+      simp [mailbox.compact_applied_batch, mailbox.check_mailbox_consistent, hgt,
+        try_branch_err, from_residual_err]
+    · by_cases hgt : s.applied_count > s.record_count
+      · simp [mailbox.compact_applied_batch, mailbox.check_mailbox_consistent, hgt,
+          try_branch_err, from_residual_err]
+      · have hgt2 : s.record_count > s.max_records := by
+          simp only [gt_iff_lt, UScalar.lt_equiv]; exact h2
+        simp [mailbox.compact_applied_batch, mailbox.check_mailbox_consistent, hgt, hgt2,
+          try_branch_err, from_residual_err]
+  · intro hac hrm
+    have hcons := hmk_cons hac hrm
+    simp [mailbox.compact_applied_batch, hcons, try_branch_ok]
+  · intro hac hrm hallow
+    have hcons := hmk_cons hac hrm
+    by_cases hd0 : drop = 0#u32
+    · subst hd0
+      refine ⟨s, by simp [mailbox.compact_applied_batch, hcons, try_branch_ok],
+        rfl, rfl, rfl, ?_, ?_⟩ <;> simp
+    · rcases hallow with hz | ⟨hna, hle⟩
+      · have : drop = 0#u32 := UScalar.eq_of_val_eq (by simpa using hz)
+        exact absurd this hd0
+      · have hng : ¬ (drop > s.applied_count) := by
+          simp only [gt_iff_lt, UScalar.lt_equiv, not_lt]; exact hle
+        obtain ⟨i, hi, hiv⟩ := usub_exists s.record_count drop (by omega)
+        obtain ⟨i1, hi1, hi1v⟩ := usub_exists s.applied_count drop hle
+        refine ⟨{ s with record_count := i, applied_count := i1 }, ?_, rfl, rfl, rfl, ?_, ?_⟩
+        · simp [mailbox.compact_applied_batch, hcons, try_branch_ok, hd0, hna, hng, hi, hi1]
+        · show i.val + drop.val = s.record_count.val; omega
+        · show i1.val + drop.val = s.applied_count.val; omega
 
 /-! ## 10. `freeze_unfreeze_fence_roundtrip` (`HS-THM-010`) -/
 
@@ -980,6 +1033,13 @@ theorem goal_chain_progress_and_termination (g g0 : goal.GoalChainState)
       1 ≤ n.val ∧ 1 ≤ m.val ∧ 1 ≤ gr.val ∧ g0.state = types.GoalState.Active ∧
       g0.current_index.val = 0 ∧ g0.nudges_sent.val = 0 ∧ g0.step_count = n ∧
       g0.max_nudges = m ∧ g0.grace_ms = gr) ∧
+    (1 ≤ n.val → 1 ≤ m.val → 1 ≤ gr.val →
+      ∃ g0', goal.goal_set n m gr = ok (core.result.Result.Ok g0') ∧
+        g0'.state = types.GoalState.Active ∧
+        g0'.current_index.val = 0 ∧ g0'.nudges_sent.val = 0 ∧
+        g0'.step_count = n ∧ g0'.max_nudges = m ∧ g0'.grace_ms = gr) ∧
+    ((n.val = 0 ∨ m.val = 0 ∨ gr.val = 0) →
+      goal.goal_set n m gr = ok (core.result.Result.Err types.CoreError.InvalidGoalSpec)) ∧
     (g.state ≠ types.GoalState.Active →
       goal.goal_advance g b = ok (core.result.Result.Err types.CoreError.GoalNotActive) ∧
       goal.goal_nudge g p = ok (core.result.Result.Err types.CoreError.GoalNotActive)) ∧
@@ -1026,7 +1086,7 @@ theorem goal_chain_progress_and_termination (g g0 : goal.GoalChainState)
           (o.state.nudges_sent.val = g.max_nudges.val ∧
             o.state.state = types.GoalState.Exhausted ∧
             o.action = types.GoalAction.EmitStalled))) := by
-  refine ⟨?_, ?_, ?_, goal_advance_ok_spec g o b, goal_nudge_ok_spec g o p, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, goal_advance_ok_spec g o b, goal_nudge_ok_spec g o p, ?_, ?_⟩
   · intro h
     unfold goal.goal_set at h
     obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
@@ -1050,6 +1110,28 @@ theorem goal_chain_progress_and_termination (g g0 : goal.GoalChainState)
           subst h
           exact ⟨check_positive_u32_ok hr0, check_positive_u32_ok hr1,
             check_positive_grace_ok hr2, rfl, by simp, by simp, rfl, rfl, rfl⟩
+  · intro hn hm hgr
+    have hn0 : n ≠ 0#u32 := by intro hz; have : n.val = 0 := (by rw [hz]; rfl); omega
+    have hm0 : m ≠ 0#u32 := by intro hz; have : m.val = 0 := (by rw [hz]; rfl); omega
+    have hgr0 : gr ≠ 0#u64 := by intro hz; have : gr.val = 0 := (by rw [hz]; rfl); omega
+    refine ⟨{
+      state := types.GoalState.Active, current_index := 0#u32, step_count := n,
+      nudges_sent := 0#u32, max_nudges := m, grace_ms := gr
+    }, ?_, rfl, by simp, by simp, rfl, rfl, rfl⟩
+    simp [goal.goal_set, goal.check_positive_u32, goal.check_positive_grace,
+      hn0, hm0, hgr0, try_branch_ok]
+  · intro hz
+    rcases hz with hn | hm | hgr
+    · have hn0 : n = 0#u32 := UScalar.eq_of_val_eq (by simpa using hn)
+      simp [goal.goal_set, goal.check_positive_u32, hn0, try_branch_err, from_residual_err]
+    · have hm0 : m = 0#u32 := UScalar.eq_of_val_eq (by simpa using hm)
+      by_cases hn0 : n = 0#u32 <;>
+        simp [goal.goal_set, goal.check_positive_u32, hn0, hm0,
+          try_branch_ok, try_branch_err, from_residual_err]
+    · have hgr0 : gr = 0#u64 := UScalar.eq_of_val_eq (by simpa using hgr)
+      by_cases hn0 : n = 0#u32 <;> by_cases hm0 : m = 0#u32 <;>
+        simp [goal.goal_set, goal.check_positive_u32, goal.check_positive_grace, hn0, hm0, hgr0,
+          try_branch_ok, try_branch_err, from_residual_err]
   · intro hna
     rcases g with ⟨gs, ci, sc, ns, mn, gm⟩
     simp only at hna
@@ -1201,11 +1283,37 @@ private theorem compute_next_fire_overflow {now secs : Std.U64}
     simp [reminders.check_secs_convertible, hs, hd, reminders.check_add_room, hi, hgt,
       try_branch_ok, try_branch_err, from_residual_err]
 
+private theorem compute_next_fire_exists {now secs : Std.U64}
+    (hno : now.val + secs.val * 1000 ≤ types.MAX_U64.val) :
+    ∃ v, reminders.compute_next_fire_ms now secs = ok (core.result.Result.Ok v) ∧
+      v.val = now.val + secs.val * 1000 := by
+  have hmax_r := max_reminder_secs_val
+  have hmax_64 := max_u64_val
+  have hms := ms_per_sec_val
+  have hle_rem : secs.val ≤ types.MAX_REMINDER_SECS.val := by omega
+  have hng_rem : ¬ (secs > types.MAX_REMINDER_SECS) := by simp; omega
+  have hmul_b : secs.val * types.MS_PER_SEC.val ≤ UScalar.max UScalarTy.U64 := by
+    rw [hms, UScalar.max]; simp [UScalarTy.numBits]; omega
+  obtain ⟨delta, hdelta, hdv⟩ := umul_exists secs types.MS_PER_SEC hmul_b
+  rw [hms] at hdv
+  have hsub_b : delta.val ≤ types.MAX_U64.val := by rw [hmax_64, hdv]; omega
+  obtain ⟨rem, hrem, hremv⟩ := usub_exists types.MAX_U64 delta hsub_b
+  rw [hmax_64] at hremv
+  have hng_add : ¬ (rem.val < now.val) := by rw [hremv, hdv]; omega
+  have hadd_b : now.val + delta.val < 2 ^ UScalarTy.U64.numBits := by
+    simp [UScalarTy.numBits]; omega
+  obtain ⟨nxt, hnxt, hnxtv⟩ := uadd_exists now delta hadd_b
+  refine ⟨nxt, ?_, ?_⟩
+  · simp [reminders.compute_next_fire_ms, reminders.check_secs_convertible, hng_rem,
+      hdelta, reminders.check_add_room, hrem, hng_add, hnxt, try_branch_ok]
+  · rw [hnxtv, hdv]
+
 /-- Reminders never fire while disabled, frozen, or with reminders disabled; timed reminders fire
     iff they are due (`next_fire_ms <= now_ms`); event reminders fire iff the event matches;
-    `Failed` settlement always retains the reminder unchanged; `Delivered` retires `once`
-    reminders, re-arms periodic reminders at exactly `now_ms + every_secs * 1000` (failing closed
-    with `TimestampOverflow` instead of wrapping), and retains repeatable event reminders. -/
+    `Failed` settlement always retains the reminder unchanged; `Delivered` succeeds across all
+    valid branches, retiring `once` (and non-event one-shot) reminders, re-arming periodic
+    reminders at exactly `now_ms + every_secs * 1000` (failing closed with `TimestampOverflow`
+    instead of wrapping), and retaining repeatable event reminders. -/
 theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now : Std.U64)
     (bit : Std.U32) (fr en : Bool) (o : reminders.ReminderSettleOutcome) :
     ((r.enabled = false ∨ fr = true ∨ en = false) →
@@ -1220,9 +1328,18 @@ theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now 
       ok (core.result.Result.Ok { state := r, remove := false }) ∧
     (reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
         ok (core.result.Result.Ok o) → r.once = true → o.remove = true) ∧
+    (r.once = true →
+      ∃ o', reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
+          ok (core.result.Result.Ok o') ∧
+        o'.remove = true ∧ o'.state.next_fire_ms = r.next_fire_ms) ∧
     (reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
         ok (core.result.Result.Ok o) → r.once = false → 0 < r.every_secs.val →
       o.remove = false ∧ o.state.next_fire_ms.val = now.val + r.every_secs.val * 1000) ∧
+    (r.once = false → 0 < r.every_secs.val →
+      now.val + r.every_secs.val * 1000 ≤ types.MAX_U64.val →
+      ∃ o', reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
+          ok (core.result.Result.Ok o') ∧
+        o'.remove = false ∧ o'.state.next_fire_ms.val = now.val + r.every_secs.val * 1000) ∧
     (r.once = false → 0 < r.every_secs.val →
       types.MAX_U64.val < now.val + r.every_secs.val * 1000 →
       reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
@@ -1232,10 +1349,14 @@ theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now 
           ok (core.result.Result.Ok o') ∧
         o'.remove = false ∧ o'.state.enabled = r.enabled ∧ o'.state.once = r.once ∧
         o'.state.trigger_event_bit = r.trigger_event_bit ∧
-        o'.state.every_secs = r.every_secs) := by
+        o'.state.every_secs = r.every_secs) ∧
+    (r.once = false → r.every_secs.val = 0 → r.trigger_event_bit = 0#u32 →
+      ∃ o', reminders.settle_reminder r now types.DeliveryOutcome.Delivered =
+          ok (core.result.Result.Ok o') ∧
+        o'.remove = true ∧ o'.state.next_fire_ms = r.next_fire_ms) := by
   have hev0 : ∀ x : Std.U64, (x > 0#u64) ↔ 0 < x.val := by
     intro x; simp
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hg
     rcases hg with he | hf | hen
     · simp [reminders.evaluate_reminder_time, reminders.evaluate_reminder_event,
@@ -1260,6 +1381,10 @@ theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now 
       hz] at h
     subst h
     rfl
+  · intro ho
+    obtain ⟨z, hz, _, _⟩ := sat_inc_spec r.fired_count
+    refine ⟨{ state := { r with fired_count := z }, remove := true }, ?_, rfl, rfl⟩
+    simp [reminders.settle_reminder, reminders.settle_delivered, ho, reminders.with_fired, hz]
   · intro h ho hpos
     have hgt : r.every_secs > 0#u64 := (hev0 _).mpr hpos
     simp only [reminders.settle_reminder, reminders.settle_delivered, ho, hgt, Bool.false_eq_true,
@@ -1273,6 +1398,14 @@ theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now 
       simp [reminders.with_fired, hz] at h
       subst h
       exact ⟨rfl, compute_next_fire_spec hr0⟩
+  · intro ho hpos hno
+    have hgt : r.every_secs > 0#u64 := (hev0 _).mpr hpos
+    obtain ⟨nxt, hnxt, hnv⟩ := compute_next_fire_exists hno
+    obtain ⟨z, hz, _, _⟩ := sat_inc_spec r.fired_count
+    refine ⟨{ state := { r with next_fire_ms := nxt, fired_count := z }, remove := false },
+      ?_, rfl, hnv⟩
+    simp [reminders.settle_reminder, reminders.settle_delivered, ho, hgt, hnxt,
+      reminders.with_fired, hz, try_branch_ok]
   · intro ho hpos hov
     have hgt : r.every_secs > 0#u64 := (hev0 _).mpr hpos
     simp [reminders.settle_reminder, reminders.settle_delivered, ho, hgt,
@@ -1282,6 +1415,13 @@ theorem reminder_due_and_retention_soundness (r : reminders.ReminderState) (now 
       rw [hev0]; omega
     obtain ⟨z, hz, _, _⟩ := sat_inc_spec r.fired_count
     refine ⟨{ state := { r with fired_count := z }, remove := false }, ?_, rfl, rfl, rfl, rfl, rfl⟩
+    simp [reminders.settle_reminder, reminders.settle_delivered, ho, hng, reminders.with_fired,
+      hz, reminders.is_event_reminder, hbit]
+  · intro ho hz0 hbit
+    have hng : ¬ (r.every_secs > 0#u64) := by
+      rw [hev0]; omega
+    obtain ⟨z, hz, _, _⟩ := sat_inc_spec r.fired_count
+    refine ⟨{ state := { r with fired_count := z }, remove := true }, ?_, rfl, rfl⟩
     simp [reminders.settle_reminder, reminders.settle_delivered, ho, hng, reminders.with_fired,
       hz, reminders.is_event_reminder, hbit]
 
@@ -1794,31 +1934,20 @@ theorem queue_health_exact_thresholds_and_starvation_orthogonality
       fence.check_not_stop_requested, fence.check_not_frozen, fence.check_fence_open,
       fence.check_input_idle, try_branch_ok]
 
-/-- Abstract trace event for Astra Group 4 bounded visibility & episode persistence. -/
-inductive ObligationEvent where
-  | claimFailed
-  | restartPreservingArrival
-  | observe (t_obs : Nat)
-  | settle
+/-- Astra Group 4: `step_starvation_episode` is total, deduplicates repeated starved ticks
+    under the exact same `episode_id` (while retrying `PersistAndEscalate` when active with
+    `escalated = false`), clears on recovery to EITHER `Clear` OR `Warning` while retaining
+    the prior `episode_id`, allocates a strictly new `episode_id` on a later independent
+    starvation episode, and saturates safely at `MAX_U64` without overflow.
 
-/-- Pure trace state tracking an obligation's preserved arrival time, settlement flag,
-    and durable starvation episode state. -/
-structure ObligationTrace where
-  arrival_ms : Nat
-  settled : Bool
-  episode : interactive.StarvationEpisodeState
-  finding_committed_at : Option Nat
-
-/-- Applies one non-settling event (`claimFailed` or `restartPreservingArrival`): arrival
-    timestamp and active starvation episode key remain unchanged. -/
-def step_non_settling (tr : ObligationTrace) : ObligationTrace :=
-  tr
-
-/-- Astra Group 4: `step_starvation_episode` is total, deduplicates repeated starved ticks and
-    restarts under the exact same `episode_id`, clears on recovery, allocates a strictly new
-    `episode_id` on a later independent episode, and guarantees bounded durable visibility
-    by `t + 180000 + Δ + W` for any unsettled obligation arriving at `t` observed within `Δ`
-    and committed within `W`. -/
+    Pure timing clause assumptions: durable finding persistence and actual shell commit within
+    `W` are verified by the companion host conformance test
+    (`queue_starvation_persists_dedups_and_surfaces_in_doctor` in `lean/proof-manifest.json`).
+    Under those shell assumptions (preserved age `age_u64.val ≥ t_obs - t`, observation at
+    `t_obs ∈ [t + 180000, t + 180000 + Δ]`, and durable commit at `t_commit ∈ [t_obs, t_obs + W]`),
+    the pure classifier yields `Starved`, `t_commit` lies in `[t + 180000, t + 180000 + Δ + W]`,
+    and `step_starvation_episode` emits `PersistAndEscalate` once and deduplicates repeat
+    `Starved` ticks under the same `episode_id`. -/
 theorem starvation_episode_dedup_and_bounded_visibility
     (s : interactive.StarvationEpisodeState) (h : interactive.QueueHealth)
     (t Δ W t_obs t_commit : Nat) (age_u64 : Std.U64) :
@@ -1826,26 +1955,30 @@ theorem starvation_episode_dedup_and_bounded_visibility
     (s.active = true → s.escalated = true →
       interactive.step_starvation_episode s interactive.QueueHealth.Starved =
         ok { state := s, action := interactive.StarvationStepAction.PersistFinding }) ∧
+    (s.active = true → s.escalated = false →
+      interactive.step_starvation_episode s interactive.QueueHealth.Starved =
+        ok { state := { s with escalated := true },
+             action := interactive.StarvationStepAction.PersistAndEscalate }) ∧
     (s.active = false → s.episode_id.val < types.MAX_U64.val →
-      ∃ o1 o2 o3,
-        interactive.step_starvation_episode s interactive.QueueHealth.Starved = ok o1 ∧
-        o1.action = interactive.StarvationStepAction.PersistAndEscalate ∧
-        o1.state.active = true ∧
-        o1.state.episode_id.val = s.episode_id.val + 1 ∧
-        interactive.step_starvation_episode o1.state interactive.QueueHealth.Clear = ok o2 ∧
-        o2.action = interactive.StarvationStepAction.ClearFinding ∧
-        o2.state.active = false ∧
-        o2.state.episode_id = o1.state.episode_id ∧
-        (o1.state.episode_id.val < types.MAX_U64.val →
-          interactive.step_starvation_episode o2.state interactive.QueueHealth.Starved = ok o3 ∧
-          o3.action = interactive.StarvationStepAction.PersistAndEscalate ∧
-          o3.state.episode_id.val = o1.state.episode_id.val + 1 ∧
-          o3.state.episode_id ≠ o1.state.episode_id)) ∧
-    -- Bounded visibility: an unsettled obligation arriving at `t` observed at `t_obs` in
-    -- `[t + 180000, t + 180000 + Δ]` with preserved age `age_u64.val ≥ t_obs - t` and
-    -- finding commit occurring in `[t_obs, t_obs + W]` yields `Starved`, commits an active
-    -- durable finding in `[t + 180000, t + 180000 + Δ + W]`, retains its episode key across
-    -- restarts, and saturates safely at `MAX_U64` without overflow.
+      ∀ h_rec : interactive.QueueHealth,
+        (h_rec = interactive.QueueHealth.Clear ∨ h_rec = interactive.QueueHealth.Warning) →
+        ∃ o1 o2 o3,
+          interactive.step_starvation_episode s interactive.QueueHealth.Starved = ok o1 ∧
+          o1.action = interactive.StarvationStepAction.PersistAndEscalate ∧
+          o1.state.active = true ∧
+          o1.state.episode_id.val = s.episode_id.val + 1 ∧
+          interactive.step_starvation_episode o1.state h_rec = ok o2 ∧
+          o2.action = interactive.StarvationStepAction.ClearFinding ∧
+          o2.state.active = false ∧
+          o2.state.escalated = false ∧
+          o2.state.episode_id = o1.state.episode_id ∧
+          (o1.state.episode_id.val < types.MAX_U64.val →
+            interactive.step_starvation_episode o2.state interactive.QueueHealth.Starved = ok o3 ∧
+            o3.action = interactive.StarvationStepAction.PersistAndEscalate ∧
+            o3.state.episode_id.val = o1.state.episode_id.val + 1 ∧
+            o3.state.episode_id ≠ o1.state.episode_id)) ∧
+    -- Pure timing & pure FSM step consequence under explicit shell observation/commit bounds
+    -- (durable persistence & commit-deadline compliance enforced by companion host test).
     (t + 180000 ≤ t_obs → t_obs ≤ t + 180000 + Δ → t_obs ≤ t_commit → t_commit ≤ t_obs + W →
       t_obs - t ≤ age_u64.val →
       interactive.classify_queue_health (some age_u64) = ok interactive.QueueHealth.Starved ∧
@@ -1892,7 +2025,7 @@ theorem starvation_episode_dedup_and_bounded_visibility
         action := interactive.StarvationStepAction.PersistAndEscalate
       }, by simp [interactive.step_starvation_episode, hmax, hnxt], rfl, rfl, rfl, ?_⟩
       intro _; rw [hnv]; rfl
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · cases h with
     | Clear =>
       cases ha : s.active <;> exact ⟨_, by simp [interactive.step_starvation_episode, ha]; rfl⟩
@@ -1907,7 +2040,9 @@ theorem starvation_episode_dedup_and_bounded_visibility
       · cases he : s.escalated <;> exact ⟨_, by simp [interactive.step_starvation_episode, ha, he]; rfl⟩
   · intro ha he
     simp [interactive.step_starvation_episode, ha, he]
-  · intro ha hlt
+  · intro ha he
+    simp [interactive.step_starvation_episode, ha, he]
+  · intro ha hlt h_rec hh_rec
     obtain ⟨o1, ho1, hact1, ha1, he1, hv1⟩ := hstep_start s.episode_id
     have ho1' : interactive.step_starvation_episode s interactive.QueueHealth.Starved = ok o1 := by
       simp [interactive.step_starvation_episode] at ho1 ⊢
@@ -1917,10 +2052,10 @@ theorem starvation_episode_dedup_and_bounded_visibility
       state := { o1.state with active := false, escalated := false },
       action := interactive.StarvationStepAction.ClearFinding
     }
-    have ho2 : interactive.step_starvation_episode o1.state interactive.QueueHealth.Clear = ok o2 := by
-      simp [interactive.step_starvation_episode, ha1, o2]
+    have ho2 : interactive.step_starvation_episode o1.state h_rec = ok o2 := by
+      rcases hh_rec with rfl | rfl <;> simp [interactive.step_starvation_episode, ha1, o2]
     obtain ⟨o3, ho3, hact3, _, _, hv3⟩ := hstep_start o1.state.episode_id
-    refine ⟨o1, o2, o3, ho1', hact1, ha1, h1val, ho2, rfl, rfl, rfl, ?_⟩
+    refine ⟨o1, o2, o3, ho1', hact1, ha1, h1val, ho2, rfl, rfl, rfl, rfl, ?_⟩
     intro hlt1
     have ho3' : interactive.step_starvation_episode o2.state interactive.QueueHealth.Starved = ok o3 := by
       simpa [o2] using ho3
@@ -2143,8 +2278,10 @@ theorem mailbox_mark_applied_and_enqueue_progress (s : mailbox.MailboxState) :
           mailbox.compact_one_applied, mailbox.check_compactable, hnotif, happ_ne,
           hrc1, hap1, hns, hrc2, try_branch_ok]
 
-/-- Exact specifications and witnesses for `reminders.is_timed_reminder`,
-    `reminders.validate_reminder_schedule`, and `reminders.arm_reminder`. -/
+/-- Exact specifications, full-domain arming completeness (event-only, `after_secs`, and
+    `every_secs`-only), and general overflow/invalid-schedule refusals for
+    `reminders.is_timed_reminder`, `reminders.validate_reminder_schedule`, and
+    `reminders.arm_reminder`. -/
 theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderState)
     (now : Std.U64) :
     (reminders.is_timed_reminder r = ok true ↔ 0 < r.every_secs.val ∨ 0 < r.after_secs.val) ∧
@@ -2153,6 +2290,10 @@ theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderSt
       r.after_secs.val ≤ types.MAX_REMINDER_SECS.val ∧
       ((0 < r.every_secs.val ∨ 0 < r.after_secs.val) ↔ r.trigger_event_bit = 0#u32) ∧
       (r.trigger_event_bit &&& types.WAKE_UNDEFINED_BITS) = 0#u32) ∧
+    (reminders.validate_reminder_schedule r =
+        ok (core.result.Result.Err types.CoreError.InvalidReminderSchedule) →
+      reminders.arm_reminder r now =
+        ok (core.result.Result.Err types.CoreError.InvalidReminderSchedule)) ∧
     (reminders.validate_reminder_schedule r = ok (core.result.Result.Ok ()) →
       r.every_secs.val = 0 → r.after_secs.val = 0 →
       reminders.arm_reminder r now = ok (core.result.Result.Ok r)) ∧
@@ -2161,6 +2302,21 @@ theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderSt
       now.val + r.after_secs.val * 1000 ≤ types.MAX_U64.val →
       ∃ r', reminders.arm_reminder r now = ok (core.result.Result.Ok r') ∧
         r'.next_fire_ms.val = now.val + r.after_secs.val * 1000) ∧
+    (reminders.validate_reminder_schedule r = ok (core.result.Result.Ok ()) →
+      r.after_secs.val = 0 → 0 < r.every_secs.val →
+      now.val + r.every_secs.val * 1000 ≤ types.MAX_U64.val →
+      ∃ r', reminders.arm_reminder r now = ok (core.result.Result.Ok r') ∧
+        r'.next_fire_ms.val = now.val + r.every_secs.val * 1000) ∧
+    (reminders.validate_reminder_schedule r = ok (core.result.Result.Ok ()) →
+      0 < r.after_secs.val →
+      types.MAX_U64.val < now.val + r.after_secs.val * 1000 →
+      reminders.arm_reminder r now =
+        ok (core.result.Result.Err types.CoreError.TimestampOverflow)) ∧
+    (reminders.validate_reminder_schedule r = ok (core.result.Result.Ok ()) →
+      r.after_secs.val = 0 → 0 < r.every_secs.val →
+      types.MAX_U64.val < now.val + r.every_secs.val * 1000 →
+      reminders.arm_reminder r now =
+        ok (core.result.Result.Err types.CoreError.TimestampOverflow)) ∧
     (∃ re, reminders.arm_reminder {
         enabled := true, once := false, every_secs := 0#u64, after_secs := 0#u64,
         trigger_event_bit := types.WAKE_GOAL_STEP, next_fire_ms := 0#u64, fired_count := 0#u32
@@ -2181,7 +2337,7 @@ theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderSt
         have h1' : r.every_secs.val = 0 := by have := mt (hgt0 _).mpr h1; omega
         have h2' : r.after_secs.val = 0 := by have := mt (hgt0 _).mpr h2; omega
         omega
-  refine ⟨htimed_iff, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨htimed_iff, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · unfold reminders.validate_reminder_schedule reminders.check_secs_in_range
       reminders.check_trigger_kind reminders.is_timed_reminder reminders.is_event_reminder
     by_cases he : r.every_secs > types.MAX_REMINDER_SECS
@@ -2224,6 +2380,8 @@ theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderSt
           · intro hz
             have := congrArg UScalar.val hz
             simpa [UScalar.val_and] using this
+  · intro hinv
+    simp [reminders.arm_reminder, hinv, try_branch_err, from_residual_err]
   · intro hval he ha
     have hnt : reminders.is_timed_reminder r = ok false := by
       unfold reminders.is_timed_reminder
@@ -2234,29 +2392,25 @@ theorem reminder_schedule_validation_and_arm_soundness (r : reminders.ReminderSt
   · intro hval ha_pos hno_ov
     have hgt_a : r.after_secs > 0#u64 := (hgt0 _).mpr ha_pos
     have ht : reminders.is_timed_reminder r = ok true := htimed_iff.mpr (Or.inr ha_pos)
-    have hmax_r := max_reminder_secs_val
-    have hmax_64 := max_u64_val
-    have hms := ms_per_sec_val
-    have hle_rem : r.after_secs.val ≤ types.MAX_REMINDER_SECS.val := by omega
-    have hng_rem : ¬ (r.after_secs > types.MAX_REMINDER_SECS) := by simp; omega
-    have hmul_b : r.after_secs.val * types.MS_PER_SEC.val ≤ UScalar.max UScalarTy.U64 := by
-      rw [hms, UScalar.max]; simp [UScalarTy.numBits]; omega
-    obtain ⟨delta, hdelta, hdv⟩ := umul_exists r.after_secs types.MS_PER_SEC hmul_b
-    rw [hms] at hdv
-    have hsub_b : delta.val ≤ types.MAX_U64.val := by rw [hmax_64, hdv]; omega
-    obtain ⟨rem, hrem, hremv⟩ := usub_exists types.MAX_U64 delta hsub_b
-    rw [hmax_64] at hremv
-    have hng_add : ¬ (rem.val < now.val) := by rw [hremv, hdv]; omega
-    have hadd_b : now.val + delta.val < 2 ^ UScalarTy.U64.numBits := by
-      simp [UScalarTy.numBits]; omega
-    obtain ⟨nxt, hnxt, hnxtv⟩ := uadd_exists now delta hadd_b
-    have hcomp : reminders.compute_next_fire_ms now r.after_secs = ok (core.result.Result.Ok nxt) := by
-      simp [reminders.compute_next_fire_ms, reminders.check_secs_convertible, hng_rem,
-        hdelta, reminders.check_add_room, hrem, hng_add, hnxt, try_branch_ok]
-    refine ⟨{ r with next_fire_ms := nxt }, ?_, ?_⟩
-    · simp [reminders.arm_reminder, hval, ht, hgt_a, hcomp, try_branch_ok]
-    · show nxt.val = now.val + r.after_secs.val * 1000
-      rw [hnxtv, hdv]
+    obtain ⟨nxt, hcomp, hnv⟩ := compute_next_fire_exists hno_ov
+    refine ⟨{ r with next_fire_ms := nxt }, ?_, hnv⟩
+    simp [reminders.arm_reminder, hval, ht, hgt_a, hcomp, try_branch_ok]
+  · intro hval ha_zero he_pos hno_ov
+    have hng_a : ¬ (r.after_secs > 0#u64) := by rw [hgt0]; omega
+    have ht : reminders.is_timed_reminder r = ok true := htimed_iff.mpr (Or.inl he_pos)
+    obtain ⟨nxt, hcomp, hnv⟩ := compute_next_fire_exists hno_ov
+    refine ⟨{ r with next_fire_ms := nxt }, ?_, hnv⟩
+    simp [reminders.arm_reminder, hval, ht, hng_a, hcomp, try_branch_ok]
+  · intro hval ha_pos hov
+    have hgt_a : r.after_secs > 0#u64 := (hgt0 _).mpr ha_pos
+    have ht : reminders.is_timed_reminder r = ok true := htimed_iff.mpr (Or.inr ha_pos)
+    simp [reminders.arm_reminder, hval, ht, hgt_a, compute_next_fire_overflow hov,
+      try_branch_ok, try_branch_err, from_residual_err]
+  · intro hval ha_zero he_pos hov
+    have hng_a : ¬ (r.after_secs > 0#u64) := by rw [hgt0]; omega
+    have ht : reminders.is_timed_reminder r = ok true := htimed_iff.mpr (Or.inl he_pos)
+    simp [reminders.arm_reminder, hval, ht, hng_a, compute_next_fire_overflow hov,
+      try_branch_ok, try_branch_err, from_residual_err]
   · refine ⟨{
       enabled := true, once := false, every_secs := 0#u64, after_secs := 0#u64,
       trigger_event_bit := types.WAKE_GOAL_STEP, next_fire_ms := 0#u64, fired_count := 0#u32

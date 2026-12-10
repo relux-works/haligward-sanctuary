@@ -154,6 +154,8 @@ pub struct State {
     pub starvation_episode_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starvation: Option<QueueStarvationFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_pty_submit: Option<PendingPtySubmit>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -248,6 +250,8 @@ pub struct InteractiveQueueItem {
 pub struct QueueStarvationFinding {
     pub episode_id: u64,
     pub oldest_age_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oldest_item_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub blocking_reason: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -256,10 +260,29 @@ pub struct QueueStarvationFinding {
     pub updated_at: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub escalated: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub escalation_status: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub escalation_key: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_escalation_error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingPtySubmitItem {
+    pub id: String,
+    pub rev: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingPtySubmit {
+    pub token: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<PendingPtySubmitItem>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

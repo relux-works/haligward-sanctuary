@@ -27,7 +27,8 @@ use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
     IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
-    QueueStarvationFinding, Record, Reminder, Request, Response, RunnerRequest, RunnerResponse,
+    PendingPtySubmit, PendingPtySubmitItem, QueueStarvationFinding, Record, Reminder, Request,
+    Response, RunnerRequest, RunnerResponse,
     Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
     WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
     WireInteractiveBackend, WireInteractiveDelivery, WireMode, WireRecordState, digest_notice_mode,
@@ -130,6 +131,7 @@ pub(crate) enum ClaimKind {
     Wait,
     Drain,
     Pty,
+    Preempt,
 }
 
 #[derive(Clone, Debug)]
@@ -195,17 +197,17 @@ pub(crate) struct Inner {
     first_pending_origin: HashMap<String, (Instant, u64)>,
     burst_first_at: Option<Instant>,
     burst_last_at: Option<Instant>,
-    /// Items whose text may already have hit the PTY when Enter was aborted or a
-    /// PTY write completed ambiguously; suppressed from automatic Tier-2 replay.
     /// Items whose PTY paste reached the terminal without confirmed Enter
     /// (suppresses Tier-2 re-paste while still allowing Tier-1 out-of-band `wait`).
     uncertain_items: HashSet<String>,
     /// Items whose Enter submission itself failed/timed out ambiguously
     /// (suppresses BOTH Tier-1 and Tier-2 blind replay).
     submit_uncertain_items: HashSet<String>,
+    interactive: Option<Interactive>,
     last_prompt: Option<PromptObservation>,
     last_delivery_error: Option<String>,
     last_starvation_persist: Option<Instant>,
+    starvation_escalation_inflight: Option<u64>,
     hooks_inflight: HashSet<String>,
     /// Monotonic per-id hook generation, bumped by every external
     /// `hook.add` / removed by `hook.remove` / `hook.clear`. An in-flight
@@ -276,6 +278,7 @@ struct UnstuckCounters {
 struct UnstuckBaseline {
     screen: String,
     output_seq: Option<u64>,
+    pane_id: Option<String>,
     counters: UnstuckCounters,
     since: Instant,
 }
@@ -526,6 +529,9 @@ impl Inner {
             && claim.kind == ClaimKind::Pty
         {
             claim.revoked = true;
+            if let Some(Interactive::Native(session)) = self.interactive.as_ref() {
+                session.bump_input_epoch();
+            }
         }
     }
 
@@ -543,39 +549,58 @@ impl Inner {
     /// items loaded across a host restart. Invalid or missing legacy timestamps
     /// recover safely at `0 ms` elapsed from startup rather than panicking.
     fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) {
-        let floor_ms = self
+        let floor = self
             .state
             .starvation
             .as_ref()
-            .map_or(0, |f| f.oldest_age_ms);
+            .map(|f| (f.oldest_item_id.clone(), f.oldest_age_ms));
         let items: Vec<(String, String, String)> = self
             .state
             .pending_interactive
             .iter()
             .map(|i| (i.id.clone(), i.first_pending_at.clone(), i.created_at.clone()))
             .collect();
-        let mut applied_floor = false;
+        let single_item = items.len() == 1;
         for (id, first_at, created_at) in items {
             let rev = self.next_item_rev();
             self.item_revs.insert(id.clone(), rev);
             let mut prior_ms = util::ms_from_rfc3339(&first_at)
                 .or_else(|| util::ms_from_rfc3339(&created_at))
                 .map_or(0, |ts| now_wall_ms.saturating_sub(ts));
-            if floor_ms > 0 && !applied_floor {
+            if let Some((ref target_id, floor_ms)) = floor
+                && floor_ms > 0
+                && (target_id == &id || (target_id.is_empty() && single_item))
+            {
                 prior_ms = prior_ms.max(floor_ms);
-                applied_floor = true;
             }
             self.first_pending_origin.insert(id, (now_mono, prior_ms));
         }
+        // Reconcile any persisted in-flight PTY Enter submission across crash/restart:
+        // surviving items from an unresolved submission MUST NOT be blindly replayed
+        // by either Tier-1 or Tier-2 until explicitly reconciled.
+        if let Some(pending) = self.state.pending_pty_submit.as_ref() {
+            let live: HashSet<&str> = self
+                .state
+                .pending_interactive
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect();
+            for item in &pending.items {
+                if live.contains(item.id.as_str()) {
+                    self.uncertain_items.insert(item.id.clone());
+                    self.submit_uncertain_items.insert(item.id.clone());
+                }
+            }
+        }
     }
 
-    /// Age (ms) of the oldest pending item across the entire interactive queue
-    /// (independent of urgent reordering or reminder replacements).
-    fn oldest_pending_age_ms(&self, now: Instant) -> Option<u64> {
+    /// Returns `(item_id, age_ms)` of the oldest pending item across the entire
+    /// interactive queue (independent of urgent reordering or reminder replacements).
+    fn oldest_pending_with_id(&self, now: Instant) -> Option<(String, u64)> {
         if self.state.pending_interactive.is_empty() {
             return None;
         }
-        let mut oldest = 0u64;
+        let mut best: Option<(String, u64)> = None;
         for item in self.state.pending_interactive.iter() {
             let age = self
                 .first_pending_origin
@@ -585,11 +610,16 @@ impl Inner {
                         .unwrap_or(u64::MAX);
                     prior_ms.saturating_add(delta)
                 });
-            if age > oldest {
-                oldest = age;
+            if best.as_ref().is_none_or(|(_, best_age)| age > *best_age) {
+                best = Some((item.id.clone(), age));
             }
         }
-        Some(oldest)
+        best
+    }
+
+    /// Age (ms) of the oldest pending item across the entire interactive queue.
+    fn oldest_pending_age_ms(&self, now: Instant) -> Option<u64> {
+        self.oldest_pending_with_id(now).map(|(_, age)| age)
     }
 
     fn prune_tracking(&mut self) {
@@ -653,7 +683,6 @@ pub(crate) struct Host {
     runner: tokio::sync::Mutex<Option<RunnerLink>>,
     runner_server: Mutex<Option<RunnerServer>>,
     runner_exited: Mutex<Option<watch::Receiver<bool>>>,
-    interactive: Mutex<Option<Interactive>>,
     interactive_gen_tx: watch::Sender<u64>,
     pub wake: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -1181,7 +1210,7 @@ impl Host {
     }
 
     pub(crate) fn interactive(&self) -> Option<Interactive> {
-        lock(&self.interactive).clone()
+        self.lock().interactive.clone()
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -1200,10 +1229,8 @@ impl Host {
     }
 
     fn interactive_with_epoch(&self) -> Option<(Interactive, u64)> {
-        let guard = lock(&self.interactive);
-        let interactive = guard.as_ref()?.clone();
-        let epoch = self.lock().workload_epoch;
-        Some((interactive, epoch))
+        let inner = self.lock();
+        Some((inner.interactive.clone()?, inner.workload_epoch))
     }
 
     /// PID of an external headless runner child process (never the host's own
@@ -1245,7 +1272,7 @@ impl Host {
     }
 
     fn interactive_active(&self) -> bool {
-        lock(&self.interactive).is_some()
+        self.lock().interactive.is_some()
     }
 
     /// Applies `f` to a copy of the durable state and publishes it after the
@@ -1485,7 +1512,6 @@ impl Host {
             runner: tokio::sync::Mutex::new(None),
             runner_server: Mutex::new(None),
             runner_exited: Mutex::new(None),
-            interactive: Mutex::new(None),
             interactive_gen_tx,
             wake: Notify::new(),
             shutdown_tx,
@@ -1898,7 +1924,7 @@ impl Host {
                 Interactive::Tmux(tmux)
             }
         };
-        *lock(&self.interactive) = Some(interactive);
+        self.lock().interactive = Some(interactive);
         self.bump_interactive_gen();
         Ok(())
     }
@@ -2443,9 +2469,15 @@ impl Host {
         prompt: &str,
         urgent: bool,
     ) -> Result<(), TransportError> {
-        self.enqueue_interactive_full(None, source, prompt, urgent, false)
+        let _ = self.enqueue_interactive_full(None, source, prompt, urgent, false, false)?;
+        Ok(())
     }
 
+    /// Admits an interactive queue item. When `reserve_preempt` and `interrupt`
+    /// are both `true`, atomically reserves a `ClaimKind::Preempt` claim under
+    /// the admission lock (excluding Tier-2 delivery until `<Esc>` completes or
+    /// cancels) and defers `wake.notify_one()` until the caller releases that
+    /// preemption claim.
     pub(crate) fn enqueue_interactive_full(
         &self,
         explicit_id: Option<&str>,
@@ -2453,7 +2485,8 @@ impl Host {
         prompt: &str,
         urgent: bool,
         interrupt: bool,
-    ) -> Result<(), TransportError> {
+        reserve_preempt: bool,
+    ) -> Result<Option<(u64, Interactive, Option<u64>)>, TransportError> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err(coded("empty_prompt"));
@@ -2472,6 +2505,8 @@ impl Host {
             interrupt,
             first_pending_at: now_rfc3339,
         };
+        let mut revoked_pty = false;
+        let mut preempt_reservation: Option<(u64, Interactive, Option<u64>)> = None;
         self.commit_admission_then(
             |_, s| {
                 let q = s.pending_interactive.make_mut();
@@ -2532,7 +2567,9 @@ impl Host {
                 Ok((prior_id, final_id, deduped_same_item, exact_noop))
             },
             |inner, (prior_id, final_id, deduped_same_item, exact_noop)| {
-                if !(*exact_noop && inner.item_revs.contains_key(final_id)) {
+                let final_rev = if *exact_noop && inner.item_revs.contains_key(final_id) {
+                    inner.item_revs.get(final_id).copied().unwrap_or(0)
+                } else {
                     let rev = inner.next_item_rev();
                     inner.item_revs.insert(final_id.clone(), rev);
                     // Revoke any active PTY claim covering a replaced item so
@@ -2544,8 +2581,10 @@ impl Host {
                         })
                     {
                         inner.revoke_pty_claim();
+                        revoked_pty = true;
                     }
-                }
+                    rev
+                };
                 let preserved_origin = prior_id
                     .as_deref()
                     .and_then(|pid| inner.first_pending_origin.remove(pid))
@@ -2565,11 +2604,40 @@ impl Host {
                 }
                 inner.burst_last_at = Some(now_mono);
                 inner.prune_tracking();
+                if reserve_preempt
+                    && interrupt
+                    && let Some(interactive) = inner.interactive.clone()
+                    && Self::wait_delivery_admitted(&inner.state)
+                    && inner.waiters.is_empty()
+                    && inner.active_claim.is_none()
+                    && self.pty_delivery_allowed(inner, now_mono)
+                {
+                    let token = inner.next_claim_token();
+                    let expected_epoch = match &interactive {
+                        Interactive::Native(s) => Some(s.current_input_epoch()),
+                        Interactive::Tmux(_) => None,
+                    };
+                    inner.active_claim = Some(ActiveDeliveryClaim {
+                        token,
+                        kind: ClaimKind::Preempt,
+                        items: vec![(final_id.clone(), final_rev)],
+                        workload_epoch: inner.workload_epoch,
+                        attach_input_seq: inner.attach_input_seq,
+                        program_status_seq: inner.program_status_seq,
+                        revoked: false,
+                    });
+                    preempt_reservation = Some((token, interactive, expected_epoch));
+                }
             },
         )?;
-        self.notify_waiters();
-        self.wake.notify_one();
-        Ok(())
+        if revoked_pty {
+            self.bump_native_input_epoch();
+        }
+        if preempt_reservation.is_none() {
+            self.notify_waiters();
+            self.wake.notify_one();
+        }
+        Ok(preempt_reservation)
     }
 
     /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
@@ -3060,12 +3128,19 @@ impl Host {
             self.drop_unbound_stale_unstuck_items(&items);
             return Ok(false);
         }
+        // For tmux, require BOTH a resolved immutable pane_id (never fall back
+        // to the mutable session name!) AND exclusive input ownership (hold
+        // automatic submission whenever a direct tmux client is attached).
         let tmux_pane = match &interactive {
-            Interactive::Tmux(tmux) => Some(
-                tmux.active_pane_id()
-                    .await
-                    .unwrap_or_else(|_| tmux.session.clone()),
-            ),
+            Interactive::Tmux(tmux) => {
+                if tmux.has_attached_client().await.unwrap_or(true) {
+                    return Ok(false);
+                }
+                let Ok(pane) = tmux.active_pane_id().await else {
+                    return Ok(false);
+                };
+                Some(pane)
+            }
             Interactive::Native(_) => None,
         };
         let (screen, output_seq) = match (&interactive, tmux_pane.as_deref()) {
@@ -3073,15 +3148,15 @@ impl Host {
                 let (s, seq) = session.capture_screen_with_seq();
                 (s, Some(seq))
             }
-            (Interactive::Tmux(tmux), Some(pane)) => {
-                (tmux.capture_pane(pane).await.unwrap_or_default(), None)
-            }
-            (Interactive::Tmux(tmux), None) => {
-                (tmux.capture_screen().await.unwrap_or_default(), None)
-            }
+            (Interactive::Tmux(tmux), Some(pane)) => match tmux.capture_pane(pane).await {
+                Ok(s) => (s, None),
+                Err(_) => return Ok(false),
+            },
+            (Interactive::Tmux(_), None) => return Ok(false),
         };
         let (ready, reason) = unstuck::is_input_ready(&screen);
-        let screen_stable = self.note_unstuck_screen(&screen, output_seq, counters);
+        let screen_stable =
+            self.note_unstuck_screen(&screen, output_seq, tmux_pane.as_deref(), counters);
         {
             let mut inner = self.lock();
             if inner.unstuck_counters() == counters {
@@ -3265,7 +3340,9 @@ impl Host {
                     .await
             }
             Interactive::Tmux(tmux) => {
-                let target = tmux_pane.as_deref().unwrap_or(tmux.session.as_str());
+                let Some(target) = tmux_pane.as_deref() else {
+                    return Ok(false);
+                };
                 let id = claimed_items
                     .first()
                     .map(|i| i.id.as_str())
@@ -3305,14 +3382,36 @@ impl Host {
             }
         }
 
+        // Phase 2 gate (tmux exclusivity + pane stability check BEFORE committing
+        // Enter): fail closed if a local tmux client attached or active pane moved.
+        let tmux_still_owned = match (&interactive, tmux_pane.as_deref()) {
+            (Interactive::Tmux(tmux), Some(pane)) => {
+                !tmux.has_attached_client().await.unwrap_or(true)
+                    && tmux.active_pane_id().await.ok().as_deref() == Some(pane)
+            }
+            (Interactive::Tmux(_), None) => false,
+            (Interactive::Native(_), _) => true,
+        };
+
         // Phase 2 gate: revalidate claim, guards, waiters, attach input,
         // child authority, item revisions, and workload epoch right before
-        // submitting Enter so an intervening freeze, security-stop, child veto,
-        // replacement, waiter, or user keystroke NEVER gets submitted.
-        let enter_epoch = {
-            let mut inner = self.lock();
+        // submitting Enter, and durably persist `pending_pty_submit` BEFORE
+        // sending Enter so a crash before Phase 3 cannot blindly replay.
+        let pending_submit = PendingPtySubmit {
+            token,
+            items: claimed_revs
+                .iter()
+                .map(|(id, rev)| PendingPtySubmitItem {
+                    id: id.clone(),
+                    rev: *rev,
+                })
+                .collect(),
+            created_at: util::now_rfc3339(),
+        };
+        let enter_epoch = self.commit(|inner, s| {
             let now = Instant::now();
-            let ok = !self.is_shutting_down()
+            let ok = tmux_still_owned
+                && !self.is_shutting_down()
                 && !inner.poisoned
                 && inner.active_claim.as_ref().is_some_and(|c| {
                     c.token == token
@@ -3327,8 +3426,8 @@ impl Host {
                 && inner.osc_input_dirty != Some(InputState::Busy)
                 && inner.child_authority(now) != ChildAuthority::InhibitsInput
                 && inner.waiters.is_empty()
-                && self.pty_delivery_allowed(&inner, now)
-                && core::admit_delivery(guard_of(&inner.state)).is_ok()
+                && self.pty_delivery_allowed(inner, now)
+                && core::admit_delivery(guard_of(s)).is_ok()
                 && claimed_revs
                     .iter()
                     .all(|(id, rev)| inner.item_revs.get(id).copied() == Some(*rev))
@@ -3343,14 +3442,14 @@ impl Host {
                     }
                 }
                 inner.last_delivery_error = Some("submit_aborted_before_enter".to_owned());
-                None
-            } else {
-                Some(match &interactive {
-                    Interactive::Native(s) => Some(s.current_input_epoch()),
-                    Interactive::Tmux(_) => None,
-                })
+                return Ok(None);
             }
-        };
+            s.pending_pty_submit = Some(pending_submit.clone());
+            Ok(Some(match &interactive {
+                Interactive::Native(sess) => Some(sess.current_input_epoch()),
+                Interactive::Tmux(_) => None,
+            }))
+        })?;
         let Some(enter_epoch) = enter_epoch else {
             self.append_host_log(&format!(
                 "tier2 event=submit_aborted_before_enter count={} uncertain={}",
@@ -3360,25 +3459,44 @@ impl Host {
             return Ok(false);
         };
 
-        // Phase 2: submit Enter (epoch-serialized + writer-completion confirmed).
+        // Phase 2: submit Enter (write_gate epoch-serialized + writer-completion confirmed).
         let enter_res = match &interactive {
             Interactive::Native(session) => session.submit_enter(enter_epoch, write_timeout).await,
-            Interactive::Tmux(tmux) => {
-                let target = tmux_pane.as_deref().unwrap_or(tmux.session.as_str());
-                tmux.submit_enter(target).await
-            }
+            Interactive::Tmux(tmux) => match tmux_pane.as_deref() {
+                Some(target) => tmux.submit_enter(target).await,
+                None => Err(coded("tmux_pane_unavailable")),
+            },
         };
         if let Err(err) = enter_res {
+            let definitely_unsent = matches!(
+                err.code(),
+                "pty_write_cancelled" | "pty_write_stalled" | "native_session_closed" | "tmux_pane_unavailable"
+            );
             let cancelled = err.code() == "pty_write_cancelled";
-            {
-                let mut inner = self.lock();
-                if !cancelled || !settle.is_zero() {
-                    for (id, _) in &claimed_revs {
-                        inner.uncertain_items.insert(id.clone());
-                        if !cancelled {
-                            inner.submit_uncertain_items.insert(id.clone());
+            if definitely_unsent {
+                // Enter never reached the PTY: clear persisted in-flight submit
+                // so Tier-1 `wait`/`drain` can cleanly recover the item while
+                // `uncertain_items` continues to suppress blind Tier-2 re-paste.
+                let _ = self.commit(|inner, s| {
+                    if s.pending_pty_submit
+                        .as_ref()
+                        .is_some_and(|p| p.token == token)
+                    {
+                        s.pending_pty_submit = None;
+                    }
+                    if !settle.is_zero() {
+                        for (id, _) in &claimed_revs {
+                            inner.uncertain_items.insert(id.clone());
                         }
                     }
+                    inner.last_delivery_error = Some(err.code().to_owned());
+                    Ok(())
+                });
+            } else {
+                let mut inner = self.lock();
+                for (id, _) in &claimed_revs {
+                    inner.uncertain_items.insert(id.clone());
+                    inner.submit_uncertain_items.insert(id.clone());
                 }
                 inner.last_delivery_error = Some(err.code().to_owned());
             }
@@ -3386,6 +3504,8 @@ impl Host {
                 "tier2 event={} err={} count={}",
                 if cancelled {
                     "submit_enter_cancelled"
+                } else if definitely_unsent {
+                    "submit_enter_unsent"
                 } else {
                     "submit_enter_uncertain"
                 },
@@ -3398,8 +3518,8 @@ impl Host {
             return Err(err);
         }
 
-        // Phase 3: settle claimed `(id, rev)` entries atomically and release
-        // only our matching claim token.
+        // Phase 3: settle claimed `(id, rev)` entries atomically, clear
+        // `pending_pty_submit`, and release only our matching claim token.
         let claimed_map: HashMap<String, u64> = claimed_revs.into_iter().collect();
         self.commit_transition(
             CommitKind::Mandatory,
@@ -3408,6 +3528,12 @@ impl Host {
                     let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(0);
                     claimed_map.get(&i.id).copied() != Some(cur_rev)
                 });
+                if s.pending_pty_submit
+                    .as_ref()
+                    .is_some_and(|p| p.token == token)
+                {
+                    s.pending_pty_submit = None;
+                }
                 if s.pending_interactive.is_empty() {
                     s.starvation = None;
                 }
@@ -3446,16 +3572,6 @@ impl Host {
         Ok(true)
     }
 
-    async fn capture_with_seq(&self, interactive: &Interactive) -> (String, Option<u64>) {
-        match interactive {
-            Interactive::Native(session) => {
-                let (screen, seq) = session.capture_screen_with_seq();
-                (screen, Some(seq))
-            }
-            Interactive::Tmux(tmux) => (tmux.capture_screen().await.unwrap_or_default(), None),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Control operations
     // -----------------------------------------------------------------------
@@ -3489,46 +3605,34 @@ impl Host {
             } else {
                 notice.prompt.clone()
             };
-            // Admit the notice BEFORE attempting any PTY preemption so a full
-            // queue or storage error never sends a stray <Esc>.
-            self.enqueue_interactive_full(
+            // Admit the notice BEFORE attempting any PTY preemption, atomically
+            // reserving a `ClaimKind::Preempt` claim under the admission lock
+            // so Tier-2 delivery cannot start before `<Esc>` completes or cancels.
+            let preempt = self.enqueue_interactive_full(
                 Some(&notice.id),
                 interactive_source,
                 &prompt,
                 notice.urgent,
                 notice.interrupt,
+                notice.interrupt,
             )?;
-            if notice.interrupt
-                && let Some((interactive, sampled_epoch)) = self.interactive_with_epoch()
-            {
-                let esc_epoch = {
-                    let inner = self.lock();
-                    let allowed = inner.workload_epoch == sampled_epoch
-                        && Self::wait_delivery_admitted(&inner.state)
-                        && inner.waiters.is_empty()
-                        && inner.active_claim.is_none()
-                        && self.pty_delivery_allowed(&inner, Instant::now());
-                    if allowed {
-                        Some(match &interactive {
-                            Interactive::Native(s) => Some(s.current_input_epoch()),
-                            Interactive::Tmux(_) => None,
-                        })
-                    } else {
-                        None
-                    }
-                };
-                if let Some(expected) = esc_epoch {
-                    match &interactive {
-                        Interactive::Native(s) => {
-                            if let Some(exp) = expected {
-                                let _ = s.send_keys_guarded("<Esc>", exp);
-                            }
+            if let Some((token, interactive, expected)) = preempt {
+                let _preempt_guard = LocalClaimGuard::new(self, token);
+                match &interactive {
+                    Interactive::Native(s) => {
+                        if let Some(exp) = expected {
+                            let _ = s.send_keys_guarded("<Esc>", exp);
                         }
-                        Interactive::Tmux(t) => {
+                    }
+                    Interactive::Tmux(t) => {
+                        if !t.has_attached_client().await.unwrap_or(true)
+                            && let Ok(_pane) = t.active_pane_id().await
+                        {
                             let _ = t.send_keys("<Esc>").await;
                         }
                     }
                 }
+                drop(_preempt_guard);
             }
             return Ok(Vec::new());
         }
@@ -3702,30 +3806,50 @@ impl Host {
     }
 
     pub(crate) fn op_observe(&self, offset: i64) -> (RunnerResponse, bool, i64) {
-        let inner = self.lock();
-        let base = inner.output_base;
-        let end = base + i64::try_from(inner.output_log.len()).unwrap_or(0);
-        let start = offset.clamp(base, end);
-        let from = usize::try_from(start - base).unwrap_or(0);
-        let mut is_native = false;
-        let mut data = inner.output_log[from..].to_vec();
-        if let Some(Interactive::Native(session)) = lock(&self.interactive).as_ref() {
-            data = session.replay();
-            is_native = true;
-        }
+        let (base, end, start, data_headless, native, instance, epoch, pid, writes) = {
+            let inner = self.lock();
+            let base = inner.output_base;
+            let end = base + i64::try_from(inner.output_log.len()).unwrap_or(0);
+            let start = offset.clamp(base, end);
+            let from = usize::try_from(start - base).unwrap_or(0);
+            let native = match inner.interactive.as_ref() {
+                Some(Interactive::Native(session)) => Some(session.clone()),
+                _ => None,
+            };
+            let data_headless = if native.is_none() {
+                inner.output_log[from..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (
+                base,
+                end,
+                start,
+                data_headless,
+                native,
+                inner.state.runner_instance.clone(),
+                inner.state.epoch,
+                inner.state.runner_pid,
+                inner.runner_writes,
+            )
+        };
+        let (data, is_native) = match native {
+            Some(session) => (session.replay(), true),
+            None => (data_headless, false),
+        };
         (
             RunnerResponse {
                 protocol_version: sanctuary_wire::RUNNER_PROTOCOL_VERSION,
                 write_receipt_version: sanctuary_wire::RUNNER_WRITE_RECEIPT_VERSION,
                 code: "ok".to_owned(),
-                instance: inner.state.runner_instance.clone(),
-                epoch: inner.state.epoch,
-                pid: inner.state.runner_pid,
+                instance,
+                epoch,
+                pid,
                 data: GoBytes::from(data),
                 offset: end,
                 base_offset: base,
                 at_tail: true,
-                writes: inner.runner_writes,
+                writes,
                 ..RunnerResponse::default()
             },
             is_native,
@@ -3892,7 +4016,7 @@ impl Host {
         if let Some(Interactive::Native(session)) = self.interactive() {
             session.stop(Duration::from_secs(2)).await?;
         }
-        *lock(&self.interactive) = None;
+        self.lock().interactive = None;
         self.bump_interactive_gen();
         {
             let mut inner = self.lock();
@@ -4198,13 +4322,19 @@ impl Host {
     /// runs in bounded per-hook tasks so callers never block on retries.
     pub(crate) fn fire_event(&self, event: &str, trigger_key: &str, detail: &str) {
         let arc = self.self_ref.upgrade();
-        self.fire_event_on(arc.as_ref(), event, trigger_key, detail);
+        let _ = self.fire_event_on(arc.as_ref(), event, trigger_key, detail);
     }
 
-    fn fire_event_on(&self, arc: Option<&Arc<Host>>, event: &str, key: &str, detail: &str) {
+    fn fire_event_on(
+        &self,
+        arc: Option<&Arc<Host>>,
+        event: &str,
+        key: &str,
+        detail: &str,
+    ) -> usize {
         let bit = event_bit(event);
         if bit == 0 {
-            return;
+            return 0;
         }
         let fp = util::trigger_fingerprint(key);
         let (hooks, reminders, frozen, feats) = {
@@ -4221,6 +4351,7 @@ impl Host {
                 features(&inner.state),
             )
         };
+        let mut spawned = 0usize;
         if let Some(arc) = arc {
             for (hook, generation) in hooks {
                 if core::evaluate_wake_hook(hook_state(&hook), bit, fp, frozen, feats.wake_hooks)
@@ -4231,6 +4362,7 @@ impl Host {
                 if !self.lock().hooks_inflight.insert(hook.id.clone()) {
                     continue;
                 }
+                spawned += 1;
                 let host = arc.clone();
                 let (event, key, detail) = (event.to_owned(), key.to_owned(), detail.to_owned());
                 tokio::spawn(async move {
@@ -4248,6 +4380,7 @@ impl Host {
         if self.lock().state.revert_on_event == event {
             let _ = self.op_model_revert();
         }
+        spawned
     }
 
     async fn deliver_hook(
@@ -4279,7 +4412,7 @@ impl Host {
                     break;
                 }
                 attempts += 1;
-                match self.try_deliver_hook(&hook, event, &message).await {
+                match self.try_deliver_hook(&hook, event, key, &message).await {
                     Ok(()) => {
                         delivered = true;
                         break;
@@ -4325,12 +4458,38 @@ impl Host {
             } else {
                 h.last_delivery_error = format!("{last_error} after {attempts} attempts");
             }
+            if key.starts_with("queue_starvation:")
+                && let Some(st) = s.starvation.as_mut()
+                && st.escalation_key == key
+            {
+                if delivered {
+                    st.escalated = true;
+                    st.escalation_status = "delivered".to_owned();
+                    st.last_escalation_error = String::new();
+                } else if !st.escalated {
+                    st.escalation_status = "failed".to_owned();
+                    st.last_escalation_error = format!("{last_error} after {attempts} attempts");
+                }
+                inner.starvation_escalation_inflight = None;
+            }
             Ok(())
         });
-        self.lock().hooks_inflight.remove(&hook.id);
+        {
+            let mut inner = self.lock();
+            inner.hooks_inflight.remove(&hook.id);
+            if key.starts_with("queue_starvation:") {
+                inner.starvation_escalation_inflight = None;
+            }
+        }
     }
 
-    async fn try_deliver_hook(&self, hook: &WakeHook, event: &str, message: &str) -> Result<(), String> {
+    async fn try_deliver_hook(
+        &self,
+        hook: &WakeHook,
+        event: &str,
+        key: &str,
+        message: &str,
+    ) -> Result<(), String> {
         if !hook.target_execution.is_empty() || !hook.target_socket.is_empty() {
             let socket = if hook.target_socket.is_empty() {
                 sanctuary_store::resolve_existing_host_socket(
@@ -4352,12 +4511,18 @@ impl Host {
             if status.code != "ok" {
                 return Err(status.code);
             }
-            let id = format!(
-                "wake-{}-{}-{}",
-                self.cfg.execution,
-                hook.id,
-                util::now_nanos()
-            );
+            let id = if key.starts_with("queue_starvation:") {
+                // Stable per-episode idempotency key so retries across restarts
+                // never duplicate the alert at the supervisor.
+                key.replace(':', "-")
+            } else {
+                format!(
+                    "wake-{}-{}-{}",
+                    self.cfg.execution,
+                    hook.id,
+                    util::now_nanos()
+                )
+            };
             let req = Request {
                 op: "enqueue".to_owned(),
                 execution: status.state.execution.clone(),
@@ -4524,7 +4689,7 @@ impl Host {
         let now_rfc3339 = util::now_rfc3339();
         let outcome = self.commit(|inner, s| {
             if self.is_shutting_down() || *self.interactive_gen_tx.borrow() != expected_gen {
-                return Ok((false, None));
+                return Ok((false, false, None));
             }
             let mut was_blocked = inner
                 .program_status
@@ -4533,6 +4698,7 @@ impl Host {
             let mut blocked_edge: Option<(u64, sanctuary_wire::ProgramStatus)> = None;
             let mut target_input: Option<InputState> = None;
             let mut wake_needed = false;
+            let mut inhibit = false;
 
             for mut report in reports {
                 report.updated_at = now_rfc3339.clone();
@@ -4560,6 +4726,8 @@ impl Host {
                         inner.program_status_from_child = true;
                         inner.program_status_at = Some(now);
                         inner.program_status_seq = inner.program_status_seq.wrapping_add(1);
+                        inner.revoke_pty_claim();
+                        inhibit = true;
                         target_input = Some(InputState::Busy);
                         was_blocked = false;
                     }
@@ -4581,6 +4749,8 @@ impl Host {
                         inner.program_status_from_child = true;
                         inner.program_status_at = Some(now);
                         inner.program_status_seq = inner.program_status_seq.wrapping_add(1);
+                        inner.revoke_pty_claim();
+                        inhibit = true;
                         target_input = Some(InputState::Busy);
                         was_blocked = true;
                     }
@@ -4663,10 +4833,14 @@ impl Host {
                 None
             };
 
-            Ok((wake_needed, hook_fire))
+            let inhibit = inhibit || matches!(target_input, Some(InputState::Busy));
+            Ok((wake_needed, inhibit, hook_fire))
         });
 
-        if let Ok((wake_needed, hook_fire)) = outcome {
+        if let Ok((wake_needed, inhibit, hook_fire)) = outcome {
+            if inhibit {
+                self.bump_native_input_epoch();
+            }
             if wake_needed {
                 self.wake.notify_one();
             }
@@ -4784,25 +4958,38 @@ impl Host {
         "delivery_stalled".to_owned()
     }
 
-    /// Evaluates orthogonal `QueueHealth` and `step_starvation_episode` on
-    /// every supervision tick (including while frozen, wait_only, or with idle
-    /// waiters), persisting durable `QUEUE_STARVATION` findings for `doctor`
     /// Evaluates true oldest pending age via `core::classify_queue_health` and
     /// `core::step_starvation_episode` inside a single commit transaction so an
     /// intervening ACK can never publish a stale finding on an empty queue.
+    /// Persists pending escalation status BEFORE firing the hook and marks
+    /// `escalated = true` only after hook delivery actually succeeds.
     pub(crate) async fn evaluate_queue_starvation(&self) {
         let now = Instant::now();
         let now_rfc3339 = util::now_rfc3339();
         let fire_payload = self.commit(|inner, s| {
-            let oldest_age_ms = inner.oldest_pending_age_ms(now);
+            let oldest = inner.oldest_pending_with_id(now);
+            let oldest_age_ms = oldest.as_ref().map(|(_, age)| *age);
+            let oldest_item_id = oldest.map_or_else(String::new, |(id, _)| id);
             let health = core::classify_queue_health(oldest_age_ms);
+            let feats = features(s);
+            let has_hook = feats.wake_hooks
+                && s.wake_hooks.iter().any(|h| {
+                    h.events.iter().any(|e| {
+                        e == "*" || e == "intervention_needed" || e == "supervisor_required"
+                    })
+                });
+            let cur_escalated = s.starvation.as_ref().is_some_and(|f| {
+                f.escalated
+                    || (f.escalation_status == "no_destination" && !has_hook)
+                    || inner.starvation_escalation_inflight == Some(f.episode_id)
+            });
             let ep_state = StarvationEpisodeState {
                 active: s.starvation.is_some(),
                 episode_id: s
                     .starvation
                     .as_ref()
                     .map_or(s.starvation_episode_seq, |f| f.episode_id),
-                escalated: s.starvation.as_ref().is_some_and(|f| f.escalated),
+                escalated: cur_escalated,
             };
             let outcome = core::step_starvation_episode(ep_state, health);
             match outcome.action {
@@ -4811,6 +4998,7 @@ impl Host {
                     s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
                     s.starvation = None;
                     inner.last_starvation_persist = None;
+                    inner.starvation_escalation_inflight = None;
                     Ok(None)
                 }
                 StarvationStepAction::PersistFinding => {
@@ -4818,6 +5006,7 @@ impl Host {
                     let should_refresh = match &s.starvation {
                         Some(cur) => {
                             cur.blocking_reason != reason
+                                || cur.oldest_item_id != oldest_item_id
                                 || inner.last_starvation_persist.is_none_or(|t| {
                                     now.saturating_duration_since(t) >= STARVATION_REFRESH_INTERVAL
                                 })
@@ -4830,6 +5019,7 @@ impl Host {
                     s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
                     if let Some(cur) = s.starvation.as_mut() {
                         cur.oldest_age_ms = oldest_age_ms.unwrap_or(0);
+                        cur.oldest_item_id = oldest_item_id;
                         cur.blocking_reason = reason;
                         cur.updated_at = now_rfc3339.clone();
                     }
@@ -4839,24 +5029,20 @@ impl Host {
                 StarvationStepAction::PersistAndEscalate => {
                     let age = oldest_age_ms.unwrap_or(0);
                     let reason = self.diagnose_blocking_reason(inner, now);
-                    let key = format!("queue_starvation:ep{}", outcome.state.episode_id);
-                    let (can_fire_now, escalation_note) = if s.frozen {
-                        (false, "session_frozen".to_owned())
+                    let key = format!(
+                        "queue_starvation:{}:ep{}",
+                        self.cfg.execution, outcome.state.episode_id
+                    );
+                    let (should_dispatch, status_str, escalation_note) = if s.frozen {
+                        (false, "pending".to_owned(), "session_frozen".to_owned())
+                    } else if has_hook {
+                        (true, "pending".to_owned(), String::new())
                     } else {
-                        let feats = features(s);
-                        let has_hook = feats.wake_hooks
-                            && s.wake_hooks.iter().any(|h| {
-                                h.events.iter().any(|e| {
-                                    e == "*"
-                                        || e == "intervention_needed"
-                                        || e == "supervisor_required"
-                                })
-                            });
-                        if has_hook {
-                            (true, String::new())
-                        } else {
-                            (true, "no_escalation_hook_configured".to_owned())
-                        }
+                        (
+                            false,
+                            "no_destination".to_owned(),
+                            "no_escalation_hook_configured".to_owned(),
+                        )
                     };
                     let first_seen = s
                         .starvation
@@ -4866,17 +5052,22 @@ impl Host {
                     let finding = QueueStarvationFinding {
                         episode_id: outcome.state.episode_id,
                         oldest_age_ms: age,
+                        oldest_item_id,
                         blocking_reason: reason.clone(),
                         first_seen_at: first_seen,
                         updated_at: now_rfc3339.clone(),
-                        escalated: can_fire_now,
+                        // Never mark `escalated = true` before an acknowledging
+                        // hook delivery actually succeeds.
+                        escalated: false,
+                        escalation_status: status_str,
                         escalation_key: key.clone(),
                         last_escalation_error: escalation_note,
                     };
                     s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
                     s.starvation = Some(finding);
                     inner.last_starvation_persist = Some(now);
-                    if can_fire_now {
+                    if should_dispatch {
+                        inner.starvation_escalation_inflight = Some(outcome.state.episode_id);
                         Ok(Some((outcome.state.episode_id, age, reason, key)))
                     } else {
                         Ok(None)
@@ -4891,7 +5082,16 @@ impl Host {
             self.append_host_log(&format!(
                 "queue_starvation episode={episode_id} age_ms={age} reason={reason}"
             ));
-            self.fire_event("intervention_needed", &key, &detail);
+            let arc = self.self_ref.upgrade();
+            let spawned = self.fire_event_on(arc.as_ref(), "intervention_needed", &key, &detail);
+            if spawned == 0 {
+                // Every matching hook was already in-flight (or unavailable):
+                // release inflight guard so the next tick retries cleanly.
+                let mut inner = self.lock();
+                if inner.starvation_escalation_inflight == Some(episode_id) {
+                    inner.starvation_escalation_inflight = None;
+                }
+            }
         }
     }
 
@@ -4971,9 +5171,22 @@ impl Host {
                     self.osc_gated_unstuck(&interactive, osc_state, counters).await;
                 }
             } else {
-                let (screen, output_seq) = self.capture_with_seq(&interactive).await;
+                let (screen, output_seq, pane_id) = match &interactive {
+                    Interactive::Native(session) => {
+                        let (s, seq) = session.capture_screen_with_seq();
+                        (s, Some(seq), None)
+                    }
+                    Interactive::Tmux(tmux) => match tmux.active_pane_id().await {
+                        Ok(pane) => {
+                            let s = tmux.capture_pane(&pane).await.unwrap_or_default();
+                            (s, None, Some(pane))
+                        }
+                        Err(_) => (String::new(), None, None),
+                    },
+                };
                 let (ready, reason) = unstuck::is_input_ready(&screen);
-                let screen_stable = self.note_unstuck_screen(&screen, output_seq, counters);
+                let screen_stable =
+                    self.note_unstuck_screen(&screen, output_seq, pane_id.as_deref(), counters);
                 {
                     let mut inner = self.lock();
                     if inner.unstuck_counters() == counters {
@@ -5024,6 +5237,11 @@ impl Host {
                             } else {
                                 Ok(g)
                             }
+                        } else if matches!(g.input_state, InputState::Draft | InputState::Approval) {
+                            // Preserve Draft and Approval across heuristic
+                            // screen-scraping ticks; only an authoritative
+                            // transition may clear them.
+                            Ok(g)
                         } else {
                             core::set_input_state(g, target)
                         };
@@ -5304,16 +5522,35 @@ impl Host {
     /// a counter moved since `counters` were sampled (a newer OSC 7501
     /// report, attach input or a workload switch arrived during the capture)
     /// the stale baseline is discarded and the capture is not stable.
-    fn note_unstuck_screen(&self, screen: &str, output_seq: Option<u64>, counters: UnstuckCounters) -> bool {
-        self.note_unstuck_screen_at(screen, output_seq, counters, Instant::now())
+    fn note_unstuck_screen(
+        &self,
+        screen: &str,
+        output_seq: Option<u64>,
+        pane_id: Option<&str>,
+        counters: UnstuckCounters,
+    ) -> bool {
+        self.note_unstuck_screen_pane_at(screen, output_seq, pane_id, counters, Instant::now())
     }
 
-    /// [`Host::note_unstuck_screen`] at `now`: the observation is quiescent
-    /// once it has stayed identical for at least [`UNSTUCK_QUIET_MIN`].
+    #[cfg(test)]
     fn note_unstuck_screen_at(
         &self,
         screen: &str,
         output_seq: Option<u64>,
+        counters: UnstuckCounters,
+        now: Instant,
+    ) -> bool {
+        self.note_unstuck_screen_pane_at(screen, output_seq, None, counters, now)
+    }
+
+    /// [`Host::note_unstuck_screen`] at `now`: the observation is quiescent
+    /// once it has stayed identical for at least [`UNSTUCK_QUIET_MIN`],
+    /// matching both `output_seq` (native) and `pane_id` (tmux).
+    fn note_unstuck_screen_pane_at(
+        &self,
+        screen: &str,
+        output_seq: Option<u64>,
+        pane_id: Option<&str>,
         counters: UnstuckCounters,
         now: Instant,
     ) -> bool {
@@ -5323,7 +5560,10 @@ impl Host {
             return false;
         }
         let same = inner.last_unstuck.as_ref().filter(|b| {
-            b.screen == screen && b.output_seq == output_seq && b.counters == counters
+            b.screen == screen
+                && b.output_seq == output_seq
+                && b.pane_id.as_deref() == pane_id
+                && b.counters == counters
         });
         match same {
             Some(b) => now.saturating_duration_since(b.since) >= UNSTUCK_QUIET_MIN,
@@ -5331,6 +5571,7 @@ impl Host {
                 inner.last_unstuck = Some(UnstuckBaseline {
                     screen: screen.to_owned(),
                     output_seq,
+                    pane_id: pane_id.map(str::to_owned),
                     counters,
                     since: now,
                 });
@@ -5364,17 +5605,20 @@ impl Host {
             self.lock().last_unstuck = None;
             return;
         };
-        let (screen, output_seq) = match interactive {
+        let (screen, output_seq, pane_id) = match interactive {
             Interactive::Native(session) => {
                 let (screen, seq) = session.capture_screen_with_seq();
-                (screen, Some(seq))
+                (screen, Some(seq), None)
             }
-            Interactive::Tmux(tmux) => match tmux.capture_screen().await {
-                Ok(screen) => (screen, None),
+            Interactive::Tmux(tmux) => match tmux.active_pane_id().await {
+                Ok(pane) => match tmux.capture_pane(&pane).await {
+                    Ok(screen) => (screen, None, Some(pane)),
+                    Err(_) => return,
+                },
                 Err(_) => return,
             },
         };
-        let stable = self.note_unstuck_screen(&screen, output_seq, counters);
+        let stable = self.note_unstuck_screen(&screen, output_seq, pane_id.as_deref(), counters);
         let (ready, reason) = unstuck::is_input_ready(&screen);
         {
             let mut inner = self.lock();
@@ -6184,7 +6428,7 @@ mod tests {
         let store = SessionStore::open(&cfg.state_dir)?;
         let host = Host::new(cfg, store, None)?;
         let session = start_recording_child(dir, "a", screen).await?;
-        *lock(&host.interactive) = Some(Interactive::Native(session.clone()));
+        host.lock().interactive = Some(Interactive::Native(session.clone()));
         let log = dir.join("a.log");
         Ok((host, session, log))
     }
@@ -6470,7 +6714,7 @@ mod tests {
         // item survives.
         host.lock().last_attach_input_at = None;
         let blank = start_recording_child(dir.path(), "blank", "").await?;
-        *lock(&host.interactive) = Some(Interactive::Native(blank.clone()));
+        host.lock().interactive = Some(Interactive::Native(blank.clone()));
         assert_eq!(unstuck::is_input_ready(&blank.capture_screen()), (false, "empty_pane"));
         host.enqueue_interactive("goal", "keep me", false)?;
         host.enqueue_unstuck_interactive(rule, "continue", counters())?;
@@ -6484,7 +6728,7 @@ mod tests {
         // Positive control (simulate attach-input cooldown elapsed after the
         // earlier `on_attach_input` staleness check).
         host.lock().last_attach_input_at = None;
-        *lock(&host.interactive) = Some(Interactive::Native(session.clone()));
+        host.lock().interactive = Some(Interactive::Native(session.clone()));
         host.enqueue_unstuck_interactive(rule, "continue", counters())?;
         assert!(host.flush_interactive().await?, "fresh paste not flushed");
         assert_eq!(pending(), 0);
@@ -7350,21 +7594,28 @@ mod tests {
         assert!(finding.detail.contains("episode=1"));
         assert!(finding.detail.contains("session_frozen"));
 
-        // Unfreezing allows the pending escalation for episode 1 to fire once,
-        // keeping the exact same `episode_id=1` and deduplicating subsequent ticks.
+        // Unfreezing transitions from frozen `pending` to explicit
+        // `no_destination` (since no supervisor hook is registered on this
+        // host) while preserving `episode_id=1` and binding `oldest_item_id`
+        // strictly to the actual oldest obligation (index 1, NOT the newer
+        // urgent item at index 0!).
+        let oldest_id = host.snapshot().pending_interactive[1].id.clone();
+        let urgent_id = host.snapshot().pending_interactive[0].id.clone();
         host.op_unfreeze().await?;
         host.tick().await;
         let st2 = host.snapshot().starvation.ok_or("missing starvation")?;
         assert_eq!(st2.episode_id, 1);
-        assert!(st2.escalated);
+        assert!(!st2.escalated);
+        assert_eq!(st2.escalation_status, "no_destination");
+        assert_eq!(st2.oldest_item_id, oldest_id);
         host.tick().await;
         let st2b = host.snapshot().starvation.ok_or("missing starvation")?;
         assert_eq!(st2b.episode_id, 1);
-        assert!(st2b.escalated);
+        assert_eq!(st2b.escalation_status, "no_destination");
 
         // Simulated restart with clock rollback (`now_wall_ms = 0`): persisted
-        // `state.json` preserves episode 1 and `seed_pending_tracking` retains
-        // the elapsed-age floor so the finding is NEVER wiped by clock skew.
+        // `state.json` preserves episode 1 and `seed_pending_tracking` applies
+        // the elapsed-age floor ONLY to `oldest_item_id` (NEVER to `urgent_id`).
         let raw_state = std::fs::read(dir.path().join("sessions/wake-009/state.json"))?;
         let persisted: State = serde_json::from_slice(&raw_state)?;
         let restarted_st = persisted
@@ -7372,15 +7623,20 @@ mod tests {
             .as_ref()
             .ok_or("persisted state.json lost starvation finding")?;
         assert_eq!(restarted_st.episode_id, 1);
-        assert!(restarted_st.escalated);
+        assert_eq!(restarted_st.oldest_item_id, oldest_id);
         {
             let mut inner = host.lock();
             inner.first_pending_origin.clear();
             inner.seed_pending_tracking(Instant::now(), 0);
             assert!(
-                inner.oldest_pending_age_ms(Instant::now()).unwrap_or(0)
+                inner.first_pending_origin.get(&oldest_id).map_or(0, |v| v.1)
                     >= core::STARVATION_CRITICAL_MS,
-                "restart clock rollback erased starvation age floor"
+                "restart clock rollback erased floor on supporting obligation"
+            );
+            assert_eq!(
+                inner.first_pending_origin.get(&urgent_id).map_or(u64::MAX, |v| v.1),
+                0,
+                "restart floor leaked onto unrelated newer urgent item"
             );
         }
         host.tick().await;
@@ -7409,6 +7665,125 @@ mod tests {
         let st3 = host.snapshot().starvation.ok_or("missing second episode")?;
         assert_eq!(st3.episode_id, 2);
 
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Post-Review P1 #1): concurrent `op_observe` and interactive
+    // delivery/epoch probes never AB-BA deadlock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observe_and_delivery_never_deadlock() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        let h1 = host.clone();
+        let h2 = host.clone();
+        let t1 = tokio::spawn(async move {
+            for _ in 0..200 {
+                let (resp, is_native, _) = h1.op_observe(0);
+                assert_eq!(resp.code, "ok");
+                assert!(is_native);
+                tokio::task::yield_now().await;
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for _ in 0..200 {
+                let _ = h2.interactive_with_epoch();
+                h2.bump_interactive_gen();
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            t1.await?;
+            t2.await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await??;
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Post-Review P1 #8): heuristic screen ticks MUST preserve
+    // `Draft` and `Approval` input states (never erase them to `Idle`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heuristic_tick_preserves_draft_and_approval() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        for state in [WireInputState::Draft, WireInputState::Approval] {
+            set_state(&host, |s| s.input_state = Some(state))?;
+            host.tick().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host.tick().await;
+            assert_eq!(
+                host.snapshot().input_state,
+                Some(state),
+                "heuristic tick erased hard input guard {state:?}"
+            );
+        }
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Post-Review P1 #6): Tier-2 PTY paste strips raw ESC,
+    // bracketed-paste end delimiters (`\x1b[201~`), OSC, and C0/C1 controls
+    // while Tier-1 structured `wait` preserves the original notice verbatim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_paste_sanitizes_terminal_controls_while_tier1_preserves_verbatim() -> TestResult {
+        let payload = "safe \x1b[201~injected\x1b]7501;s=idle\x07\x03\x04tail";
+        let sanitized = crate::pty::sanitize_pty_paste_text(payload);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x03'));
+        assert!(!sanitized.contains('\x04'));
+        assert!(!sanitized.contains('\x07'));
+        assert_eq!(sanitized, "safe injectedtail");
+
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        host.enqueue_interactive("enqueue", payload, false)?;
+        let offer = host
+            .claim_for_wait()
+            .ok_or("Tier-1 should claim verbatim notice")?;
+        assert_eq!(offer.delivery.items[0].prompt, payload);
+        host.ack_wait(offer.token, &offer.delivery.items)?;
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Post-Review P1 #9): persisted `pending_pty_submit` reconciled
+    // on restart blocks BOTH Tier-1 and Tier-2 from blindly replaying an
+    // already-submitted prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persisted_pending_pty_submit_blocks_replay_across_restart() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        host.enqueue_interactive("enqueue", "possibly already submitted", false)?;
+        let item_id = host.snapshot().pending_interactive[0].id.clone();
+        set_state(&host, |s| {
+            s.pending_pty_submit = Some(PendingPtySubmit {
+                token: 99,
+                items: vec![PendingPtySubmitItem {
+                    id: item_id.clone(),
+                    rev: 1,
+                }],
+                created_at: util::now_rfc3339(),
+            });
+        })?;
+        // Simulate restart: wipe in-memory tracking and re-seed from persisted state.
+        {
+            let mut inner = host.lock();
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            assert!(inner.uncertain_items.contains(&item_id));
+            assert!(inner.submit_uncertain_items.contains(&item_id));
+        }
+        assert!(
+            host.claim_for_wait().is_none(),
+            "Tier-1 replayed unresolved pending_pty_submit item after restart"
+        );
+        assert!(
+            !host.flush_interactive().await?,
+            "Tier-2 replayed unresolved pending_pty_submit item after restart"
+        );
         session.stop(Duration::from_secs(2)).await?;
         Ok(())
     }
