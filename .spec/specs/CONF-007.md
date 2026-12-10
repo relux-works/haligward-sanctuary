@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-007 type=conformance state=accepted rev_no=2 rev_id=rev_coj2g63z36hx7jkq6fabocdeze -->
+<!-- axiloom-spec-sync: key=CONF-007 type=conformance state=accepted rev_no=3 rev_id=rev_wxnkpxi43ypimacb344g7ujnwm -->
 
-> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_coj2g63z36hx7jkq6fabocdeze`)
+> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_wxnkpxi43ypimacb344g7ujnwm`)
 > **Grounded On:** [SPEC-011](./SPEC-011.md)
 
 # CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)

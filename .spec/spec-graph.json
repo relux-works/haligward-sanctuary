@@ -1,6 +1,11 @@
 {
-  "board_seq": 629,
+  "board_seq": 679,
   "edges": [
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "FSPEC-001"
+    },
     {
       "kind": "supports",
       "source": "AXIOM-001",
@@ -45,6 +50,16 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-012"
+    },
+    {
+      "kind": "supports",
+      "source": "FSPEC-001",
+      "target": "PROOF-001"
+    },
+    {
+      "kind": "supports",
+      "source": "FSPEC-001",
+      "target": "SPEC-011"
     },
     {
       "kind": "supports",
@@ -259,15 +274,15 @@
       "type": "spec"
     },
     {
-      "depth": 1,
+      "depth": 2,
       "entity_id": "ent_e3lvv3o6vfq5bhbsv347j56xmu",
       "file": "specs/SPEC-011.md",
       "key": "SPEC-011",
-      "rev_id": "rev_nfz4lazlwgzltaxsw3gnoyw3bi",
-      "rev_no": 2,
+      "rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop",
+      "title": "SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Delivery-Liveness Safety",
       "type": "spec"
     },
     {
@@ -367,12 +382,12 @@
       "type": "conformance"
     },
     {
-      "depth": 2,
+      "depth": 3,
       "entity_id": "ent_ygman4mmes3e36h3jarqo4uoti",
       "file": "specs/CONF-007.md",
       "key": "CONF-007",
-      "rev_id": "rev_coj2g63z36hx7jkq6fabocdeze",
-      "rev_no": 2,
+      "rev_id": "rev_wxnkpxi43ypimacb344g7ujnwm",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
@@ -389,6 +404,30 @@
       "support_state": "supported",
       "title": "CONF-008: Bidirectional OSC 7501 Program Status Protocol Conformance Vector Suite (SPEC-012)",
       "type": "conformance"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_2m2gbshtvys4yqhc2cuuqi44na",
+      "file": "specs/FSPEC-001.md",
+      "key": "FSPEC-001",
+      "rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "rev_no": 2,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "FSPEC-001: Formally Verified Sanctuary Pure Protocol Core (crates/sanctuary-core)",
+      "type": "fspec"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_jg63k3k345yfphv4g4k5hq33a4",
+      "file": "specs/PROOF-001.md",
+      "key": "PROOF-001",
+      "rev_id": "rev_j7dozregaqc3tr2n2i7wenpg64",
+      "rev_no": 2,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "PROOF-001: Lean 4.36.0 Formal Proof Suite for sanctuary-core (FSPEC-001)",
+      "type": "proof"
     }
   ],
   "project_id": "proj_pg3qxlk52nvedglyx4mlqix3di",
@@ -397,15 +436,17 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 21
+      "accepted": 23
     },
     "by_type": {
       "axiom": 1,
       "conformance": 8,
+      "fspec": 1,
+      "proof": 1,
       "registry": 1,
       "spec": 11
     },
-    "support_edges": 27,
-    "total_nodes": 21
+    "support_edges": 30,
+    "total_nodes": 23
   }
 }
