@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Tracked-only offloaded release builder for `Makefile` (`make RUST_TEST_REMOTE=<alias> build`).
+# Never syncs raw worktrees or untracked secrets; uses `git ls-files -z` into a
+# private 0700 temp directory on the bound build host.
+
+REMOTE=""
+OUT_BIN="bin/haligward-sanctuary"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --remote)
+      REMOTE="${2:-}"
+      shift 2
+      ;;
+    --out)
+      OUT_BIN="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "usage: $0 --remote <build-host-alias> [--out bin/haligward-sanctuary]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$REMOTE" ]; then
+  echo "ERROR: --remote <build-host-alias> is required" >&2
+  exit 2
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+COMMON="$(cd "$ROOT" && git rev-parse --path-format=absolute --git-common-dir)"
+BASE="$(basename "$COMMON")"
+if [ "$BASE" = ".git" ]; then
+  REPO="$(basename "$(dirname "$COMMON")")"
+else
+  REPO="${BASE%.git}"
+fi
+
+TMP_LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/sanctuary-remote-build.XXXXXX")"
+chmod 0700 "$TMP_LOCAL"
+REMOTE_PARENT=""
+cleanup() {
+  rm -rf -- "$TMP_LOCAL"
+  if [ -n "$REMOTE_PARENT" ]; then
+    ssh "$REMOTE" "rm -rf -- '$REMOTE_PARENT'" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
+FILE_LIST="$TMP_LOCAL/files.lst"
+git -C "$ROOT" ls-files -z --cached > "$FILE_LIST"
+
+REMOTE_PARENT="$(ssh "$REMOTE" 'd=$(mktemp -d /tmp/sanctuary-build.XXXXXX) && chmod 0700 "$d" && printf "%s" "$d"')"
+case "$REMOTE_PARENT" in
+  /tmp/sanctuary-build.*|/private/tmp/sanctuary-build.*) ;;
+  *)
+    echo "ERROR: unexpected remote staging directory: $REMOTE_PARENT" >&2
+    exit 1
+    ;;
+esac
+
+REMOTE_STAGE="$REMOTE_PARENT/$REPO"
+ssh "$REMOTE" "mkdir -p '$REMOTE_STAGE'"
+rsync -az --from0 --files-from="$FILE_LIST" "$ROOT/" "$REMOTE:$REMOTE_STAGE/"
+
+ssh "$REMOTE" "export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin\" CARGO_TARGET_DIR=\"\$HOME/.cache/rust-test/target/$REPO\"; cd '$REMOTE_STAGE' && cargo build --release --bin haligward-sanctuary"
+
+mkdir -p "$(dirname "$OUT_BIN")"
+TMP_OUT="${OUT_BIN}.tmp.$$"
+scp -q "$REMOTE:.cache/rust-test/target/$REPO/release/haligward-sanctuary" "$TMP_OUT"
+chmod 0755 "$TMP_OUT"
+mv -f "$TMP_OUT" "$OUT_BIN"
+echo "BUILT_REMOTE_BINARY=$OUT_BIN"

@@ -999,16 +999,18 @@ impl NativeSession {
     /// Phase 1 of Tier-2 bracketed paste: enforces a terminal-safe text policy
     /// (stripping ESC/CSI/OSC/C0/C1 controls and embedded paste delimiters)
     /// before writing the bracketed payload and awaiting writer confirmation.
+    /// Returns [`PasteOutcome::EmptySanitizedPayload`] if sanitization leaves
+    /// no terminal-safe text (callers MUST NOT send bare Enter or drop the item).
     pub(crate) async fn paste_text(
         &self,
         text: &str,
         expected_epoch: Option<u64>,
         timeout: Duration,
-    ) -> Result<Duration, TransportError> {
+    ) -> Result<PasteOutcome, TransportError> {
         let sanitized = sanitize_pty_paste_text(text);
         let trimmed = sanitized.trim_end_matches('\n');
         if trimmed.is_empty() {
-            return Ok(Duration::ZERO);
+            return Ok(PasteOutcome::EmptySanitizedPayload);
         }
         let mut data = b"\x1b[200~".to_vec();
         data.extend_from_slice(trimmed.as_bytes());
@@ -1016,7 +1018,9 @@ impl NativeSession {
         self.write_input_confirmed(&data, expected_epoch, timeout)
             .await?;
         let settle = (150 + trimmed.len() as u64 / 40).min(450);
-        Ok(Duration::from_millis(settle))
+        Ok(PasteOutcome::Pasted {
+            settle: Duration::from_millis(settle),
+        })
     }
 
     /// Phase 2 of Tier-2 paste: submits the carriage return with writer
@@ -1027,6 +1031,23 @@ impl NativeSession {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         self.write_input_confirmed(b"\r", expected_epoch, timeout)
+            .await
+    }
+
+    /// Sends keystroke tokens with writer-thread completion confirmation
+    /// (used by `ClaimKind::Preempt` so the claim is held until `<Esc>` is
+    /// actually written or cancelled under `write_gate`).
+    pub(crate) async fn send_keys_confirmed(
+        &self,
+        payload: &str,
+        expected_epoch: u64,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let data = translate_keys(payload);
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.write_input_confirmed(&data, Some(expected_epoch), timeout)
             .await
     }
 
@@ -1177,12 +1198,21 @@ fn collect_targets_from_parts(
     Ok(targets)
 }
 
+/// Explicit outcome of Phase 1 terminal-safe PTY/tmux paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasteOutcome {
+    Pasted { settle: Duration },
+    EmptySanitizedPayload,
+}
+
 /// Enforces a terminal-safe text policy at the Tier-2 PTY paste boundary:
 /// strips raw ESC (`0x1b`), CSI/OSC/DCS escape sequences (including embedded
 /// bracketed-paste end delimiters `\x1b[201~`), and C0/C1/DEL control chars so
 /// untrusted notice bytes can never break out of bracketed paste or inject
-/// terminal control actions before the Enter guard runs. Original queued
-/// notices remain untouched for structured Tier-1 `wait`/`drain` delivery.
+/// terminal control actions before the Enter guard runs. Operates strictly on
+/// UTF-8 character boundaries so valid multibyte UTF-8 text (e.g. Cyrillic or
+/// emoji immediately after ESC) can never panic. Original queued notices remain
+/// untouched for structured Tier-1 `wait`/`drain` delivery.
 pub(crate) fn sanitize_pty_paste_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -1218,10 +1248,16 @@ pub(crate) fn sanitize_pty_paste_text(text: &str) -> String {
                             i += 1;
                         }
                     }
-                    _ => {
+                    b if (0x20..=0x7e).contains(&b) => {
+                        // Standard 2-byte ASCII escape sequence (e.g. ESC 7, ESC =, ESC c).
+                        // Never consume a non-ASCII UTF-8 lead byte (>= 0x80).
                         i += 1;
                     }
+                    _ => {}
                 }
+            }
+            while i < bytes.len() && !text.is_char_boundary(i) {
+                i += 1;
             }
             continue;
         }

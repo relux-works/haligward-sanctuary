@@ -151,11 +151,15 @@ pub struct State {
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
     pub ingress: GoSlice<IngressStatus>,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub item_rev_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub starvation_episode_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starvation: Option<QueueStarvationFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_pty_submit: Option<PendingPtySubmit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_pty_submits: Vec<PendingPtySubmit>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -243,6 +247,8 @@ pub struct InteractiveQueueItem {
     pub interrupt: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub first_pending_at: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +270,10 @@ pub struct QueueStarvationFinding {
     pub escalation_status: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub escalation_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub escalation_notice_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub escalation_payload: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_escalation_error: String,
 }
@@ -273,6 +283,10 @@ pub struct QueueStarvationFinding {
 pub struct PendingPtySubmitItem {
     pub id: String,
     pub rev: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt_digest: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

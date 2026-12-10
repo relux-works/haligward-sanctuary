@@ -1047,26 +1047,148 @@ fn cli_wait_drains_large_queue_and_near_max_notice_without_frame_overflow()
     Ok(())
 }
 
-// Executable conformance gate for `HS-RSHELL-010`: verifies staged release
-// artifact architecture, ad-hoc codesigning validity (on macOS), deterministic
-// SHA-256 digest computation, and isolation from the live destination binary.
+// Executable conformance gate for `HS-RSHELL-010`: inspects an actual staged
+// release artifact (NEVER self-signing inside the test!) — either supplied via
+// `SANCTUARY_STAGED_BIN` or produced by the repository's `scripts/stage-release.sh`
+// staging entrypoint from a real `--release` build — verifying its existing
+// `codesign` signature, `aarch64` Mach-O architecture, recorded `.sha256`
+// digest match, live execution, tamper detection, and live-path isolation.
 #[test]
 fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
 
-    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_haligward-sanctuary"));
-    assert!(bin.is_file(), "compiled haligward-sanctuary binary missing");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let repo_root = if manifest.join("scripts/stage-release.sh").is_file() {
+        manifest
+    } else {
+        manifest
+            .parent()
+            .and_then(|p| p.parent())
+            .ok_or("cannot resolve repo root from CARGO_MANIFEST_DIR")?
+            .to_path_buf()
+    };
+    let stage_script = repo_root.join("scripts/stage-release.sh");
+    assert!(
+        stage_script.is_file(),
+        "release staging script missing: {}",
+        stage_script.display()
+    );
 
-    // Stage into an isolated /tmp directory without touching any live ~/.local/bin path.
     let stage_dir = tempfile::Builder::new()
         .prefix("sanctuary-stage-010-")
         .tempdir_in("/tmp")?;
-    let staged = stage_dir.path().join("haligward-sanctuary.staged");
     let live_sentinel = stage_dir.path().join("haligward-sanctuary");
     std::fs::write(&live_sentinel, b"live-binary-sentinel-untouched")?;
-    std::fs::copy(bin, &staged)?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+
+    let (staged, receipt_path, expected_override) = if let Some(env_bin) =
+        std::env::var_os("SANCTUARY_STAGED_BIN").filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(env_bin);
+        let receipt = PathBuf::from(format!("{}.sha256", p.display()));
+        let exp = std::env::var("SANCTUARY_STAGED_SHA256")
+            .ok()
+            .filter(|s| !s.is_empty());
+        (p, receipt, exp)
+    } else {
+        // Build (or reuse warm) real release binary via Cargo and invoke the
+        // production staging script `scripts/stage-release.sh` (test itself
+        // NEVER signs anything).
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_root.join("target"));
+        let release_bin = target_dir.join("release/haligward-sanctuary");
+        if !release_bin.is_file() {
+            let build = Command::new("cargo")
+                .args(["build", "--release", "--bin", "haligward-sanctuary"])
+                .current_dir(&repo_root)
+                .output()?;
+            assert!(
+                build.status.success(),
+                "release build failed: {}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+        }
+        assert!(
+            release_bin.is_file(),
+            "release binary missing at {}",
+            release_bin.display()
+        );
+
+        // Negative control 1: staging script MUST fail closed if asked to overwrite
+        // the live destination path.
+        let collide = Command::new(&stage_script)
+            .arg("--release-bin")
+            .arg(&release_bin)
+            .arg("--out")
+            .arg(&live_sentinel)
+            .arg("--live-bin")
+            .arg(&live_sentinel)
+            .output()?;
+        assert!(
+            !collide.status.success(),
+            "stage-release.sh must fail closed when targeting the live binary path"
+        );
+        assert_eq!(
+            std::fs::read(&live_sentinel)?,
+            b"live-binary-sentinel-untouched",
+            "failed staging mutated live sentinel"
+        );
+
+        let staged_out = stage_dir.path().join("haligward-sanctuary.staged");
+        let stage = Command::new(&stage_script)
+            .arg("--release-bin")
+            .arg(&release_bin)
+            .arg("--out")
+            .arg(&staged_out)
+            .arg("--live-bin")
+            .arg(&live_sentinel)
+            .output()?;
+        assert!(
+            stage.status.success(),
+            "stage-release.sh failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&stage.stdout),
+            String::from_utf8_lossy(&stage.stderr)
+        );
+        let receipt = PathBuf::from(format!("{}.sha256", staged_out.display()));
+        (staged_out, receipt, None)
+    };
+
+    assert!(staged.is_file(), "staged release artifact missing: {}", staged.display());
+    assert!(
+        receipt_path.is_file(),
+        "staged release .sha256 receipt missing: {}",
+        receipt_path.display()
+    );
+
+    // Verify destination is strictly distinct from live sentinel & `~/.local/bin/haligward-sanctuary`.
+    let staged_meta = std::fs::metadata(&staged)?;
+    let live_meta = std::fs::metadata(&live_sentinel)?;
+    assert_ne!(
+        (staged_meta.dev(), staged_meta.ino()),
+        (live_meta.dev(), live_meta.ino()),
+        "staged artifact shares inode with live sentinel"
+    );
+    if let Some(home) = std::env::var_os("HOME") {
+        let live_op = PathBuf::from(home).join(".local/bin/haligward-sanctuary");
+        assert_ne!(
+            std::fs::canonicalize(&staged)?,
+            live_op,
+            "staged artifact must not point at live ~/.local/bin/haligward-sanctuary"
+        );
+        if let Ok(op_meta) = std::fs::metadata(&live_op) {
+            assert_ne!(
+                (staged_meta.dev(), staged_meta.ino()),
+                (op_meta.dev(), op_meta.ino()),
+                "staged artifact shares inode with live operator binary"
+            );
+        }
+    }
 
     // Verify native 64-bit executable architecture via `file`.
     let file_out = Command::new("file").arg(&staged).output()?;
@@ -1082,40 +1204,205 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "expected arm64 Mach-O executable, got: {file_desc}"
     );
 
-    // On macOS, verify ad-hoc codesigning succeeds and passes `codesign --verify`.
+    // Verify EXISTING codesign signature on the staged artifact (never sign here!).
     #[cfg(target_os = "macos")]
     {
-        let sign = Command::new("codesign")
-            .args(["-s", "-", "--force"])
-            .arg(&staged)
-            .output()?;
-        assert!(
-            sign.status.success(),
-            "ad-hoc codesign failed: {}",
-            String::from_utf8_lossy(&sign.stderr)
-        );
         let verify = Command::new("codesign")
             .args(["--verify", "--verbose=2"])
             .arg(&staged)
             .output()?;
         assert!(
             verify.status.success(),
-            "codesign --verify failed: {}",
+            "existing codesign signature invalid on {}: {}",
+            staged.display(),
             String::from_utf8_lossy(&verify.stderr)
         );
     }
 
-    // Verify SHA-256 digest is deterministic and non-empty, and live sentinel is untouched.
+    // Verify computed SHA-256 equals recorded digest in `<staged>.sha256`
+    // (and `SANCTUARY_STAGED_SHA256` when supplied).
+    let receipt_text = std::fs::read_to_string(&receipt_path)?;
+    let recorded_digest = receipt_text
+        .split_whitespace()
+        .next()
+        .ok_or("empty .sha256 receipt")?;
+    assert_eq!(recorded_digest.len(), 64, "malformed receipt digest: {receipt_text}");
     let digest_out = Command::new("shasum").args(["-a", "256"]).arg(&staged).output()?;
     assert!(digest_out.status.success(), "shasum failed");
     let digest_line = String::from_utf8(digest_out.stdout)?;
-    let hex_digest = digest_line.split_whitespace().next().unwrap_or("");
-    assert_eq!(hex_digest.len(), 64, "invalid SHA-256 digest: {digest_line}");
-    assert!(hex_digest.chars().all(|c| c.is_ascii_hexdigit()));
+    let computed_digest = digest_line.split_whitespace().next().unwrap_or("");
+    assert_eq!(
+        computed_digest, recorded_digest,
+        "staged binary SHA-256 drifted from recorded receipt"
+    );
+    if let Some(exp) = expected_override {
+        assert_eq!(
+            computed_digest, exp,
+            "staged binary SHA-256 does not match SANCTUARY_STAGED_SHA256"
+        );
+    }
+
+    // Negative control 2: tampering a byte inside the code segment of a copy
+    // breaks BOTH digest match and macOS `codesign --verify`.
+    let tampered = stage_dir.path().join("haligward-sanctuary.tampered");
+    let mut bytes = std::fs::read(&staged)?;
+    let mid = bytes.len() / 3;
+    if let Some(slot) = bytes.get_mut(mid) {
+        *slot ^= 0xff;
+    }
+    std::fs::write(&tampered, &bytes)?;
+    let tampered_sha = Command::new("shasum").args(["-a", "256"]).arg(&tampered).output()?;
+    let tampered_hex = String::from_utf8(tampered_sha.stdout)?;
+    assert_ne!(
+        tampered_hex.split_whitespace().next().unwrap_or(""),
+        recorded_digest,
+        "tampered binary unexpectedly matched recorded digest"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let bad_sig = Command::new("codesign")
+            .args(["--verify", "--verbose=2"])
+            .arg(&tampered)
+            .output()?;
+        assert!(
+            !bad_sig.status.success(),
+            "tampered binary unexpectedly passed codesign --verify"
+        );
+    }
+
+    // Live execution smoke on the staged artifact itself (isolated env).
+    let help = Command::new(&staged).arg("--help").output()?;
+    assert!(
+        help.status.success(),
+        "staged release binary --help failed: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
     assert_eq!(
         std::fs::read(&live_sentinel)?,
         b"live-binary-sentinel-untouched",
-        "staging must never overwrite the live binary path"
+        "staging verification mutated live sentinel"
+    );
+    Ok(())
+}
+
+// Separate-daemon-process regression test (`server.rs` StreamTracker):
+// orderly `stop` of a real detached daemon process MUST flush the terminal
+// `"shutdown"` frame to an idle `wait --stream` child BEFORE daemon process
+// exit so the client exits cleanly (`exit 0`, zero `stream_disconnected`).
+#[test]
+fn separate_daemon_process_orderly_stop_flushes_wait_stream_shutdown()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("sanctuary-stream-stop-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("h");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&ws)?;
+    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let seat = "stream-stop-proc";
+
+    let start_out = Command::new(bin)
+        .env("HALIGWARD_SANCTUARY_HOME", &home)
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--workspace",
+            &ws.to_string_lossy(),
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--interactive-delivery",
+            "wait_only",
+            "--auto-supervisor-hook=false",
+            "--detach",
+            "--cmd",
+            "/bin/cat",
+        ])
+        .output()?;
+    assert!(
+        start_out.status.success(),
+        "detached daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let mut stream_child = Command::new(bin)
+        .env("HALIGWARD_SANCTUARY_HOME", &home)
+        .args([
+            "wait",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--stream",
+            "--timeout",
+            "15s",
+            "--format",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut reader = BufReader::new(
+        stream_child
+            .stdout
+            .take()
+            .ok_or("missing wait --stream stdout")?,
+    );
+    let mut armed = String::new();
+    reader.read_line(&mut armed)?;
+    let armed_v: Value = serde_json::from_str(&armed)?;
+    assert_eq!(armed_v["code"], "armed", "expected armed frame: {armed}");
+
+    // Stop the separate daemon process while the stream is completely idle.
+    let stop_out = Command::new(bin)
+        .env("HALIGWARD_SANCTUARY_HOME", &home)
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output()?;
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(st) = stream_child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = stream_child.kill();
+            return Err("wait --stream did not exit after orderly daemon stop".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stderr = String::new();
+    if let Some(mut err) = stream_child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "wait --stream exited non-zero after orderly daemon stop: status={status} stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("stream_disconnected"),
+        "orderly daemon stop misclassified as disconnect: {stderr}"
     );
     Ok(())
 }

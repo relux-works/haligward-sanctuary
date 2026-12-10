@@ -10,6 +10,7 @@
   "aeneas_namespace": "sanctuary_core",
   "proofs_module": "SanctuaryCore.Proofs",
   "check_axioms_module": "SanctuaryCore.CheckAxioms",
+  "rule_id_regex": "^(?:\\| |- )`((?:HS-FCORE|HS-RSHELL)-\\d{3})`(?: \\|| \\(`decided`\\):)",
   "strict_fspec": true,
   "strict_shell_seam": true,
   "fspecs": [

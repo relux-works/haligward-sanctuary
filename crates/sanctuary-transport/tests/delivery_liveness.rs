@@ -302,11 +302,14 @@ async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
     assert_eq!(rpc(&host_sec.cfg, "release").await?.code, "security_stopped");
     stop(host_sec).await?;
 
-    // Live Host locked-access seam: boot a `Locked` host and confirm persisted
-    // access_mode matches `AccessMode::Locked` and cannot widen via core or host.
+    // Live Host locked-access seam: boot a `Locked` host, stop it, then
+    // restart from the persisted locked state requesting wider modes (`Local`
+    // and `Remote`) — the live host MUST refuse with `access_locked` matching
+    // `core::apply_guard_command` AND retain `access_mode == "locked"` on disk.
     let home_lock = tmp_home()?;
     let mut lock_cfg = cfg(home_lock.path(), "seam-locked")?;
     lock_cfg.access_mode = WireAccessMode::Locked;
+    let state_file = lock_cfg.state_dir.join("state.json");
     let host_lock = start(lock_cfg).await?;
     let lock_model = SessionGuardState {
         fence: Fence::Open,
@@ -320,14 +323,35 @@ async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
     let lock_status = status(&host_lock.cfg).await?;
     assert_eq!(lock_status.code, "ok");
     check_eq(&lock_status.state, lock_model, "live-locked-access");
-    assert!(
-        core::apply_guard_command(
-            lock_model,
-            GuardCommand::SetAccessMode(AccessMode::Local, AccessMode::Remote)
-        )
-        .is_err()
-    );
     stop(host_lock).await?;
+
+    for wider in [WireAccessMode::Local, WireAccessMode::Remote] {
+        assert!(
+            core::apply_guard_command(
+                lock_model,
+                GuardCommand::SetAccessMode(wider.into(), AccessMode::Remote)
+            )
+            .is_err()
+        );
+        let mut widen_cfg = cfg(home_lock.path(), "seam-locked")?;
+        widen_cfg.access_mode = wider;
+        let err = match sanctuary_transport::run_host(widen_cfg).await {
+            Ok(()) => return Err(format!("live host allowed widening Locked -> {wider:?}").into()),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.code(),
+            "locked_access_immutable",
+            "expected locked_access_immutable refusal when widening Locked -> {wider:?}, got {err}"
+        );
+        let persisted: sanctuary_wire::State =
+            serde_json::from_slice(&std::fs::read(&state_file)?)?;
+        assert_eq!(
+            persisted.access_mode,
+            Some(WireAccessMode::Locked),
+            "on-disk state.json lost Locked mode after rejected widening"
+        );
+    }
     Ok(())
 }
 

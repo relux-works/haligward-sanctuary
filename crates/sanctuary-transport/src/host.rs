@@ -9,7 +9,7 @@
 use crate::{
     ControlClient, HostConfig, TransportError,
     ipc,
-    pty::{NativeSession, StartSpec},
+    pty::{NativeSession, PasteOutcome, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
     seat_files::{quarantine_runtime, unquarantine_runtime},
     startup_attachments::{self, LogStamp},
@@ -524,14 +524,27 @@ impl Inner {
             .map(|b| b.rule_id.as_str())
     }
 
+    fn bump_native_input_epoch_locked(&self) {
+        if let Some(Interactive::Native(session)) = self.interactive.as_ref() {
+            session.bump_input_epoch();
+        }
+    }
+
     fn revoke_pty_claim(&mut self) {
         if let Some(claim) = self.active_claim.as_mut()
             && claim.kind == ClaimKind::Pty
         {
             claim.revoked = true;
-            if let Some(Interactive::Native(session)) = self.interactive.as_ref() {
-                session.bump_input_epoch();
-            }
+            self.bump_native_input_epoch_locked();
+        }
+    }
+
+    fn revoke_all_claims(&mut self) {
+        if let Some(claim) = self.active_claim.as_mut()
+            && matches!(claim.kind, ClaimKind::Pty | ClaimKind::Preempt)
+        {
+            claim.revoked = true;
+            self.bump_native_input_epoch_locked();
         }
     }
 
@@ -545,48 +558,69 @@ impl Inner {
         self.claim_token_next
     }
 
-    /// Seeds monotonic age tracking and item revisions for persisted pending
-    /// items loaded across a host restart. Invalid or missing legacy timestamps
-    /// recover safely at `0 ms` elapsed from startup rather than panicking.
+    /// Seeds monotonic age tracking and restart-stable item revisions for
+    /// persisted pending items loaded across a host restart. Legacy starvation
+    /// findings without an identifiable `oldest_item_id` never transfer their
+    /// age floor onto unrelated surviving items (recovering instead from each
+    /// item's own timestamp).
     fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) {
+        self.item_rev_next = self.item_rev_next.max(self.state.item_rev_seq);
         let floor = self
             .state
             .starvation
             .as_ref()
+            .filter(|f| !f.oldest_item_id.is_empty() && f.oldest_age_ms > 0)
             .map(|f| (f.oldest_item_id.clone(), f.oldest_age_ms));
-        let items: Vec<(String, String, String)> = self
+        let items: Vec<(String, u64, String, String)> = self
             .state
             .pending_interactive
             .iter()
-            .map(|i| (i.id.clone(), i.first_pending_at.clone(), i.created_at.clone()))
+            .map(|i| {
+                (
+                    i.id.clone(),
+                    i.rev,
+                    i.first_pending_at.clone(),
+                    i.created_at.clone(),
+                )
+            })
             .collect();
-        let single_item = items.len() == 1;
-        for (id, first_at, created_at) in items {
-            let rev = self.next_item_rev();
+        for (id, persisted_rev, first_at, created_at) in items {
+            let rev = if persisted_rev > 0 {
+                self.item_rev_next = self.item_rev_next.max(persisted_rev);
+                persisted_rev
+            } else {
+                self.next_item_rev()
+            };
             self.item_revs.insert(id.clone(), rev);
             let mut prior_ms = util::ms_from_rfc3339(&first_at)
                 .or_else(|| util::ms_from_rfc3339(&created_at))
                 .map_or(0, |ts| now_wall_ms.saturating_sub(ts));
             if let Some((ref target_id, floor_ms)) = floor
-                && floor_ms > 0
-                && (target_id == &id || (target_id.is_empty() && single_item))
+                && target_id == &id
             {
                 prior_ms = prior_ms.max(floor_ms);
             }
             self.first_pending_origin.insert(id, (now_mono, prior_ms));
         }
-        // Reconcile any persisted in-flight PTY Enter submission across crash/restart:
-        // surviving items from an unresolved submission MUST NOT be blindly replayed
-        // by either Tier-1 or Tier-2 until explicitly reconciled.
-        if let Some(pending) = self.state.pending_pty_submit.as_ref() {
-            let live: HashSet<&str> = self
-                .state
-                .pending_interactive
-                .iter()
-                .map(|i| i.id.as_str())
-                .collect();
+        // Reconcile every persisted in-flight PTY Enter submission across
+        // crash/restart: match strictly on restart-stable identity (`id`,
+        // persisted `rev`, `created_at`, `prompt_digest`) so earlier ambiguous
+        // items remain protected while newly replaced items are never poisoned.
+        let mut unresolved = Vec::new();
+        if let Some(legacy) = self.state.pending_pty_submit.as_ref() {
+            unresolved.push(legacy);
+        }
+        for sub in &self.state.pending_pty_submits {
+            unresolved.push(sub);
+        }
+        for pending in unresolved {
             for item in &pending.items {
-                if live.contains(item.id.as_str()) {
+                if self
+                    .state
+                    .pending_interactive
+                    .iter()
+                    .any(|live| pending_submit_item_matches(item, live))
+                {
                     self.uncertain_items.insert(item.id.clone());
                     self.submit_uncertain_items.insert(item.id.clone());
                 }
@@ -814,6 +848,54 @@ fn compact_applied_to_fit(state: &mut State) -> bool {
 
 fn fits_admission_budget(state: &State) -> bool {
     serialized_state_len(state).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
+}
+
+fn item_content_digest(item: &InteractiveQueueItem) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(item.source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(item.prompt.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn pending_submit_item_matches(sub: &PendingPtySubmitItem, live: &InteractiveQueueItem) -> bool {
+    if sub.id != live.id {
+        return false;
+    }
+    if sub.rev > 0 && live.rev > 0 && sub.rev != live.rev {
+        return false;
+    }
+    if !sub.prompt_digest.is_empty() && sub.prompt_digest != item_content_digest(live) {
+        return false;
+    }
+    if !sub.created_at.is_empty() && sub.created_at != live.created_at {
+        return false;
+    }
+    true
+}
+
+fn prune_stale_pending_submits(s: &mut State) {
+    if let Some(legacy) = s.pending_pty_submit.take()
+        && !s.pending_pty_submits.iter().any(|p| p.token == legacy.token && p.items == legacy.items)
+    {
+        s.pending_pty_submits.push(legacy);
+    }
+    let live = s.pending_interactive.as_slice();
+    s.pending_pty_submits.retain(|sub| {
+        sub.items
+            .iter()
+            .any(|item| live.iter().any(|q| pending_submit_item_matches(item, q)))
+    });
+}
+
+fn starvation_notice_id(execution: &str, episode_id: u64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(execution.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(episode_id.to_le_bytes());
+    let digest = hasher.finalize();
+    format!("qstarv-{}-ep{episode_id}", hex::encode(&digest[..8]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1305,7 +1387,6 @@ impl Host {
         f: impl FnOnce(&mut Inner, &mut State) -> Result<T, TransportError>,
         publish: impl FnOnce(&mut Inner, &T),
     ) -> Result<T, TransportError> {
-        let mut guard_closed = false;
         let out = {
             let mut inner = self.lock();
             if inner.poisoned {
@@ -1333,13 +1414,17 @@ impl Host {
                         {
                             inner.safety_seen_busy_since_quarantine = true;
                         }
-                        if next.frozen
+                        let hard_closed = next.frozen
                             || next.security_stopped
                             || next.stop_requested
-                            || next.fence != Some(WireFence::Open)
-                        {
+                            || next.fence != Some(WireFence::Open);
+                        let delivery_closed = core::admit_delivery(guard_of(&next)).is_err();
+                        if hard_closed {
+                            inner.revoke_all_claims();
+                            inner.bump_native_input_epoch_locked();
+                        } else if delivery_closed {
                             inner.revoke_pty_claim();
-                            guard_closed = true;
+                            inner.bump_native_input_epoch_locked();
                         }
                         inner.state = next;
                     }
@@ -1366,9 +1451,6 @@ impl Host {
             publish(&mut inner, &out);
             out
         };
-        if guard_closed {
-            self.bump_native_input_epoch();
-        }
         Ok(out)
     }
 
@@ -2504,26 +2586,26 @@ impl Host {
             urgent: urgent || interrupt,
             interrupt,
             first_pending_at: now_rfc3339,
+            rev: 0,
         };
-        let mut revoked_pty = false;
+        let mut revoked_claim = false;
         let mut preempt_reservation: Option<(u64, Interactive, Option<u64>)> = None;
         self.commit_admission_then(
-            |_, s| {
-                let q = s.pending_interactive.make_mut();
+            |inner, s| {
                 let is_reminder = source.starts_with("reminder:");
                 let is_ingress = source.starts_with("ingress:");
-                let existing = q.iter().position(|e| {
+                let existing = s.pending_interactive.iter().position(|e| {
                     e.id == item.id
                         || (is_reminder && e.source == source)
                         || (e.prompt == prompt && (!is_ingress || e.source == source))
                 });
                 let mut item = item;
-                let mut normal_index = q.len();
+                let mut normal_index = s.pending_interactive.len();
                 let mut prior_id: Option<String> = None;
                 let mut deduped_same_item = false;
                 let mut exact_noop = false;
                 if let Some(idx) = existing {
-                    let prior = q.remove(idx);
+                    let prior = s.pending_interactive.make_mut().remove(idx);
                     normal_index = idx;
                     prior_id = Some(prior.id.clone());
                     let preserved_first = if !prior.first_pending_at.is_empty() {
@@ -2553,7 +2635,20 @@ impl Host {
                         };
                     }
                 }
+                let final_rev = if exact_noop && item.rev > 0 {
+                    item.rev
+                } else {
+                    let next = s
+                        .item_rev_seq
+                        .max(inner.item_rev_next)
+                        .wrapping_add(1)
+                        .max(1);
+                    s.item_rev_seq = next;
+                    item.rev = next;
+                    next
+                };
                 let final_id = item.id.clone();
+                let q = s.pending_interactive.make_mut();
                 let index = if item.urgent {
                     q.iter().take_while(|e| e.urgent).count()
                 } else {
@@ -2564,27 +2659,27 @@ impl Host {
                 if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                     return Err(coded("queue_capacity_exceeded"));
                 }
-                Ok((prior_id, final_id, deduped_same_item, exact_noop))
+                prune_stale_pending_submits(s);
+                Ok((prior_id, final_id, final_rev, deduped_same_item, exact_noop))
             },
-            |inner, (prior_id, final_id, deduped_same_item, exact_noop)| {
-                let final_rev = if *exact_noop && inner.item_revs.contains_key(final_id) {
-                    inner.item_revs.get(final_id).copied().unwrap_or(0)
-                } else {
-                    let rev = inner.next_item_rev();
-                    inner.item_revs.insert(final_id.clone(), rev);
-                    // Revoke any active PTY claim covering a replaced item so
-                    // superseded text is never submitted under a stale Enter.
+            |inner, (prior_id, final_id, final_rev, deduped_same_item, exact_noop)| {
+                let final_rev = *final_rev;
+                inner.item_rev_next = inner.item_rev_next.max(final_rev);
+                if !*exact_noop || !inner.item_revs.contains_key(final_id) {
+                    inner.item_revs.insert(final_id.clone(), final_rev);
+                    // Revoke any active PTY OR Preempt claim covering a replaced
+                    // item so superseded text/Esc is never dispatched against a
+                    // stale revision.
                     if let Some(claim) = inner.active_claim.as_ref()
-                        && claim.kind == ClaimKind::Pty
+                        && matches!(claim.kind, ClaimKind::Pty | ClaimKind::Preempt)
                         && claim.items.iter().any(|(id, _)| {
                             id == final_id || prior_id.as_deref() == Some(id.as_str())
                         })
                     {
-                        inner.revoke_pty_claim();
-                        revoked_pty = true;
+                        inner.revoke_all_claims();
+                        revoked_claim = true;
                     }
-                    rev
-                };
+                }
                 let preserved_origin = prior_id
                     .as_deref()
                     .and_then(|pid| inner.first_pending_origin.remove(pid))
@@ -2630,7 +2725,7 @@ impl Host {
                 }
             },
         )?;
-        if revoked_pty {
+        if revoked_claim {
             self.bump_native_input_epoch();
         }
         if preempt_reservation.is_none() {
@@ -2666,6 +2761,7 @@ impl Host {
             urgent: false,
             interrupt: false,
             first_pending_at: now_rfc3339,
+            rev: 0,
         };
         self.commit_admission_then(
             |inner, s| {
@@ -2675,6 +2771,14 @@ impl Host {
                 let q = s.pending_interactive.make_mut();
                 q.retain(|e| e.source != source);
                 let binding = if !q.iter().any(|e| e.prompt == item.prompt) {
+                    let rev = s
+                        .item_rev_seq
+                        .max(inner.item_rev_next)
+                        .wrapping_add(1)
+                        .max(1);
+                    s.item_rev_seq = rev;
+                    let mut item = item.clone();
+                    item.rev = rev;
                     q.push(item.clone());
                     let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
                     if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
@@ -2682,6 +2786,7 @@ impl Host {
                     }
                     Some((
                         item.id.clone(),
+                        rev,
                         UnstuckBinding {
                             rule_id: rule_id.to_owned(),
                             workload_epoch: counters.workload_epoch,
@@ -2691,12 +2796,13 @@ impl Host {
                 } else {
                     None
                 };
+                prune_stale_pending_submits(s);
                 Ok(binding)
             },
             |inner, binding| {
-                if let Some((id, binding)) = binding {
-                    let rev = inner.next_item_rev();
-                    inner.item_revs.insert(id.clone(), rev);
+                if let Some((id, rev, binding)) = binding {
+                    inner.item_rev_next = inner.item_rev_next.max(*rev);
+                    inner.item_revs.insert(id.clone(), *rev);
                     inner.first_pending_origin.insert(id.clone(), (now_mono, 0));
                     inner.unstuck_bindings.insert(id.clone(), binding.clone());
                     if inner.burst_first_at.is_none() {
@@ -2947,6 +3053,7 @@ impl Host {
                     let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(0);
                     claimed.get(&i.id).copied() != Some(cur_rev)
                 });
+                prune_stale_pending_submits(s);
                 if s.pending_interactive.is_empty() {
                     s.starvation = None;
                 }
@@ -3128,35 +3235,18 @@ impl Host {
             self.drop_unbound_stale_unstuck_items(&items);
             return Ok(false);
         }
-        // For tmux, require BOTH a resolved immutable pane_id (never fall back
-        // to the mutable session name!) AND exclusive input ownership (hold
-        // automatic submission whenever a direct tmux client is attached).
-        let tmux_pane = match &interactive {
-            Interactive::Tmux(tmux) => {
-                if tmux.has_attached_client().await.unwrap_or(true) {
-                    return Ok(false);
-                }
-                let Ok(pane) = tmux.active_pane_id().await else {
-                    return Ok(false);
-                };
-                Some(pane)
-            }
-            Interactive::Native(_) => None,
+        // Tmux cannot mediate direct local `tmux attach` edits and `send-keys`
+        // submission under one revocable owner token, nor can `capture-pane`
+        // prove zero intervening output between snapshots. Hold automatic
+        // Tier-2 PTY submission fail-closed on tmux (Tier-1 `wait`/`drain`
+        // remains fully available; native PTY retains full automatic Tier-2).
+        let Interactive::Native(session) = &interactive else {
+            return Ok(false);
         };
-        let (screen, output_seq) = match (&interactive, tmux_pane.as_deref()) {
-            (Interactive::Native(session), _) => {
-                let (s, seq) = session.capture_screen_with_seq();
-                (s, Some(seq))
-            }
-            (Interactive::Tmux(tmux), Some(pane)) => match tmux.capture_pane(pane).await {
-                Ok(s) => (s, None),
-                Err(_) => return Ok(false),
-            },
-            (Interactive::Tmux(_), None) => return Ok(false),
-        };
+        let (screen, seq) = session.capture_screen_with_seq();
+        let output_seq = Some(seq);
         let (ready, reason) = unstuck::is_input_ready(&screen);
-        let screen_stable =
-            self.note_unstuck_screen(&screen, output_seq, tmux_pane.as_deref(), counters);
+        let screen_stable = self.note_unstuck_screen(&screen, output_seq, None, counters);
         {
             let mut inner = self.lock();
             if inner.unstuck_counters() == counters {
@@ -3283,31 +3373,57 @@ impl Host {
                     .iter()
                     .map(|i| (i.id.clone(), inner.item_revs.get(&i.id).copied().unwrap_or(0)))
                     .collect();
-                let workload_epoch = inner.workload_epoch;
-                let attach_input_seq = inner.attach_input_seq;
-                let program_status_seq = inner.program_status_seq;
-                let paste_epoch = match &interactive {
-                    Interactive::Native(s) => Some(s.current_input_epoch()),
-                    Interactive::Tmux(_) => None,
+                let pending_submit = PendingPtySubmit {
+                    token,
+                    items: eligible_items
+                        .iter()
+                        .map(|i| PendingPtySubmitItem {
+                            id: i.id.clone(),
+                            rev: inner
+                                .item_revs
+                                .get(&i.id)
+                                .copied()
+                                .unwrap_or(i.rev),
+                            created_at: i.created_at.clone(),
+                            prompt_digest: item_content_digest(i),
+                        })
+                        .collect(),
+                    created_at: util::now_rfc3339(),
                 };
-                inner.active_claim = Some(ActiveDeliveryClaim {
-                    token,
-                    kind: ClaimKind::Pty,
-                    items: claimed_revs.clone(),
-                    workload_epoch,
-                    attach_input_seq,
-                    program_status_seq,
-                    revoked: false,
-                });
-                Some((
-                    token,
-                    eligible_items,
-                    claimed_revs,
-                    workload_epoch,
-                    attach_input_seq,
-                    program_status_seq,
-                    paste_epoch,
-                ))
+                // Reserve marker persistence capacity BEFORE pasting any bytes
+                // into the PTY so a near-capacity store cannot accept Phase 1
+                // text and then fail Phase 2 `pending_pty_submits` commit.
+                let mut probe_state = inner.state.clone();
+                probe_state.pending_pty_submits.push(pending_submit.clone());
+                let _ = compact_applied_to_fit(&mut probe_state);
+                if !serialized_state_len(&probe_state).is_some_and(|n| n <= MAX_FRAME_BYTES) {
+                    inner.last_delivery_error = Some("state_capacity_exceeded".to_owned());
+                    None
+                } else {
+                    let workload_epoch = inner.workload_epoch;
+                    let attach_input_seq = inner.attach_input_seq;
+                    let program_status_seq = inner.program_status_seq;
+                    let paste_epoch = Some(session.current_input_epoch());
+                    inner.active_claim = Some(ActiveDeliveryClaim {
+                        token,
+                        kind: ClaimKind::Pty,
+                        items: claimed_revs.clone(),
+                        workload_epoch,
+                        attach_input_seq,
+                        program_status_seq,
+                        revoked: false,
+                    });
+                    Some((
+                        token,
+                        eligible_items,
+                        claimed_revs,
+                        pending_submit,
+                        workload_epoch,
+                        attach_input_seq,
+                        program_status_seq,
+                        paste_epoch,
+                    ))
+                }
             }
         };
 
@@ -3315,6 +3431,7 @@ impl Host {
             token,
             claimed_items,
             claimed_revs,
+            pending_submit,
             workload_epoch,
             attach_input_seq,
             program_status_seq,
@@ -3333,26 +3450,28 @@ impl Host {
         };
 
         // Phase 1: bracketed paste text (epoch-serialized + writer-completion confirmed).
-        let paste_res = match &interactive {
-            Interactive::Native(session) => {
-                session
-                    .paste_text(&combined, paste_epoch, write_timeout)
-                    .await
-            }
-            Interactive::Tmux(tmux) => {
-                let Some(target) = tmux_pane.as_deref() else {
-                    return Ok(false);
-                };
-                let id = claimed_items
-                    .first()
-                    .map(|i| i.id.as_str())
-                    .unwrap_or("queue");
-                let buf_id = format!("{}-{token}-{id}", self.cfg.execution);
-                tmux.paste_text(target, &buf_id, &combined).await
-            }
-        };
+        let paste_res = session
+            .paste_text(&combined, paste_epoch, write_timeout)
+            .await;
         let settle = match paste_res {
-            Ok(settle) => settle,
+            Ok(PasteOutcome::Pasted { settle }) => settle,
+            Ok(PasteOutcome::EmptySanitizedPayload) => {
+                // Sanitization removed the entire payload: NEVER send a bare
+                // Enter or drop the item; suppress automatic Tier-2 retries
+                // while preserving the original verbatim notice for Tier-1.
+                {
+                    let mut inner = self.lock();
+                    for (id, _) in &claimed_revs {
+                        inner.uncertain_items.insert(id.clone());
+                    }
+                    inner.last_delivery_error = Some("empty_sanitized_payload".to_owned());
+                }
+                self.append_host_log(&format!(
+                    "tier2 event=empty_sanitized_payload_preserved count={}",
+                    claimed_revs.len()
+                ));
+                return Ok(false);
+            }
             Err(err) if err.code() == "pty_write_cancelled" => {
                 self.append_host_log(&format!(
                     "tier2 event=paste_cancelled_before_write count={}",
@@ -3382,36 +3501,14 @@ impl Host {
             }
         }
 
-        // Phase 2 gate (tmux exclusivity + pane stability check BEFORE committing
-        // Enter): fail closed if a local tmux client attached or active pane moved.
-        let tmux_still_owned = match (&interactive, tmux_pane.as_deref()) {
-            (Interactive::Tmux(tmux), Some(pane)) => {
-                !tmux.has_attached_client().await.unwrap_or(true)
-                    && tmux.active_pane_id().await.ok().as_deref() == Some(pane)
-            }
-            (Interactive::Tmux(_), None) => false,
-            (Interactive::Native(_), _) => true,
-        };
-
         // Phase 2 gate: revalidate claim, guards, waiters, attach input,
         // child authority, item revisions, and workload epoch right before
-        // submitting Enter, and durably persist `pending_pty_submit` BEFORE
-        // sending Enter so a crash before Phase 3 cannot blindly replay.
-        let pending_submit = PendingPtySubmit {
-            token,
-            items: claimed_revs
-                .iter()
-                .map(|(id, rev)| PendingPtySubmitItem {
-                    id: id.clone(),
-                    rev: *rev,
-                })
-                .collect(),
-            created_at: util::now_rfc3339(),
-        };
-        let enter_epoch = self.commit(|inner, s| {
+        // submitting Enter, and append an independent `pending_pty_submits`
+        // marker BEFORE sending Enter so earlier ambiguous items remain
+        // protected and a crash before Phase 3 cannot blindly replay.
+        let commit_res = self.commit(|inner, s| {
             let now = Instant::now();
-            let ok = tmux_still_owned
-                && !self.is_shutting_down()
+            let ok = !self.is_shutting_down()
                 && !inner.poisoned
                 && inner.active_claim.as_ref().is_some_and(|c| {
                     c.token == token
@@ -3436,37 +3533,47 @@ impl Host {
                         || inner.unstuck_binding_current(&i.id).is_some()
                 });
             if !ok {
-                if !settle.is_zero() {
-                    for (id, _) in &claimed_revs {
-                        inner.uncertain_items.insert(id.clone());
-                    }
+                for (id, _) in &claimed_revs {
+                    inner.uncertain_items.insert(id.clone());
                 }
                 inner.last_delivery_error = Some("submit_aborted_before_enter".to_owned());
                 return Ok(None);
             }
-            s.pending_pty_submit = Some(pending_submit.clone());
-            Ok(Some(match &interactive {
-                Interactive::Native(sess) => Some(sess.current_input_epoch()),
-                Interactive::Tmux(_) => None,
-            }))
-        })?;
-        let Some(enter_epoch) = enter_epoch else {
-            self.append_host_log(&format!(
-                "tier2 event=submit_aborted_before_enter count={} uncertain={}",
-                claimed_revs.len(),
-                !settle.is_zero()
-            ));
-            return Ok(false);
+            prune_stale_pending_submits(s);
+            s.pending_pty_submits.push(pending_submit.clone());
+            Ok(Some(Some(session.current_input_epoch())))
+        });
+        let enter_epoch = match commit_res {
+            Ok(Some(epoch)) => epoch,
+            Ok(None) => {
+                self.append_host_log(&format!(
+                    "tier2 event=submit_aborted_before_enter count={} uncertain=true",
+                    claimed_revs.len()
+                ));
+                return Ok(false);
+            }
+            Err(err) => {
+                // Phase 1 text was already pasted into the PTY, while Enter
+                // was definitely NOT sent: suppress blind Tier-2 re-paste
+                // while keeping items recoverable via explicit Tier-1 delivery.
+                {
+                    let mut inner = self.lock();
+                    for (id, _) in &claimed_revs {
+                        inner.uncertain_items.insert(id.clone());
+                    }
+                    inner.last_delivery_error = Some(err.code().to_owned());
+                }
+                self.append_host_log(&format!(
+                    "tier2 event=submit_marker_commit_failed err={} count={}",
+                    err.code(),
+                    claimed_revs.len()
+                ));
+                return Err(err);
+            }
         };
 
         // Phase 2: submit Enter (write_gate epoch-serialized + writer-completion confirmed).
-        let enter_res = match &interactive {
-            Interactive::Native(session) => session.submit_enter(enter_epoch, write_timeout).await,
-            Interactive::Tmux(tmux) => match tmux_pane.as_deref() {
-                Some(target) => tmux.submit_enter(target).await,
-                None => Err(coded("tmux_pane_unavailable")),
-            },
-        };
+        let enter_res = session.submit_enter(enter_epoch, write_timeout).await;
         if let Err(err) = enter_res {
             let definitely_unsent = matches!(
                 err.code(),
@@ -3474,20 +3581,20 @@ impl Host {
             );
             let cancelled = err.code() == "pty_write_cancelled";
             if definitely_unsent {
-                // Enter never reached the PTY: clear persisted in-flight submit
-                // so Tier-1 `wait`/`drain` can cleanly recover the item while
-                // `uncertain_items` continues to suppress blind Tier-2 re-paste.
+                // Enter never reached the PTY: remove ONLY this submission's
+                // persisted marker so Tier-1 `wait`/`drain` can cleanly recover
+                // these items while preserving any earlier unresolved entries
+                // and suppressing blind Tier-2 re-paste.
                 let _ = self.commit(|inner, s| {
+                    s.pending_pty_submits.retain(|p| p.token != token);
                     if s.pending_pty_submit
                         .as_ref()
                         .is_some_and(|p| p.token == token)
                     {
                         s.pending_pty_submit = None;
                     }
-                    if !settle.is_zero() {
-                        for (id, _) in &claimed_revs {
-                            inner.uncertain_items.insert(id.clone());
-                        }
+                    for (id, _) in &claimed_revs {
+                        inner.uncertain_items.insert(id.clone());
                     }
                     inner.last_delivery_error = Some(err.code().to_owned());
                     Ok(())
@@ -3518,8 +3625,9 @@ impl Host {
             return Err(err);
         }
 
-        // Phase 3: settle claimed `(id, rev)` entries atomically, clear
-        // `pending_pty_submit`, and release only our matching claim token.
+        // Phase 3: settle ONLY this submission's claimed `(id, rev)` entries
+        // and remove ONLY its matching `pending_pty_submits` entry so any
+        // earlier unresolved ambiguous submission remains durably protected.
         let claimed_map: HashMap<String, u64> = claimed_revs.into_iter().collect();
         self.commit_transition(
             CommitKind::Mandatory,
@@ -3528,12 +3636,14 @@ impl Host {
                     let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(0);
                     claimed_map.get(&i.id).copied() != Some(cur_rev)
                 });
+                s.pending_pty_submits.retain(|p| p.token != token);
                 if s.pending_pty_submit
                     .as_ref()
                     .is_some_and(|p| p.token == token)
                 {
                     s.pending_pty_submit = None;
                 }
+                prune_stale_pending_submits(s);
                 if s.pending_interactive.is_empty() {
                     s.starvation = None;
                 }
@@ -3618,17 +3728,43 @@ impl Host {
             )?;
             if let Some((token, interactive, expected)) = preempt {
                 let _preempt_guard = LocalClaimGuard::new(self, token);
+                let write_timeout = if self.cfg.io_timeout.is_zero() {
+                    Duration::from_secs(5)
+                } else {
+                    self.cfg.io_timeout
+                };
                 match &interactive {
                     Interactive::Native(s) => {
                         if let Some(exp) = expected {
-                            let _ = s.send_keys_guarded("<Esc>", exp);
+                            // Hold `ClaimKind::Preempt` until the PTY writer
+                            // thread confirms `<Esc>` was written or cancelled.
+                            let _ = s.send_keys_confirmed("<Esc>", exp, write_timeout).await;
                         }
                     }
                     Interactive::Tmux(t) => {
                         if !t.has_attached_client().await.unwrap_or(true)
-                            && let Ok(_pane) = t.active_pane_id().await
+                            && let Ok(pane) = t.active_pane_id().await
                         {
-                            let _ = t.send_keys("<Esc>").await;
+                            let still_owned = {
+                                let inner = self.lock();
+                                let now = Instant::now();
+                                !self.is_shutting_down()
+                                    && !inner.poisoned
+                                    && Self::wait_delivery_admitted(&inner.state)
+                                    && inner.waiters.is_empty()
+                                    && self.pty_delivery_allowed(&inner, now)
+                                    && inner.active_claim.as_ref().is_some_and(|c| {
+                                        c.token == token
+                                            && c.kind == ClaimKind::Preempt
+                                            && !c.revoked
+                                            && c.items.iter().all(|(id, rev)| {
+                                                inner.item_revs.get(id).copied() == Some(*rev)
+                                            })
+                                    })
+                            };
+                            if still_owned {
+                                let _ = t.send_keys(&pane, "<Esc>").await;
+                            }
                         }
                     }
                 }
@@ -4447,17 +4583,19 @@ impl Host {
             let settled = core::settle_wake_hook(hook_state(&hooks[idx]), fp, outcome);
             if settled.remove {
                 hooks.remove(idx);
-                return Ok(());
-            }
-            let h = &mut hooks[idx];
-            if delivered {
-                h.fired_count = i64::from(settled.state.fired_count);
-                h.last_fired_at = util::now_rfc3339();
-                h.last_trigger_key = key.to_owned();
-                h.last_delivery_error = String::new();
             } else {
-                h.last_delivery_error = format!("{last_error} after {attempts} attempts");
+                let h = &mut hooks[idx];
+                if delivered {
+                    h.fired_count = i64::from(settled.state.fired_count);
+                    h.last_fired_at = util::now_rfc3339();
+                    h.last_trigger_key = key.to_owned();
+                    h.last_delivery_error = String::new();
+                } else {
+                    h.last_delivery_error = format!("{last_error} after {attempts} attempts");
+                }
             }
+            // Commit starvation delivery receipt atomically in the exact same
+            // transaction as one-shot hook removal or steady-state hook update.
             if key.starts_with("queue_starvation:")
                 && let Some(st) = s.starvation.as_mut()
                 && st.escalation_key == key
@@ -4512,9 +4650,26 @@ impl Host {
                 return Err(status.code);
             }
             let id = if key.starts_with("queue_starvation:") {
-                // Stable per-episode idempotency key so retries across restarts
-                // never duplicate the alert at the supervisor.
-                key.replace(':', "-")
+                // Bounded (`<= 46 B <= 128 B`) per-episode idempotency key
+                // persisted on `s.starvation` so retries across restarts or
+                // lost replies never exceed MAX_NOTICE_ID_BYTES or conflict.
+                let persisted = {
+                    let inner = self.lock();
+                    inner
+                        .state
+                        .starvation
+                        .as_ref()
+                        .filter(|st| st.escalation_key == key && !st.escalation_notice_id.is_empty())
+                        .map(|st| st.escalation_notice_id.clone())
+                };
+                persisted.unwrap_or_else(|| {
+                    let ep = key
+                        .rsplit(":ep")
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    starvation_notice_id(&self.cfg.execution, ep)
+                })
             } else {
                 format!(
                     "wake-{}-{}-{}",
@@ -4559,8 +4714,15 @@ impl Host {
             let tmux = TmuxBackend {
                 session: hook.tmux_session.clone(),
             };
+            let buf_id = format!(
+                "{}:{}:{}:{}",
+                self.cfg.execution,
+                hook.id,
+                key,
+                util::now_nanos()
+            );
             return tmux
-                .paste(&hook.id, message)
+                .paste(&buf_id, message)
                 .await
                 .map_err(|e| e.code().to_owned());
         }
@@ -4913,6 +5075,9 @@ impl Host {
         if self.effective_interactive_delivery(&inner.state) == WireInteractiveDelivery::WaitOnly {
             return "wait_only_no_waiters".to_owned();
         }
+        if matches!(inner.interactive, Some(Interactive::Tmux(_))) {
+            return "tmux_unmediated_ownership".to_owned();
+        }
         if attach_input_cooling_down(
             inner.last_attach_input_at,
             self.cfg.attach_input_cooldown,
@@ -4978,11 +5143,23 @@ impl Host {
                         e == "*" || e == "intervention_needed" || e == "supervisor_required"
                     })
                 });
-            let cur_escalated = s.starvation.as_ref().is_some_and(|f| {
-                f.escalated
-                    || (f.escalation_status == "no_destination" && !has_hook)
-                    || inner.starvation_escalation_inflight == Some(f.episode_id)
+            let effectively_delivered = s.starvation.as_ref().is_some_and(|f| {
+                if !f.escalation_status.is_empty() {
+                    f.escalation_status == "delivered"
+                        || (f.escalation_status == "no_destination" && !has_hook)
+                } else {
+                    // Legacy finding without `escalation_status`: treat as
+                    // delivered only if `escalated == true` AND it did not
+                    // record missing hook or frozen suppression.
+                    f.escalated
+                        && f.last_escalation_error != "no_escalation_hook_configured"
+                        && f.last_escalation_error != "session_frozen"
+                }
             });
+            let cur_escalated = effectively_delivered
+                || s.starvation
+                    .as_ref()
+                    .is_some_and(|f| inner.starvation_escalation_inflight == Some(f.episode_id));
             let ep_state = StarvationEpisodeState {
                 active: s.starvation.is_some(),
                 episode_id: s
@@ -5033,6 +5210,30 @@ impl Host {
                         "queue_starvation:{}:ep{}",
                         self.cfg.execution, outcome.state.episode_id
                     );
+                    let same_ep = s
+                        .starvation
+                        .as_ref()
+                        .filter(|cur| cur.episode_id == outcome.state.episode_id);
+                    let notice_id = same_ep
+                        .filter(|cur| !cur.escalation_notice_id.is_empty())
+                        .map_or_else(
+                            || starvation_notice_id(&self.cfg.execution, outcome.state.episode_id),
+                            |cur| cur.escalation_notice_id.clone(),
+                        );
+                    // Persist exact outbound payload on first escalation attempt
+                    // and reuse it verbatim on retry so an accepted-but-lost-reply
+                    // supervisor never rejects the retry with `request_conflict`.
+                    let outbound_payload = same_ep
+                        .filter(|cur| !cur.escalation_payload.is_empty())
+                        .map_or_else(
+                            || {
+                                format!(
+                                    "QUEUE_STARVATION episode={} oldest_age_ms={age} reason={reason}",
+                                    outcome.state.episode_id
+                                )
+                            },
+                            |cur| cur.escalation_payload.clone(),
+                        );
                     let (should_dispatch, status_str, escalation_note) = if s.frozen {
                         (false, "pending".to_owned(), "session_frozen".to_owned())
                     } else if has_hook {
@@ -5044,10 +5245,7 @@ impl Host {
                             "no_escalation_hook_configured".to_owned(),
                         )
                     };
-                    let first_seen = s
-                        .starvation
-                        .as_ref()
-                        .filter(|cur| cur.episode_id == outcome.state.episode_id)
+                    let first_seen = same_ep
                         .map_or_else(|| now_rfc3339.clone(), |cur| cur.first_seen_at.clone());
                     let finding = QueueStarvationFinding {
                         episode_id: outcome.state.episode_id,
@@ -5061,6 +5259,8 @@ impl Host {
                         escalated: false,
                         escalation_status: status_str,
                         escalation_key: key.clone(),
+                        escalation_notice_id: notice_id,
+                        escalation_payload: outbound_payload.clone(),
                         last_escalation_error: escalation_note,
                     };
                     s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
@@ -5068,17 +5268,14 @@ impl Host {
                     inner.last_starvation_persist = Some(now);
                     if should_dispatch {
                         inner.starvation_escalation_inflight = Some(outcome.state.episode_id);
-                        Ok(Some((outcome.state.episode_id, age, reason, key)))
+                        Ok(Some((outcome.state.episode_id, age, reason, key, outbound_payload)))
                     } else {
                         Ok(None)
                     }
                 }
             }
         });
-        if let Ok(Some((episode_id, age, reason, key))) = fire_payload {
-            let detail = format!(
-                "QUEUE_STARVATION episode={episode_id} oldest_age_ms={age} reason={reason}"
-            );
+        if let Ok(Some((episode_id, age, reason, key, detail))) = fire_payload {
             self.append_host_log(&format!(
                 "queue_starvation episode={episode_id} age_ms={age} reason={reason}"
             ));
@@ -5230,9 +5427,11 @@ impl Host {
                             core::reconcile_input_state(g, alive, 0)
                         } else if g.input_state == InputState::Busy && ready {
                             // Route heuristic Busy -> Idle through the verified
-                            // `heal_busy_to_idle` transition requiring a stable
-                            // non-notify screen and open delivery guards.
-                            if screen_stable && !notify_visible {
+                            // `heal_busy_to_idle` transition requiring BOTH a
+                            // monotonic output sequence (proving zero intervening
+                            // output, unavailable on tmux) AND a stable non-notify
+                            // screen with open delivery guards.
+                            if output_seq.is_some() && screen_stable && !notify_visible {
                                 core::heal_busy_to_idle(g)
                             } else {
                                 Ok(g)
@@ -5279,7 +5478,16 @@ impl Host {
                         "modal_menu" | "input_empty" => screen_stable,
                         _ => false,
                     };
-                    self.run_unstuck(&interactive, &screen, reason, allow_inject, screen_stable, counters).await;
+                    self.run_unstuck_pane(
+                        &interactive,
+                        pane_id.as_deref(),
+                        &screen,
+                        reason,
+                        allow_inject,
+                        screen_stable,
+                        counters,
+                    )
+                    .await;
                 }
             }
         }
@@ -5630,7 +5838,16 @@ impl Host {
             }
         }
         let allow_inject = osc_allow_inject(state, reason, stable);
-        self.run_unstuck(interactive, &screen, reason, allow_inject, stable, counters).await;
+        self.run_unstuck_pane(
+            interactive,
+            pane_id.as_deref(),
+            &screen,
+            reason,
+            allow_inject,
+            stable,
+            counters,
+        )
+        .await;
     }
 
     fn revoke_if_healthy(
@@ -5680,9 +5897,33 @@ impl Host {
     /// evaluated (no attempt charged) unless [`Inner::unstuck_admitted`] holds
     /// for `counters` under the host lock, and the same guard is rechecked
     /// right before any keystroke or queued paste.
+    #[cfg(test)]
     async fn run_unstuck(
         &self,
         interactive: &Interactive,
+        screen: &str,
+        reason: &str,
+        allow_inject: bool,
+        screen_stable: bool,
+        counters: UnstuckCounters,
+    ) {
+        self.run_unstuck_pane(
+            interactive,
+            None,
+            screen,
+            reason,
+            allow_inject,
+            screen_stable,
+            counters,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_unstuck_pane(
+        &self,
+        interactive: &Interactive,
+        pane_id: Option<&str>,
         screen: &str,
         reason: &str,
         allow_inject: bool,
@@ -5775,6 +6016,14 @@ impl Host {
                         admitted
                     }
                     Interactive::Tmux(t) => {
+                        let Some(pane) = pane_id else {
+                            return;
+                        };
+                        if t.has_attached_client().await.unwrap_or(true)
+                            || t.active_pane_id().await.ok().as_deref() != Some(pane)
+                        {
+                            return;
+                        }
                         let admitted = {
                             let inner = self.lock();
                             inner.active_claim.is_none()
@@ -5782,7 +6031,7 @@ impl Host {
                                 && self.pty_delivery_allowed(&inner, Instant::now())
                         };
                         if admitted {
-                            let _ = t.send_keys(&m.payload).await;
+                            let _ = t.send_keys(pane, &m.payload).await;
                         }
                         admitted
                     }
@@ -6247,7 +6496,12 @@ mod tests {
         let status = async || -> Result<Response, Box<dyn std::error::Error>> {
             let (client, peer) = tokio::net::UnixStream::pair()?;
             let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
-            let task = tokio::spawn(server::handle(host.clone(), Box::new(peer), permit));
+            let task = tokio::spawn(server::handle(
+                host.clone(),
+                Box::new(peer),
+                permit,
+                Arc::new(server::StreamTracker::default()),
+            ));
             let mut wire = BufReader::new(client);
             ipc::write_frame(
                 wire.get_mut(),
@@ -7665,6 +7919,81 @@ mod tests {
         let st3 = host.snapshot().starvation.ok_or("missing second episode")?;
         assert_eq!(st3.episode_id, 2);
 
+        // Scheduled observation + explicit `arrival + 180000 + Δ + W` durable
+        // visibility check: drive the real production `server::ticker` loop
+        // (NO manual `host.tick()` call!) on a fresh host whose pending item
+        // crosses 180s in real time and read persisted `state.json` from disk.
+        let sched_dir = tempfile::tempdir()?;
+        let mut sched_cfg = HostConfig::for_session(sched_dir.path(), "sched-starv")?;
+        sched_cfg.mode = WireMode::Interactive;
+        sched_cfg.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+        sched_cfg.poll_interval = Duration::from_millis(50);
+        sched_cfg.auto_supervisor_hook = false;
+        sched_cfg.unstuck_config = Some(sched_dir.path().join("unstuck.json"));
+        if let Some(parent) = sched_cfg.state_dir.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let sched_store = SessionStore::open(&sched_cfg.state_dir)?;
+        let sched_host = Host::new(sched_cfg.clone(), sched_store, None)?;
+        let sched_session = start_recording_child(sched_dir.path(), "sched", "Working...").await?;
+        sched_host.lock().interactive = Some(Interactive::Native(sched_session.clone()));
+        let tick_loop = tokio::spawn(crate::server::ticker(Arc::clone(&sched_host)));
+        sched_host.enqueue_interactive("enqueue", "scheduled deadline check", false)?;
+        let now_ms = util::now_ms();
+        let lead_ms = 200u64;
+        let arrival_ms = now_ms.saturating_sub(core::STARVATION_CRITICAL_MS - lead_ms);
+        let arrival_rfc = util::rfc3339_from_ms(arrival_ms);
+        set_state(&sched_host, |s| {
+            s.pending_interactive.make_mut()[0].first_pending_at = arrival_rfc.clone();
+        })?;
+        {
+            let mut inner = sched_host.lock();
+            for origin in inner.first_pending_origin.values_mut() {
+                origin.0 = Instant::now();
+                origin.1 = core::STARVATION_CRITICAL_MS - lead_ms;
+            }
+        }
+        let delta_ms = 500u64;
+        let w_ms = 1500u64;
+        let deadline_ms = arrival_ms + core::STARVATION_CRITICAL_MS + delta_ms + w_ms;
+        let state_path = sched_cfg.state_dir.join("state.json");
+        let commit_ms = loop {
+            if let Ok(raw) = std::fs::read(&state_path)
+                && let Ok(disk) = serde_json::from_slice::<State>(&raw)
+                && let Some(finding) = disk.starvation
+            {
+                assert_eq!(finding.episode_id, 1);
+                assert!(finding.oldest_age_ms >= core::STARVATION_CRITICAL_MS);
+                break util::now_ms();
+            }
+            if util::now_ms() > deadline_ms {
+                sched_host.trigger_shutdown();
+                let _ = tick_loop.await;
+                let _ = sched_session.stop(Duration::from_secs(2)).await;
+                return Err(format!(
+                    "durable QUEUE_STARVATION finding missed deadline arrival+180000+Δ+W ({deadline_ms})"
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            commit_ms >= arrival_ms + core::STARVATION_CRITICAL_MS,
+            "starvation persisted early: commit={commit_ms} < threshold={}",
+            arrival_ms + core::STARVATION_CRITICAL_MS
+        );
+        assert!(
+            commit_ms <= deadline_ms,
+            "starvation persisted past deadline: commit={commit_ms} > deadline={deadline_ms}"
+        );
+        sched_host.trigger_shutdown();
+        let _ = tick_loop.await;
+        sched_session.stop(Duration::from_secs(2)).await?;
+
         session.stop(Duration::from_secs(2)).await?;
         Ok(())
     }
@@ -7723,9 +8052,10 @@ mod tests {
         Ok(())
     }
 
-    // Claim (Astra Post-Review P1 #6): Tier-2 PTY paste strips raw ESC,
-    // bracketed-paste end delimiters (`\x1b[201~`), OSC, and C0/C1 controls
-    // while Tier-1 structured `wait` preserves the original notice verbatim.
+    // Claim (Astra Post-Review P1 #6 + Recheck P1 #8): Tier-2 PTY paste strips
+    // raw ESC, bracketed-paste end delimiters (`\x1b[201~`), OSC, and C0/C1
+    // controls while NEVER panicking on multibyte UTF-8 immediately after ESC,
+    // and Tier-1 structured `wait` preserves the original notice verbatim.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_paste_sanitizes_terminal_controls_while_tier1_preserves_verbatim() -> TestResult {
         let payload = "safe \x1b[201~injected\x1b]7501;s=idle\x07\x03\x04tail";
@@ -7735,6 +8065,16 @@ mod tests {
         assert!(!sanitized.contains('\x04'));
         assert!(!sanitized.contains('\x07'));
         assert_eq!(sanitized, "safe injectedtail");
+
+        // Valid multibyte UTF-8 right after ESC (Cyrillic, emoji, CJK, EOF ESC)
+        // MUST never panic or corrupt UTF-8 boundaries.
+        assert_eq!(crate::pty::sanitize_pty_paste_text("\x1bПривет"), "Привет");
+        assert_eq!(crate::pty::sanitize_pty_paste_text("\x1b🚀тест"), "🚀тест");
+        assert_eq!(
+            crate::pty::sanitize_pty_paste_text("\x1b[31mПривет\x1b[0m \x1b]0;Заголовок\x07Мир\x1b"),
+            "Привет Мир"
+        );
+        assert_eq!(crate::pty::sanitize_pty_paste_text("\x1b\u{0085}ok"), "ok");
 
         let dir = tempfile::tempdir()?;
         let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
@@ -7748,42 +8088,325 @@ mod tests {
         Ok(())
     }
 
-    // Claim (Astra Post-Review P1 #9): persisted `pending_pty_submit` reconciled
-    // on restart blocks BOTH Tier-1 and Tier-2 from blindly replaying an
-    // already-submitted prompt.
+    // Claim (Astra Recheck P1 #9): a control-only notice whose sanitized payload
+    // is empty MUST NOT send a bare Enter or delete the item; it preserves the
+    // verbatim notice for Tier-1 delivery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_sanitized_payload_skips_enter_and_preserves_for_tier1() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        let control_only = "\x1b[201~\x03\x07";
+        host.enqueue_interactive("enqueue", control_only, false)?;
+        // Bypass burst window so Tier-2 attempts immediately.
+        {
+            let mut inner = host.lock();
+            inner.burst_first_at = Some(Instant::now() - Duration::from_secs(2));
+            inner.burst_last_at = Some(Instant::now() - Duration::from_secs(2));
+        }
+        let delivered = host.flush_interactive().await?;
+        assert!(!delivered, "control-only notice must not be marked delivered");
+        assert!(
+            typed(&log).await?.is_empty(),
+            "control-only notice must write ZERO bytes (no bare Enter) to PTY"
+        );
+        assert_eq!(
+            host.snapshot().pending_interactive.len(),
+            1,
+            "control-only notice must be preserved for Tier-1"
+        );
+        assert_eq!(
+            host.lock().last_delivery_error.as_deref(),
+            Some("empty_sanitized_payload")
+        );
+        // Tier-1 must still deliver the original verbatim notice cleanly.
+        let offer = host
+            .claim_for_wait()
+            .ok_or("Tier-1 should recover control-only notice verbatim")?;
+        assert_eq!(offer.delivery.items[0].prompt, control_only);
+        host.ack_wait(offer.token, &offer.delivery.items)?;
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Recheck P1 #1 + #2 + #11 + #12 + P2 #16):
+    // (a) Independent `pending_pty_submits` keep earlier ambiguous item A durably
+    //     protected when item B submits & settles, and recovery checks restart-
+    //     stable identity (`rev` + `prompt_digest`) rather than bare ID;
+    // (b) Committed `Idle -> Busy` revokes active `ClaimKind::Pty` + bumps epoch;
+    // (c) Starvation notice IDs stay `<= 128B` for long execution names, exact
+    //     outbound payload is persisted for retries, legacy findings with
+    //     `no_escalation_hook_configured` reconcile cleanly, and legacy floors
+    //     without `oldest_item_id` never transfer to a younger survivor;
+    // (d) Tmux buffer IDs are unique per paste and non-`%` targets fail closed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persisted_pending_pty_submit_blocks_replay_across_restart() -> TestResult {
         let dir = tempfile::tempdir()?;
         let (host, session, _) = host_with_child(dir.path(), "Ready\r\n\u{276f} ").await?;
-        host.enqueue_interactive("enqueue", "possibly already submitted", false)?;
-        let item_id = host.snapshot().pending_interactive[0].id.clone();
+        host.enqueue_interactive("enqueue", "ambiguous prompt A", false)?;
+        host.enqueue_interactive("enqueue", "later prompt B", false)?;
+        let snap = host.snapshot();
+        let item_a = snap.pending_interactive[0].clone();
+        let item_b = snap.pending_interactive[1].clone();
+
+        // Persist ambiguous submission for A AND a second submission for B.
         set_state(&host, |s| {
-            s.pending_pty_submit = Some(PendingPtySubmit {
-                token: 99,
-                items: vec![PendingPtySubmitItem {
-                    id: item_id.clone(),
-                    rev: 1,
-                }],
-                created_at: util::now_rfc3339(),
-            });
+            s.pending_pty_submits = vec![
+                PendingPtySubmit {
+                    token: 101,
+                    items: vec![PendingPtySubmitItem {
+                        id: item_a.id.clone(),
+                        rev: item_a.rev,
+                        created_at: item_a.created_at.clone(),
+                        prompt_digest: item_content_digest(&item_a),
+                    }],
+                    created_at: util::now_rfc3339(),
+                },
+                PendingPtySubmit {
+                    token: 102,
+                    items: vec![PendingPtySubmitItem {
+                        id: item_b.id.clone(),
+                        rev: item_b.rev,
+                        created_at: item_b.created_at.clone(),
+                        prompt_digest: item_content_digest(&item_b),
+                    }],
+                    created_at: util::now_rfc3339(),
+                },
+            ];
         })?;
-        // Simulate restart: wipe in-memory tracking and re-seed from persisted state.
+        // Settling B (token 102) MUST leave A's durable submission (token 101) intact.
+        set_state(&host, |s| {
+            s.pending_interactive.make_mut().retain(|i| i.id != item_b.id);
+            s.pending_pty_submits.retain(|p| p.token != 102);
+        })?;
+        assert_eq!(host.snapshot().pending_pty_submits.len(), 1);
+        assert_eq!(host.snapshot().pending_pty_submits[0].token, 101);
+
+        // Simulate restart: A matches `(id, rev, prompt_digest)` and stays blocked
+        // on BOTH Tier-1 and Tier-2.
         {
             let mut inner = host.lock();
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
             inner.seed_pending_tracking(Instant::now(), util::now_ms());
-            assert!(inner.uncertain_items.contains(&item_id));
-            assert!(inner.submit_uncertain_items.contains(&item_id));
+            assert!(inner.uncertain_items.contains(&item_a.id));
+            assert!(inner.submit_uncertain_items.contains(&item_a.id));
         }
         assert!(
             host.claim_for_wait().is_none(),
-            "Tier-1 replayed unresolved pending_pty_submit item after restart"
+            "Tier-1 replayed unresolved pending_pty_submits item A after restart"
         );
         assert!(
             !host.flush_interactive().await?,
-            "Tier-2 replayed unresolved pending_pty_submit item after restart"
+            "Tier-2 replayed unresolved pending_pty_submits item A after restart"
         );
+
+        // Mismatched revision on same ID MUST NOT falsely poison a replaced item.
+        set_state(&host, |s| {
+            s.pending_interactive.make_mut()[0].rev = item_a.rev + 99;
+        })?;
+        {
+            let mut inner = host.lock();
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            assert!(
+                !inner.submit_uncertain_items.contains(&item_a.id),
+                "stale revision falsely poisoned newer revision of same ID"
+            );
+        }
+
+        // Committed `Idle -> Busy` MUST revoke active ClaimKind::Pty + bump epoch.
+        let epoch_before = session.current_input_epoch();
+        {
+            let mut inner = host.lock();
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 777,
+                kind: ClaimKind::Pty,
+                items: vec![(item_a.id.clone(), item_a.rev)],
+                workload_epoch: inner.workload_epoch,
+                attach_input_seq: inner.attach_input_seq,
+                program_status_seq: inner.program_status_seq,
+                revoked: false,
+            });
+        }
+        set_state(&host, |s| s.input_state = Some(WireInputState::Busy))?;
+        assert!(
+            host.lock()
+                .active_claim
+                .as_ref()
+                .is_some_and(|c| c.revoked),
+            "committed Idle -> Busy did not revoke active PTY claim"
+        );
+        assert!(
+            session.current_input_epoch() > epoch_before,
+            "committed Idle -> Busy did not bump native writer epoch"
+        );
+        host.lock().active_claim = None;
+
+        // Legacy starvation floor without `oldest_item_id` MUST NOT transfer to
+        // a single surviving fresh item across restart.
+        set_state(&host, |s| {
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 4,
+                oldest_age_ms: 250_000,
+                oldest_item_id: String::new(),
+                blocking_reason: "legacy".to_owned(),
+                escalated: true,
+                escalation_status: String::new(),
+                last_escalation_error: "no_escalation_hook_configured".to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+            s.pending_interactive.make_mut()[0].first_pending_at = util::now_rfc3339();
+        })?;
+        {
+            let mut inner = host.lock();
+            inner.first_pending_origin.clear();
+            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            let seeded_ms = inner
+                .first_pending_origin
+                .get(&item_a.id)
+                .map_or(u64::MAX, |v| v.1);
+            assert!(
+                seeded_ms < 5_000,
+                "legacy floor without oldest_item_id leaked {seeded_ms}ms onto fresh survivor"
+            );
+        }
+
+        // Bounded `<= 128B` episode notice ID for a 200-char execution name,
+        // unique tmux buffer names, and fail-closed non-`%` tmux pane target.
+        let long_exec = "x".repeat(200);
+        let nid = starvation_notice_id(&long_exec, 42);
+        assert!(nid.len() <= 128, "starvation notice ID exceeded 128B: {nid}");
+        let b1 = crate::tmux::sanitize_buffer_id("same-hook");
+        let b2 = crate::tmux::sanitize_buffer_id("same-hook");
+        assert_ne!(b1, b2, "tmux buffer IDs collided for identical hook IDs");
+        let tmux = TmuxBackend {
+            session: "fake-sess".to_owned(),
+        };
+        let err = tmux
+            .send_keys("fake-sess", "<Esc>")
+            .await
+            .err()
+            .ok_or("send_keys must reject non-% session name target")?;
+        assert_eq!(err.code(), "tmux_pane_unavailable");
+
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (Astra Recheck P1 #11 + #12):
+    // (a) One-shot starvation WakeHook removal and `escalated=true` /
+    //     `escalation_status="delivered"` commit atomically so the next tick
+    //     never overwrites the receipt with `no_destination`;
+    // (b) A legacy finding with `escalated=true`, empty `escalation_status`,
+    //     and `no_escalation_hook_configured` reconciles and delivers once a
+    //     hook is configured;
+    // (c) Retrying a failed escalation preserves BOTH `escalation_notice_id`
+    //     and `escalation_payload` verbatim even as `oldest_age_ms` grows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn starvation_atomic_oneshot_receipt_legacy_reconcile_and_verbatim_retry() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, _) = host_with_child(dir.path(), "Working...").await?;
+        host.enqueue_interactive("enqueue", "starved item", false)?;
+        {
+            let mut inner = host.lock();
+            for origin in inner.first_pending_origin.values_mut() {
+                origin.1 = core::STARVATION_CRITICAL_MS + 10_000;
+            }
+        }
+        // 1. Legacy finding with `escalated=true` + `no_escalation_hook_configured`
+        //    must NOT suppress escalation once a hook is installed.
+        set_state(&host, |s| {
+            s.starvation_episode_seq = 1;
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 1,
+                oldest_age_ms: core::STARVATION_CRITICAL_MS + 5_000,
+                oldest_item_id: s.pending_interactive[0].id.clone(),
+                blocking_reason: "legacy".to_owned(),
+                escalated: true,
+                escalation_status: String::new(),
+                escalation_key: "queue_starvation:wake-009:ep1".to_owned(),
+                last_escalation_error: "no_escalation_hook_configured".to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+            // Install a one-shot hook that succeeds immediately.
+            s.wake_hooks.make_mut().push(WakeHook {
+                id: "oneshot-starv".to_owned(),
+                events: vec!["intervention_needed".to_owned()].into(),
+                command: "/usr/bin/true".to_owned(),
+                once: true,
+                ..WakeHook::default()
+            });
+        })?;
+        host.evaluate_queue_starvation().await;
+        // Wait for async one-shot hook delivery + atomic settlement.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host.snapshot();
+            if snap.wake_hooks.is_empty()
+                && snap
+                    .starvation
+                    .as_ref()
+                    .is_some_and(|st| st.escalated && st.escalation_status == "delivered")
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "one-shot starvation receipt did not commit atomically: hooks={:?} starv={:?}",
+                    snap.wake_hooks, snap.starvation
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Subsequent tick MUST keep `escalated=true, escalation_status="delivered"`
+        // even though the one-shot hook has been removed!
+        host.evaluate_queue_starvation().await;
+        let after = host.snapshot().starvation.ok_or("missing starvation after tick")?;
+        assert!(after.escalated);
+        assert_eq!(after.escalation_status, "delivered");
+
+        // 2. Verbatim retry payload + bounded notice ID: start episode 2 with a
+        //    failing hook, advance age by +60s, retry, and verify BOTH
+        //    `escalation_notice_id` and `escalation_payload` remain identical.
+        set_state(&host, |s| {
+            s.starvation = None;
+            s.wake_hooks.make_mut().push(WakeHook {
+                id: "fail-starv".to_owned(),
+                events: vec!["intervention_needed".to_owned()].into(),
+                command: "/usr/bin/false".to_owned(),
+                once: false,
+                ..WakeHook::default()
+            });
+        })?;
+        host.evaluate_queue_starvation().await;
+        let first = host.snapshot().starvation.ok_or("missing ep2 finding")?;
+        assert_eq!(first.episode_id, 2);
+        assert!(first.escalation_notice_id.len() <= 128);
+        assert!(!first.escalation_payload.is_empty());
+        // Wait for failure settlement or clear inflight and advance age +60s.
+        {
+            let mut inner = host.lock();
+            inner.starvation_escalation_inflight = None;
+            for origin in inner.first_pending_origin.values_mut() {
+                origin.1 += 60_000;
+            }
+        }
+        set_state(&host, |s| {
+            if let Some(st) = s.starvation.as_mut() {
+                st.escalated = false;
+                st.escalation_status = "failed".to_owned();
+            }
+        })?;
+        host.evaluate_queue_starvation().await;
+        let retry = host.snapshot().starvation.ok_or("missing ep2 retry finding")?;
+        assert_eq!(retry.episode_id, 2);
+        assert_eq!(retry.escalation_notice_id, first.escalation_notice_id);
+        assert_eq!(retry.escalation_payload, first.escalation_payload);
+        assert!(retry.oldest_age_ms > first.oldest_age_ms);
+
         session.stop(Duration::from_secs(2)).await?;
         Ok(())
     }

@@ -19,15 +19,61 @@ use sanctuary_wire::{
 use std::{
     collections::VecDeque,
     os::unix::fs::DirBuilderExt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufReader, ReadHalf},
     net::{TcpListener, UnixListener},
-    sync::{OwnedSemaphorePermit, Semaphore, broadcast, broadcast::error::RecvError, mpsc, watch},
+    sync::{
+        Notify, OwnedSemaphorePermit, Semaphore, broadcast, broadcast::error::RecvError, mpsc,
+        watch,
+    },
     time::{Instant, sleep_until},
 };
+
+/// Tracks active streaming `wait` connections independently of the bounded RPC
+/// semaphore so orderly daemon shutdown waits for every stream to flush its
+/// terminal `"shutdown"` frame before the process exits.
+#[derive(Default)]
+pub(super) struct StreamTracker {
+    active: AtomicUsize,
+    idle: Notify,
+}
+
+struct StreamGuard {
+    tracker: Arc<StreamTracker>,
+}
+
+impl StreamTracker {
+    fn enter(self: &Arc<Self>) -> StreamGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        StreamGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.idle.notify_waiters();
+        }
+    }
+}
 
 const ATTACH_CHUNK: usize = 32 * 1024;
 const ATTACH_QUEUE_FRAMES: usize = 64;
@@ -299,7 +345,12 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
 }
 
 /// One control connection (UDS after peer ACL, or authenticated TLS).
-pub(super) async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePermit) {
+pub(super) async fn handle(
+    host: Arc<Host>,
+    io: BoxIo,
+    permit: OwnedSemaphorePermit,
+    wait_streams: Arc<StreamTracker>,
+) {
     let timeout = io_timeout(&host);
     let (r, mut w) = tokio::io::split(io);
     let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
@@ -320,6 +371,7 @@ pub(super) async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePer
     };
     match req.parsed_op() {
         Some(ControlOp::Wait) => {
+            let _stream_guard = wait_streams.enter();
             drop(permit);
             serve_wait(host, reader, w, req).await;
         }
@@ -946,6 +998,7 @@ async fn accept_loop(
     tls: Option<(TcpListener, tokio_rustls::TlsAcceptor)>,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
+    let wait_streams = Arc::new(StreamTracker::default());
     let mut shutdown = host.shutdown_rx();
     let (tcp, acceptor) = match tls {
         Some((l, a)) => (Some(l), Some(a)),
@@ -966,31 +1019,34 @@ async fn accept_loop(
                     continue;
                 }
                 let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                tokio::spawn(handle(host.clone(), Box::new(stream), permit));
+                tokio::spawn(handle(host.clone(), Box::new(stream), permit, Arc::clone(&wait_streams)));
             }
             accepted = tls_accept => {
                 let (Some((stream, _)), Some(acceptor)) = (accepted, acceptor.clone()) else { continue };
                 let host = host.clone();
                 let slots = slots.clone();
+                let wait_streams = Arc::clone(&wait_streams);
                 tokio::spawn(async move {
                     let timeout = io_timeout(&host);
                     let Ok(Ok(tls)) = tokio::time::timeout(timeout, acceptor.accept(stream)).await else {
                         return;
                     };
                     let Ok(permit) = slots.acquire_owned().await else { return };
-                    handle(host, Box::new(tls), permit).await;
+                    handle(host, Box::new(tls), permit, wait_streams).await;
                 });
             }
         }
     }
-    // Wait for in-flight non-streaming RPCs (notably `stop`, which triggers
-    // shutdown before writing its response frame) to flush their reply before
-    // `run()` tears down the daemon process.
+    // Wait for in-flight RPCs (notably `stop`) AND active `wait` streams
+    // (which flush their terminal `"shutdown"` frame upon shutdown signal)
+    // before `run()` tears down the daemon process.
     let drain = io_timeout(&host).max(Duration::from_secs(7));
-    let _ = tokio::time::timeout(
-        drain,
-        slots.acquire_many(u32::try_from(MAX_CONCURRENT_RPC).unwrap_or(32)),
-    )
+    let _ = tokio::time::timeout(drain, async {
+        let _ = slots
+            .acquire_many(u32::try_from(MAX_CONCURRENT_RPC).unwrap_or(32))
+            .await;
+        wait_streams.wait_idle().await;
+    })
     .await;
 }
 
@@ -1029,7 +1085,7 @@ async fn dispatcher(host: Arc<Host>) {
     }
 }
 
-async fn ticker(host: Arc<Host>) {
+pub(super) async fn ticker(host: Arc<Host>) {
     let period = if host.cfg.poll_interval.is_zero() {
         Duration::from_secs(1)
     } else {
