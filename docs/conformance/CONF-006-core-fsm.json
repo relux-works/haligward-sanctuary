@@ -15,7 +15,16 @@
     "SanctuaryCore.Proofs.quiescence_guard_soundness",
     "SanctuaryCore.Proofs.wakehook_dedup_and_once_safety",
     "SanctuaryCore.Proofs.reminder_due_and_retention_soundness",
-    "SanctuaryCore.Proofs.freeze_unfreeze_fence_roundtrip"
+    "SanctuaryCore.Proofs.freeze_unfreeze_fence_roundtrip",
+    "SanctuaryCore.Proofs.interactive_decision_totality_and_exact_admission",
+    "SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety",
+    "SanctuaryCore.Proofs.queue_health_exact_thresholds_and_starvation_orthogonality",
+    "SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility",
+    "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+    "SanctuaryCore.Proofs.access_rank_total_order_soundness",
+    "SanctuaryCore.Proofs.goal_active_guard_soundness",
+    "SanctuaryCore.Proofs.mailbox_mark_applied_and_enqueue_progress",
+    "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness"
   ],
   "vectors": [
     {

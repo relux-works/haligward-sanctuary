@@ -20,7 +20,9 @@ mod util;
 mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
-pub use host::DEFAULT_ATTACH_INPUT_COOLDOWN;
+pub use host::{
+    DEFAULT_ATTACH_INPUT_COOLDOWN, DEFAULT_BURST_COALESCE_IDLE, DEFAULT_BURST_COALESCE_MAX,
+};
 pub use startup_attachments::parse_startup_attachments;
 pub use ops::{
     HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION, UpLaunch,
@@ -109,6 +111,72 @@ pub enum WaitResult {
     },
 }
 
+/// Outcome of a nonblocking `drain` call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrainResult {
+    Delivered {
+        delivery: WaitDelivery,
+        state: State,
+    },
+    Empty {
+        state: State,
+    },
+}
+
+/// Pending two-phase `drain` offer that lets the caller persist or flush
+/// output BEFORE sending `WaitAck` to remove items from the host queue.
+pub struct DrainOffer {
+    _private: (),
+    inner: client::DrainOfferInner,
+}
+
+impl DrainOffer {
+    pub fn delivery(&self) -> &WaitDelivery {
+        &self.inner.delivery
+    }
+
+    pub fn state(&self) -> &State {
+        &self.inner.state
+    }
+
+    pub async fn ack(self) -> Result<State, TransportError> {
+        self.inner.ack().await
+    }
+}
+
+/// One event yielded by a persistent `wait --stream` subscription.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaitStreamEvent {
+    Batch {
+        delivery: WaitDelivery,
+        state: State,
+    },
+    Timeout {
+        state: State,
+    },
+}
+
+/// Persistent Tier-1 `wait --stream` handle that is already armed on the host
+/// before returning from [`ControlClient::wait_stream`].
+pub struct WaitStream {
+    _private: (),
+    inner: client::WaitStreamInner,
+}
+
+impl WaitStream {
+    pub fn armed_state(&self) -> &State {
+        &self.inner.armed_state
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<WaitStreamEvent>, TransportError> {
+        self.inner.next_event().await
+    }
+
+    pub async fn ack(&mut self, delivery_id: &str) -> Result<State, TransportError> {
+        self.inner.ack(delivery_id).await
+    }
+}
+
 /// Client endpoint for `host.sock` (UDS + anti-squatting PeerCred) or remote
 /// TLS 1.3 mutual Ed25519. `server_keys` are the pinned host keys; an empty
 /// set refuses to connect (`server_key_required`).
@@ -173,6 +241,42 @@ impl ControlClient {
 
     pub async fn wait(&self, execution: &str, timeout: Duration) -> Result<WaitResult, TransportError> {
         client::wait(&self.endpoint, self.timeout, execution, timeout).await
+    }
+
+    pub async fn drain_begin(
+        &self,
+        execution: &str,
+    ) -> Result<Result<DrainOffer, State>, TransportError> {
+        match client::drain_begin(&self.endpoint, self.timeout, execution).await? {
+            Ok(inner) => Ok(Ok(DrainOffer {
+                _private: (),
+                inner,
+            })),
+            Err(state) => Ok(Err(state)),
+        }
+    }
+
+    pub async fn drain(&self, execution: &str) -> Result<DrainResult, TransportError> {
+        match self.drain_begin(execution).await? {
+            Ok(offer) => {
+                let delivery = offer.delivery().clone();
+                let state = offer.ack().await?;
+                Ok(DrainResult::Delivered { delivery, state })
+            }
+            Err(state) => Ok(DrainResult::Empty { state }),
+        }
+    }
+
+    pub async fn wait_stream(
+        &self,
+        execution: &str,
+        timeout: Duration,
+    ) -> Result<WaitStream, TransportError> {
+        let inner = client::wait_stream(&self.endpoint, self.timeout, execution, timeout).await?;
+        Ok(WaitStream {
+            _private: (),
+            inner,
+        })
     }
 
     pub async fn attach_stream(
@@ -300,6 +404,12 @@ pub struct HostConfig {
     /// Minimum quiet window after the last attached client->PTY input write
     /// before Tier-2 `flush_interactive()` may paste in `auto` mode.
     pub attach_input_cooldown: Duration,
+    /// Shared monotonic burst-coalescing idle window across Tier-1 & Tier-2
+    /// (`min(last_arrival + idle, first_arrival + max)`). `Duration::ZERO`
+    /// disables coalescing.
+    pub burst_coalesce_idle: Duration,
+    /// Maximum cap for the shared burst-coalescing window from first arrival.
+    pub burst_coalesce_max: Duration,
     pub cmd: Option<String>,
     pub tmux_session: Option<String>,
     pub runner_pid: Option<i64>,
@@ -362,6 +472,8 @@ impl HostConfig {
             detach_key: "ctrl-] d".to_owned(),
             interactive_delivery: WireInteractiveDelivery::Auto,
             attach_input_cooldown: DEFAULT_ATTACH_INPUT_COOLDOWN,
+            burst_coalesce_idle: DEFAULT_BURST_COALESCE_IDLE,
+            burst_coalesce_max: DEFAULT_BURST_COALESCE_MAX,
             cmd: None,
             tmux_session: None,
             runner_pid: None,

@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Duration,
@@ -419,7 +419,7 @@ use nix::{
 use std::{
     io::{self, ErrorKind},
     os::fd::{AsFd, AsRawFd},
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicU64, AtomicUsize},
     time::Instant,
 };
 
@@ -444,24 +444,26 @@ fn pty_ready(file: &std::fs::File, flags: PollFlags) -> io::Result<bool> {
 }
 
 enum PtyInput {
-    Bytes(Vec<u8>),
+    Bytes {
+        data: Vec<u8>,
+        expected_epoch: Option<u64>,
+        done: Option<tokio::sync::oneshot::Sender<Result<(), TransportError>>>,
+    },
     QueryReply,
 }
 
 struct SessionScreen {
     screen: Screen,
     size: (u16, u16),
+    seq: u64,
 }
 
 pub(crate) struct NativeSession {
     pid: i64,
     alive: AtomicBool,
-    /// Monotonic count of PTY reads that produced bytes (`HS-WAKE-009`): a
-    /// child that keeps redrawing an identical screen still advances it, so
-    /// screen equality alone never proves quiescence.
-    output_seq: AtomicU64,
     query_reply_pending: Arc<AtomicBool>,
     input: Mutex<Option<mpsc::SyncSender<PtyInput>>>,
+    input_epoch: Arc<AtomicU64>,
     queued: Arc<AtomicUsize>,
     stall: Mutex<WriteStall>,
     on_stall: Option<StallCallback>,
@@ -532,13 +534,14 @@ impl NativeSession {
         let (reader_done_tx, _) = watch::channel(false);
         let (input_tx, input_rx) = mpsc::sync_channel::<PtyInput>(PTY_INPUT_CAPACITY);
         let query_reply_pending = Arc::new(AtomicBool::new(false));
+        let input_epoch = Arc::new(AtomicU64::new(0));
         let queued = Arc::new(AtomicUsize::new(0));
         let session = Arc::new(Self {
             pid,
             alive: AtomicBool::new(true),
-            output_seq: AtomicU64::new(0),
             query_reply_pending: query_reply_pending.clone(),
             input: Mutex::new(Some(input_tx)),
+            input_epoch: input_epoch.clone(),
             queued: queued.clone(),
             stall: Mutex::default(),
             on_stall,
@@ -550,6 +553,7 @@ impl NativeSession {
             screen: Mutex::new(SessionScreen {
                 screen: Screen::new(rows, cols),
                 size: (rows, cols),
+                seq: 0,
             }),
             output,
             exited_tx,
@@ -585,11 +589,14 @@ impl NativeSession {
                             break;
                         };
                         let chunk = buf[..n].to_vec();
-                        // The supervision tick samples the sequence before
-                        // it captures, so bytes landing during or after a
-                        // capture always change the next tick's sample.
-                        session.output_seq.fetch_add(1, Ordering::AcqRel);
-                        lock(&session.screen).screen.feed(&chunk);
+                        // Update screen and sequence atomically under `screen` so
+                        // `capture_screen_with_seq()` never observes a bumped
+                        // sequence paired with stale screen contents.
+                        {
+                            let mut screen = lock(&session.screen);
+                            screen.screen.feed(&chunk);
+                            screen.seq = screen.seq.wrapping_add(1);
+                        }
                         {
                             let mut sb = lock(&session.scrollback);
                             sb.push(&chunk);
@@ -628,35 +635,115 @@ impl NativeSession {
         std::thread::spawn(move || {
             'writer: while let Ok(item) = input_rx.recv() {
                 queued.fetch_sub(1, Ordering::AcqRel);
-                let mut bytes: &[u8] = match &item {
-                    PtyInput::Bytes(data) => data,
-                    PtyInput::QueryReply => osc7501::CAPABILITY_REPLY.as_bytes(),
+                let (data_buf, expected_epoch, mut done, is_query_reply) = match item {
+                    PtyInput::Bytes {
+                        data,
+                        expected_epoch,
+                        done,
+                    } => (data, expected_epoch, done, false),
+                    PtyInput::QueryReply => (
+                        osc7501::CAPABILITY_REPLY.as_bytes().to_vec(),
+                        None,
+                        None,
+                        true,
+                    ),
                 };
+                let mut bytes: &[u8] = &data_buf;
+                let mut wrote = 0usize;
+                let mut failed_code: Option<&'static str> = None;
+                let mut cancelled = false;
                 while !bytes.is_empty() {
                     let Some(session) = writer_session.upgrade() else {
-                        break 'writer;
+                        failed_code = Some(if wrote > 0 {
+                            "pty_write_uncertain"
+                        } else {
+                            "native_session_closed"
+                        });
+                        break;
                     };
                     if !session.is_alive() {
-                        break 'writer;
+                        failed_code = Some(if wrote > 0 {
+                            "pty_write_uncertain"
+                        } else {
+                            "native_session_closed"
+                        });
+                        break;
+                    }
+                    if wrote == 0
+                        && let Some(exp) = expected_epoch
+                        && session.input_epoch.load(Ordering::Acquire) != exp
+                    {
+                        cancelled = true;
+                        break;
                     }
                     let since = Instant::now();
                     match pty_ready(&writer, PollFlags::POLLOUT) {
-                        Ok(true) => match writer.write(bytes) {
-                            Ok(0) => break 'writer,
-                            Ok(n) => {
-                                bytes = &bytes[n..];
-                                lock(&session.stall).since = None;
-                                continue;
+                        Ok(true) => {
+                            if wrote == 0
+                                && let Some(exp) = expected_epoch
+                                && session.input_epoch.load(Ordering::Acquire) != exp
+                            {
+                                cancelled = true;
+                                break;
                             }
-                            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                            Err(_) => break 'writer,
-                        },
+                            match writer.write(bytes) {
+                                Ok(0) => {
+                                    failed_code = Some(if wrote > 0 {
+                                        "pty_write_uncertain"
+                                    } else {
+                                        "native_session_closed"
+                                    });
+                                    break;
+                                }
+                                Ok(n) => {
+                                    wrote += n;
+                                    bytes = &bytes[n..];
+                                    lock(&session.stall).since = None;
+                                    continue;
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => {
+                                    failed_code = Some(if wrote > 0 {
+                                        "pty_write_uncertain"
+                                    } else {
+                                        "native_session_closed"
+                                    });
+                                    break;
+                                }
+                            }
+                        }
                         Ok(false) => {}
-                        Err(_) => break 'writer,
+                        Err(_) => {
+                            failed_code = Some(if wrote > 0 {
+                                "pty_write_uncertain"
+                            } else {
+                                "native_session_closed"
+                            });
+                            break;
+                        }
                     }
                     session.report_write_stall(since, false);
                 }
-                if matches!(item, PtyInput::QueryReply) {
+                if cancelled {
+                    if let Some(tx) = done.take() {
+                        let _ = tx.send(Err(coded("pty_write_cancelled")));
+                    }
+                    continue 'writer;
+                }
+                if let Some(code) = failed_code {
+                    if let Some(tx) = done.take() {
+                        let _ = tx.send(Err(coded(code)));
+                    }
+                    break 'writer;
+                }
+                if let Some(tx) = done.take() {
+                    let _ = tx.send(Ok(()));
+                }
+                if is_query_reply {
                     query_reply_pending.store(false, Ordering::Release);
                 }
             }
@@ -733,20 +820,70 @@ impl NativeSession {
         lock(&self.scrollback).snapshot()
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_screen(&self) -> String {
         lock(&self.screen).screen.text()
     }
 
-    /// Current PTY output activity sequence (see `output_seq`).
-    pub(crate) fn output_seq(&self) -> u64 {
-        self.output_seq.load(Ordering::Acquire)
+    /// Atomically captures the current virtual screen text paired with the
+    /// exact PTY output sequence that produced it.
+    pub(crate) fn capture_screen_with_seq(&self) -> (String, u64) {
+        let screen = lock(&self.screen);
+        (screen.screen.text(), screen.seq)
+    }
+
+    pub(crate) fn current_input_epoch(&self) -> u64 {
+        self.input_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_input_epoch(&self) -> u64 {
+        self.input_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(crate) fn current_screen_seq(&self) -> u64 {
+        lock(&self.screen).seq
     }
 
     pub(crate) fn write_input(&self, data: &[u8]) -> Result<(), TransportError> {
         if data.is_empty() {
             return Ok(());
         }
-        self.try_input(PtyInput::Bytes(data.to_vec()))
+        self.bump_input_epoch();
+        self.try_input(PtyInput::Bytes {
+            data: data.to_vec(),
+            expected_epoch: None,
+            done: None,
+        })
+    }
+
+    /// Writes `data` to the PTY master fd and awaits writer-thread completion
+    /// confirmation up to `timeout`. When `expected_epoch` is set, the writer
+    /// cancels unissued bytes cleanly (`pty_write_cancelled`) if `input_epoch`
+    /// moved before the first byte was written; partial or timed-out writes
+    /// return `pty_write_uncertain` so callers suppress blind replay.
+    pub(crate) async fn write_input_confirmed(
+        &self,
+        data: &[u8],
+        expected_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.try_input(PtyInput::Bytes {
+            data: data.to_vec(),
+            expected_epoch,
+            done: Some(tx),
+        })?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) | Err(_) => {
+                // Invalidate any queued but unissued bytes before returning uncertain.
+                self.bump_input_epoch();
+                Err(coded("pty_write_uncertain"))
+            }
+        }
     }
 
     fn try_input(&self, item: PtyInput) -> Result<(), TransportError> {
@@ -847,22 +984,52 @@ impl NativeSession {
         targets.send_verified(signal, root_sid, alive);
     }
 
-    /// Tier-2 atomic bracketed paste followed by a submitting carriage return.
-    pub(crate) async fn paste(&self, text: &str) -> Result<(), TransportError> {
+    /// Phase 1 of Tier-2 bracketed paste: writes bracketed payload and awaits
+    /// PTY writer completion, returning the required settle window before Enter.
+    pub(crate) async fn paste_text(
+        &self,
+        text: &str,
+        expected_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Duration, TransportError> {
         let trimmed = text.trim_end_matches('\n');
-        if !trimmed.is_empty() {
-            let mut data = b"\x1b[200~".to_vec();
-            data.extend_from_slice(trimmed.as_bytes());
-            data.extend_from_slice(b"\x1b[201~");
-            self.write_input(&data)?;
-            let settle = (150 + trimmed.len() as u64 / 40).min(450);
-            tokio::time::sleep(Duration::from_millis(settle)).await;
+        if trimmed.is_empty() {
+            return Ok(Duration::ZERO);
         }
-        self.write_input(b"\r")
+        let mut data = b"\x1b[200~".to_vec();
+        data.extend_from_slice(trimmed.as_bytes());
+        data.extend_from_slice(b"\x1b[201~");
+        self.write_input_confirmed(&data, expected_epoch, timeout)
+            .await?;
+        let settle = (150 + trimmed.len() as u64 / 40).min(450);
+        Ok(Duration::from_millis(settle))
     }
 
-    pub(crate) fn send_keys(&self, payload: &str) -> Result<(), TransportError> {
-        self.write_input(&translate_keys(payload))
+    /// Phase 2 of Tier-2 paste: submits the carriage return with writer
+    /// completion confirmation.
+    pub(crate) async fn submit_enter(
+        &self,
+        expected_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        self.write_input_confirmed(b"\r", expected_epoch, timeout)
+            .await
+    }
+
+    pub(crate) fn send_keys_guarded(
+        &self,
+        payload: &str,
+        expected_epoch: u64,
+    ) -> Result<(), TransportError> {
+        let data = translate_keys(payload);
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.try_input(PtyInput::Bytes {
+            data,
+            expected_epoch: Some(expected_epoch),
+            done: None,
+        })
     }
 
     /// Terminates the full PTY process tree and any surviving session members

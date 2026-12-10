@@ -66,7 +66,7 @@ wire_enum!(ControlOp, Status, {
     Status => "status", Observe => "observe", Enqueue => "enqueue", Hold => "hold",
     Release => "release", Stop => "stop", GoalSet => "goal.set", GoalClear => "goal.clear",
     GoalStatus => "goal.status", GoalAdvance => "goal.advance", SwitchMode => "switch_mode",
-    Wait => "wait", Attach => "attach", HookAdd => "hook.add", HookList => "hook.list",
+    Wait => "wait", Drain => "drain", Attach => "attach", HookAdd => "hook.add", HookList => "hook.list",
     HookRemove => "hook.remove", HookClear => "hook.clear", ReminderAdd => "reminder.add",
     ReminderList => "reminder.list", ReminderRemove => "reminder.remove",
     ReminderClear => "reminder.clear", ModelSet => "model.set", ModelRevert => "model.revert",

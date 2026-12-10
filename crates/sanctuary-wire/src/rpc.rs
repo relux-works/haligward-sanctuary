@@ -153,6 +153,8 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wait_timeout_ms: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub wait_stream: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_rows: u16,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_cols: u16,

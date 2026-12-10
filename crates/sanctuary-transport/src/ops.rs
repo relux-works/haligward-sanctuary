@@ -372,6 +372,23 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
                 util::RunnerLiveness::Dead => {}
             }
         }
+        if let Some(st) = p.state.as_ref().and_then(|s| s.starvation.as_ref()) {
+            let mut detail = format!(
+                "episode={} oldest_age_ms={} reason={}",
+                st.episode_id, st.oldest_age_ms, st.blocking_reason
+            );
+            if !st.last_escalation_error.is_empty() {
+                detail.push_str(&format!(" escalation_error={}", st.last_escalation_error));
+            }
+            findings.push(finding(
+                "QUEUE_STARVATION",
+                "error",
+                &execution,
+                "pending_interactive",
+                &detail,
+                "inspect pending_interactive, drain/wait, or clear blocking guard",
+            ));
+        }
         let hooks = p.state.as_ref().map(|s| s.wake_hooks.as_slice().to_vec()).unwrap_or_default();
         for hook in &hooks {
             if !hook.last_delivery_error.is_empty() {

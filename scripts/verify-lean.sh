@@ -32,16 +32,40 @@ mkdir -p "$ROOT_DIR/lean/SanctuaryCore"
 aeneas -backend lean -dest "$ROOT_DIR/lean/SanctuaryCore" "$ROOT_DIR/lean/sanctuary_core.llbc"
 
 echo "==> [3/4] Checking Lean 4 proof hygiene (0 sorry / 0 admit / 0 custom axiom / 0 noncomputable / 0 bv_decide / 0 native_decide)"
-if grep -rnE '\b(sorry|admit|bv_decide|native_decide)\b|^[[:space:]]*(noncomputable|axiom)\b' "$ROOT_DIR/lean/SanctuaryCore.lean" "$ROOT_DIR/lean/SanctuaryCore/" --include='*.lean'; then
-  echo "ERROR: Forbidden proof escape hatch or extraction axiom detected!" >&2
-  exit 1
-fi
+python3 - "$ROOT_DIR/lean/SanctuaryCore.lean" "$ROOT_DIR/lean/SanctuaryCore" <<'PY'
+import pathlib, re, sys
+pat = re.compile(r"\b(sorry|admit|bv_decide|native_decide)\b|^[ \t]*(noncomputable|axiom|opaque|unsafe|extern|implemented_by)\b", re.M)
+def strip_comments(src: str) -> str:
+    out, i, n, d = [], 0, len(src), 0
+    while i < n:
+        if d == 0 and src[i:i+2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif src[i:i+2] == "/-":
+            d += 1; i += 2
+        elif d > 0 and src[i:i+2] == "-/":
+            d -= 1; i += 2
+        elif d == 0:
+            out.append(src[i]); i += 1
+        else:
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+    return "".join(out)
+files = [pathlib.Path(sys.argv[1]), *sorted(pathlib.Path(sys.argv[2]).glob("*.lean"))]
+for f in files:
+    if f.is_file():
+        m = pat.search(strip_comments(f.read_text()))
+        if m:
+            sys.stderr.write(f"ERROR: Forbidden Lean construct {m.group(0)!r} in {f}\n")
+            sys.exit(1)
+PY
 if grep -rnE 'const[[:space:]].*=.*<<' "$ROOT_DIR/crates/sanctuary-core/src/" --include='*.rs'; then
   echo "ERROR: Shift constant detected in sanctuary-core (use precomputed hex literals per LRL-03)!" >&2
   exit 1
 fi
 
-echo "==> [4/4] Verifying all 11 Lean 4 safety theorems & CheckAxioms gate via lake build"
+echo "==> [4/4] Verifying all 20 Lean 4 safety theorems & CheckAxioms gate via lake build"
 (
   cd "$ROOT_DIR/lean"
   if [ ! -e ".lake/packages" ] && [ -n "$LAKE_CACHE" ] && [ -d "$LAKE_CACHE" ]; then
@@ -56,4 +80,4 @@ echo "==> [4/4] Verifying all 11 Lean 4 safety theorems & CheckAxioms gate via l
   fi
   lake build
 )
-echo "OK: sanctuary-core extracted and all 11 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"
+echo "OK: sanctuary-core extracted and all 20 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"

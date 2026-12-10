@@ -36,7 +36,7 @@ fn constants_and_closed_enums() -> TestResult {
         ),
         (69_633, 32_768, 262_144)
     );
-    assert_eq!(ControlOp::ALL.len(), 26);
+    assert_eq!(ControlOp::ALL.len(), 27);
     let expected = [
         "status",
         "observe",
@@ -50,6 +50,7 @@ fn constants_and_closed_enums() -> TestResult {
         "goal.advance",
         "switch_mode",
         "wait",
+        "drain",
         "attach",
         "hook.add",
         "hook.list",

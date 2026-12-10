@@ -7,6 +7,7 @@ use crate::{
 use sanctuary_store as store;
 use sanctuary_transport::{
     self as transport, ControlClient, DoctorOptions, UnstuckRule, UpOptions, WaitResult,
+    WaitStreamEvent,
 };
 use sanctuary_wire::*;
 use serde::Serialize;
@@ -141,6 +142,7 @@ pub async fn run(args: &[String]) -> Result<u8> {
         "doctor" => doctor(args).await,
         "up" => up(args).await,
         "wait" => wait(args).await,
+        "drain" => drain(args).await,
         "request" => {
             let f = parse(args, "socket timeout", "")?;
             let timeout = timeout(&f, "0", false)?;
@@ -877,16 +879,94 @@ pub(crate) fn wait_client_and_deadline(f: &Flags) -> Result<(ControlClient, Dura
     Ok((client, deadline))
 }
 
-async fn wait(args: &[String]) -> Result<u8> {
+fn write_and_flush(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+async fn drain(args: &[String]) -> Result<u8> {
     let f = parse(args, &format!("{COMMON} format"), "")?;
     let format = f.value("format", "json").trim().to_ascii_lowercase();
     if !["json", "text"].contains(&format.as_str()) {
         return Err(CliError::args("invalid_wait_format"));
     }
+    let client = client(&f, timeout(&f, "5s", false)?)?;
+    match client.drain_begin(&execution(&f)).await? {
+        Ok(offer) => {
+            let (code, text) = wait_output(
+                WaitResult::Delivered {
+                    delivery: offer.delivery().clone(),
+                    state: offer.state().clone(),
+                },
+                &format,
+            )?;
+            // Flush output BEFORE ACKing so a stdout error or crash never drops items.
+            write_and_flush(&text)?;
+            let _ = offer.ack().await?;
+            Ok(code)
+        }
+        Err(state) => {
+            if format == "json" {
+                let line = format!(
+                    "{}\n",
+                    to_go_json(&json!({
+                        "code": "empty",
+                        "execution": state.execution,
+                        "count": 0,
+                        "items": []
+                    }))?
+                );
+                write_and_flush(&line)?;
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn wait(args: &[String]) -> Result<u8> {
+    let f = parse(args, &format!("{COMMON} format"), "stream subscribe")?;
+    let format = f.value("format", "json").trim().to_ascii_lowercase();
+    if !["json", "text"].contains(&format.as_str()) {
+        return Err(CliError::args("invalid_wait_format"));
+    }
     let (client, deadline) = wait_client_and_deadline(&f)?;
+    if f.boolean("stream", false) || f.boolean("subscribe", false) {
+        let mut stream = client.wait_stream(&execution(&f), deadline).await?;
+        if format == "json" {
+            let armed = format!(
+                "{}\n",
+                to_go_json(&json!({
+                    "code": "armed",
+                    "execution": stream.armed_state().execution
+                }))?
+            );
+            write_and_flush(&armed)?;
+        }
+        while let Some(event) = stream.next_event().await? {
+            match event {
+                WaitStreamEvent::Batch { delivery, state } => {
+                    let delivery_id = delivery.delivery_id.clone();
+                    let (_, text) =
+                        wait_output(WaitResult::Delivered { delivery, state }, &format)?;
+                    // Print & flush BEFORE sending WaitAck so the consumer records
+                    // every batch before the host removes it.
+                    write_and_flush(&text)?;
+                    let _ = stream.ack(&delivery_id).await?;
+                }
+                WaitStreamEvent::Timeout { state } => {
+                    let (code, text) = wait_output(WaitResult::Timeout { state }, &format)?;
+                    write_and_flush(&text)?;
+                    return Ok(code);
+                }
+            }
+        }
+        return Ok(0);
+    }
     let result = client.wait(&execution(&f), deadline).await?;
     let (code, text) = wait_output(result, &format)?;
-    print!("{text}");
+    write_and_flush(&text)?;
     Ok(code)
 }
 fn csv(value: &str) -> Vec<String> {

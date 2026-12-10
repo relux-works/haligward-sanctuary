@@ -59,13 +59,15 @@ async fn run(args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, TransportEr
     let mut child = command
         .spawn()
         .map_err(|e| TransportError::coded("tmux_unavailable", e.to_string()))?;
-    if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(data).await?;
-        drop(pipe);
-    }
-    let output = tokio::time::timeout(TMUX_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| coded("tmux_timeout"))??;
+    let output = tokio::time::timeout(TMUX_TIMEOUT, async {
+        if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(data).await?;
+            drop(pipe);
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| coded("tmux_timeout"))??;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(TransportError::coded("tmux_command_failed", detail));
@@ -104,8 +106,25 @@ impl TmuxBackend {
             .is_ok()
     }
 
+    pub(crate) async fn active_pane_id(&self) -> Result<String, TransportError> {
+        let out = run(
+            &["display-message", "-p", "-t", &self.session, "#{pane_id}"],
+            None,
+        )
+        .await?;
+        let pane = String::from_utf8_lossy(&out).trim().to_owned();
+        if pane.is_empty() {
+            return Err(coded("tmux_pane_unavailable"));
+        }
+        Ok(pane)
+    }
+
     pub(crate) async fn capture_screen(&self) -> Result<String, TransportError> {
-        let out = run(&["capture-pane", "-p", "-t", &self.session], None).await?;
+        self.capture_pane(&self.session).await
+    }
+
+    pub(crate) async fn capture_pane(&self, target: &str) -> Result<String, TransportError> {
+        let out = run(&["capture-pane", "-p", "-t", target], None).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -121,28 +140,63 @@ impl TmuxBackend {
             .find_map(|l| l.trim().parse::<i64>().ok())
     }
 
+    /// Phase 1 of Tier-2 tmux delivery: loads and pastes the bracketed buffer
+    /// into the pinned `target` pane, returning the settle delay before Enter.
+    pub(crate) async fn paste_text(
+        &self,
+        target: &str,
+        buffer_id: &str,
+        text: &str,
+    ) -> Result<Duration, TransportError> {
+        let trimmed = text.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            return Ok(Duration::ZERO);
+        }
+        let name = format!("sanctuary-{}", sanitize_buffer_id(buffer_id));
+        run(&["load-buffer", "-b", &name, "-"], Some(trimmed.as_bytes())).await?;
+        if let Err(e) = run(
+            &["paste-buffer", "-d", "-p", "-b", &name, "-t", target],
+            None,
+        )
+        .await
+        {
+            let _ = run(&["delete-buffer", "-b", &name], None).await;
+            if e.code() == "tmux_timeout" {
+                return Err(coded("pty_write_uncertain"));
+            }
+            return Err(e);
+        }
+        let settle = (150 + trimmed.len() as u64 / 40).min(450);
+        Ok(Duration::from_millis(settle))
+    }
+
+    /// Phase 2 of Tier-2 tmux delivery: sends the submitting Enter key to the
+    /// pinned `target` pane.
+    pub(crate) async fn submit_enter(&self, target: &str) -> Result<(), TransportError> {
+        run(&["send-keys", "-t", target, "Enter"], None)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                if e.code() == "tmux_timeout" {
+                    coded("pty_write_uncertain")
+                } else {
+                    e
+                }
+            })
+    }
+
     /// Atomic delivery: stdin `load-buffer -b sanctuary-<id> -`, then
     /// `paste-buffer -d -p` (bracketed, auto-delete) and Enter.
     pub(crate) async fn paste(&self, buffer_id: &str, text: &str) -> Result<(), TransportError> {
-        let trimmed = text.trim_end_matches('\n');
-        if !trimmed.is_empty() {
-            let name = format!("sanctuary-{}", sanitize_buffer_id(buffer_id));
-            run(&["load-buffer", "-b", &name, "-"], Some(trimmed.as_bytes())).await?;
-            if let Err(e) = run(
-                &["paste-buffer", "-d", "-p", "-b", &name, "-t", &self.session],
-                None,
-            )
+        let target = self
+            .active_pane_id()
             .await
-            {
-                let _ = run(&["delete-buffer", "-b", &name], None).await;
-                return Err(e);
-            }
-            let settle = (150 + trimmed.len() as u64 / 40).min(450);
-            tokio::time::sleep(Duration::from_millis(settle)).await;
+            .unwrap_or_else(|_| self.session.clone());
+        let settle = self.paste_text(&target, buffer_id, text).await?;
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
         }
-        run(&["send-keys", "-t", &self.session, "Enter"], None)
-            .await
-            .map(|_| ())
+        self.submit_enter(&target).await
     }
 
     pub(crate) async fn send_keys(&self, payload: &str) -> Result<(), TransportError> {

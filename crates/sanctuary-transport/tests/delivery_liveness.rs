@@ -1,0 +1,391 @@
+//! Delivery-liveness, burst-coalescing, nonblocking `drain`, persistent
+//! `wait --stream`, and `model_only` core-to-shell seam equivalence tests.
+
+mod common;
+use common::*;
+use sanctuary_core::{
+    self as core, AccessMode, Fence, GuardCommand, InputState, MailboxState, SessionGuardState,
+};
+use sanctuary_transport::{DrainResult, WaitResult, WaitStreamEvent};
+use sanctuary_wire::{Notice, Request, WireFence, WireRecordState};
+use std::time::{Duration, Instant};
+
+async fn wait_for_waiters(cfg: &sanctuary_transport::HostConfig, n: i64) -> TestResult {
+    wait_state(cfg, Duration::from_secs(10), |s| s.wait_subscribers >= n).await?;
+    Ok(())
+}
+
+async fn rpc(cfg: &sanctuary_transport::HostConfig, op: &str) -> Result<sanctuary_wire::Response, Box<dyn std::error::Error>> {
+    let st = status(cfg).await?.state;
+    Ok(client(cfg)
+        .request(&Request {
+            op: op.to_owned(),
+            execution: st.execution,
+            epoch: st.epoch,
+            ..Request::default()
+        })
+        .await?)
+}
+
+// Claim: two notices arriving 80ms apart coalesce into one WaitDelivery batch
+// within the 300ms idle window (waking at deadline without a third arrival),
+// while an `--interrupt` notice bypasses the burst timer immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_coalescing_pairs_notices_and_interrupt_bypasses() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "burst-pair")?).await?;
+    let c = client(&host.cfg);
+    let waiter = tokio::spawn(async move { c.wait("burst-pair", Duration::from_secs(10)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+
+    let t0 = Instant::now();
+    assert_eq!(enqueue(&host.cfg, "b1", "first receipt").await?.code, "ok");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(enqueue(&host.cfg, "b2", "paired wakehook").await?.code, "ok");
+
+    match waiter.await?? {
+        WaitResult::Delivered { delivery, state } => {
+            let elapsed = t0.elapsed();
+            assert_eq!(delivery.items.len(), 2, "expected both notices coalesced: {:?}", delivery.items);
+            assert!(delivery.combined.contains("first receipt"));
+            assert!(delivery.combined.contains("paired wakehook"));
+            assert!(elapsed >= Duration::from_millis(320), "delivered too early ({elapsed:?})");
+            assert!(state.pending_interactive.is_empty());
+        }
+        WaitResult::Timeout { .. } => return Err("expected coalesced delivery".into()),
+    }
+
+    // Positive control for `--interrupt`: bypasses the 300ms burst timer.
+    let c2 = client(&host.cfg);
+    let waiter2 = tokio::spawn(async move { c2.wait("burst-pair", Duration::from_secs(10)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+    let st = status(&host.cfg).await?.state;
+    let t_int = Instant::now();
+    let resp = client(&host.cfg)
+        .request(&Request {
+            op: "enqueue".into(),
+            execution: st.execution,
+            epoch: st.epoch,
+            notice: Notice {
+                id: "int-fast".into(),
+                reference: "int-fast".into(),
+                prompt: "urgent interrupt".into(),
+                urgent: true,
+                interrupt: true,
+            },
+            ..Request::default()
+        })
+        .await?;
+    assert_eq!(resp.code, "ok");
+    match waiter2.await?? {
+        WaitResult::Delivered { delivery, .. } => {
+            assert_eq!(delivery.items.len(), 1);
+            assert!(delivery.items[0].interrupt);
+            assert!(
+                t_int.elapsed() < Duration::from_millis(250),
+                "interrupt did not bypass burst window: {:?}",
+                t_int.elapsed()
+            );
+        }
+        WaitResult::Timeout { .. } => return Err("expected immediate interrupt delivery".into()),
+    }
+
+    stop(host).await?;
+    Ok(())
+}
+
+// Claim: `drain` is strictly nonblocking (`Empty` when queue empty, immediate
+// two-phase delivery when queued), and persistent `wait --stream` emits an
+// explicit `armed` frame before backlog inspection and stays registered across
+// multiple ACKs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nonblocking_drain_and_persistent_wait_stream_armed() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "drain-stream")?).await?;
+    let c = client(&host.cfg);
+
+    // 1. Nonblocking drain on empty queue returns immediately.
+    let t0 = Instant::now();
+    match c.drain("drain-stream").await? {
+        DrainResult::Empty { state } => {
+            assert_eq!(state.execution, "drain-stream");
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        }
+        DrainResult::Delivered { .. } => return Err("expected empty drain".into()),
+    }
+
+    // 2. Open persistent wait_stream: receives `armed` immediately.
+    let mut stream = c
+        .wait_stream("drain-stream", Duration::from_secs(10))
+        .await?;
+    assert_eq!(stream.armed_state().execution, "drain-stream");
+    wait_for_waiters(&host.cfg, 1).await?;
+
+    // 3. Deliver batch 1, ACK, stay registered, deliver batch 2, ACK.
+    assert_eq!(enqueue(&host.cfg, "s1", "stream batch one").await?.code, "ok");
+    let Some(WaitStreamEvent::Batch { delivery: d1, .. }) = stream.next_event().await? else {
+        return Err("expected first stream batch".into());
+    };
+    assert_eq!(d1.combined, "stream batch one");
+    let after_ack1 = stream.ack(&d1.delivery_id).await?;
+    assert!(after_ack1.pending_interactive.is_empty());
+    assert!(after_ack1.wait_subscribers >= 1, "stream dropped registration after ACK");
+
+    assert_eq!(enqueue(&host.cfg, "s2", "stream batch two").await?.code, "ok");
+    let Some(WaitStreamEvent::Batch { delivery: d2, .. }) = stream.next_event().await? else {
+        return Err("expected second stream batch".into());
+    };
+    assert_eq!(d2.combined, "stream batch two");
+    let after_ack2 = stream.ack(&d2.delivery_id).await?;
+    assert!(after_ack2.pending_interactive.is_empty());
+    drop(stream);
+    wait_state(&host.cfg, Duration::from_secs(5), |s| s.wait_subscribers == 0).await?;
+
+    // 4. Pre-existing backlog queued while fence held: `armed` frame carries
+    // compact state (no leaked backlog), unacked stream drop preserves the
+    // item for replay, and `drain_begin` preserves on drop until ACKed.
+    assert_eq!(rpc(&host.cfg, "hold").await?.code, "ok");
+    let c_bg = client(&host.cfg);
+    let waiter = tokio::spawn(async move { c_bg.wait("drain-stream", Duration::from_millis(200)).await });
+    wait_for_waiters(&host.cfg, 1).await?;
+    assert_eq!(enqueue(&host.cfg, "d1", "drain backlog item").await?.code, "ok");
+    let _ = waiter.await?; // times out while fence held, leaving item queued
+    // Compact `empty` response while fence held must not leak queued items.
+    match c.drain_begin("drain-stream").await? {
+        Err(st) => assert!(st.pending_interactive.is_empty()),
+        Ok(_) => return Err("fence held should not claim drain".into()),
+    }
+    assert_eq!(rpc(&host.cfg, "release").await?.code, "ok");
+
+    // Pre-existing backlog on wait_stream: `armed` arrives first (compact),
+    // then batch arrives; dropping without ACK replays cleanly.
+    let mut s_pre = c
+        .wait_stream("drain-stream", Duration::from_secs(10))
+        .await?;
+    assert!(s_pre.armed_state().pending_interactive.is_empty());
+    let Some(WaitStreamEvent::Batch { delivery: unacked, .. }) = s_pre.next_event().await? else {
+        return Err("expected pre-existing backlog batch".into());
+    };
+    assert_eq!(unacked.combined, "drain backlog item");
+    drop(s_pre); // Drop WITHOUT ACK!
+    wait_state(&host.cfg, Duration::from_secs(5), |s| s.wait_subscribers == 0).await?;
+
+    // Unacked two-phase `drain_begin` drop also preserves the item.
+    match c.drain_begin("drain-stream").await? {
+        Ok(offer) => {
+            assert_eq!(offer.delivery().combined, "drain backlog item");
+            drop(offer); // Drop WITHOUT ACK!
+        }
+        Err(_) => return Err("unacked stream item was lost".into()),
+    }
+    match c.drain_begin("drain-stream").await? {
+        Ok(offer) => {
+            assert_eq!(offer.delivery().combined, "drain backlog item");
+            let state = offer.ack().await?;
+            assert!(state.pending_interactive.is_empty());
+        }
+        Err(_) => return Err("unacked drain offer was lost".into()),
+    }
+
+    stop(host).await?;
+    Ok(())
+}
+
+// Seam equivalence test (`model_only` proof binding): live Host guard RPCs
+// (`hold`, `release`, `freeze`, `unfreeze`, `stop`) match
+// `sanctuary_core::fence::apply_guard_command` field-for-field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "seam-guard")?).await?;
+    let initial = status(&host.cfg).await?.state;
+    let mut model = SessionGuardState {
+        fence: initial.fence.unwrap_or_default().into(),
+        pre_freeze_fence: initial.pre_freeze_fence.unwrap_or(WireFence::Open).into(),
+        input_state: initial.input_state.unwrap_or_default().into(),
+        access_mode: initial.access_mode.unwrap_or_default().into(),
+        frozen: initial.frozen,
+        stop_requested: initial.stop_requested,
+        security_stopped: initial.security_stopped,
+    };
+
+    let check_eq = |s: &sanctuary_wire::State, g: SessionGuardState, step: &str| {
+        assert_eq!(Fence::from(s.fence.unwrap_or_default()), g.fence, "{step}: fence");
+        let wire_pre: Fence = s.pre_freeze_fence.unwrap_or(WireFence::Open).into();
+        if g.frozen {
+            assert_eq!(wire_pre, g.pre_freeze_fence, "{step}: pre_freeze_fence");
+        }
+        assert_eq!(InputState::from(s.input_state.unwrap_or_default()), g.input_state, "{step}: input_state");
+        assert_eq!(s.frozen, g.frozen, "{step}: frozen");
+        assert_eq!(s.stop_requested, g.stop_requested, "{step}: stop_requested");
+        assert_eq!(s.security_stopped, g.security_stopped, "{step}: security_stopped");
+        assert_eq!(AccessMode::from(s.access_mode.unwrap_or_default()), g.access_mode, "{step}: access");
+    };
+
+    // Hold -> Freeze -> Unfreeze (restores Held) -> Release (opens) -> Stop.
+    model = core::apply_guard_command(model, GuardCommand::HoldFence)
+        .map_err(|e| format!("{e:?}"))?;
+    let r = rpc(&host.cfg, "hold").await?;
+    assert_eq!(r.code, "ok");
+    check_eq(&r.state, model, "hold");
+
+    model = core::apply_guard_command(model, GuardCommand::Freeze)
+        .map_err(|e| format!("{e:?}"))?;
+    let r = rpc(&host.cfg, "freeze").await?;
+    assert_eq!(r.code, "ok");
+    check_eq(&r.state, model, "freeze");
+
+    // Release while frozen must fail identically in core and host.
+    assert!(core::apply_guard_command(model, GuardCommand::ReleaseFence).is_err());
+    assert_eq!(rpc(&host.cfg, "release").await?.code, "session_frozen");
+
+    model = core::apply_guard_command(model, GuardCommand::Unfreeze)
+        .map_err(|e| format!("{e:?}"))?;
+    let r = rpc(&host.cfg, "unfreeze").await?;
+    assert_eq!(r.code, "ok");
+    check_eq(&r.state, model, "unfreeze");
+    assert_eq!(r.state.fence, Some(WireFence::Held));
+
+    model = core::apply_guard_command(model, GuardCommand::ReleaseFence)
+        .map_err(|e| format!("{e:?}"))?;
+    let r = rpc(&host.cfg, "release").await?;
+    assert_eq!(r.code, "ok");
+    check_eq(&r.state, model, "release");
+    assert_eq!(r.state.fence, Some(WireFence::Open));
+
+    // RequestStop matches `stop` RPC and refuses subsequent delivery.
+    model = core::apply_guard_command(model, GuardCommand::RequestStop)
+        .map_err(|e| format!("{e:?}"))?;
+    let r = rpc(&host.cfg, "stop").await?;
+    assert_eq!(r.code, "ok");
+    check_eq(&r.state, model, "stop");
+    assert!(core::admit_delivery(model).is_err());
+
+    // Security-stop latch and locked access immutability verified against core.
+    let sec = core::apply_guard_command(model, GuardCommand::TriggerSecurityStop)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(sec.security_stopped);
+    assert_eq!(sec.input_state, InputState::SecurityStop);
+    assert!(core::apply_guard_command(sec, GuardCommand::ReleaseFence).is_err());
+    let locked = core::apply_guard_command(
+        SessionGuardState {
+            access_mode: AccessMode::Locked,
+            ..model
+        },
+        GuardCommand::SetAccessMode(AccessMode::Local, AccessMode::Remote),
+    );
+    assert!(locked.is_err());
+
+    let _ = host.handle.await;
+    Ok(())
+}
+
+// Seam equivalence test (`model_only` proof binding): headless Host mailbox
+// compaction evicts exactly 1 `Applied` record when full, matching
+// `sanctuary_core::mailbox::compact_one_applied` + `enqueue_record`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seam_compact_one_applied_matches_host_mailbox_eviction() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "seam-mbx")?).await?;
+    for i in 1..=32u32 {
+        let r = enqueue(&host.cfg, &format!("m-{i}"), &format!("msg {i}")).await?;
+        assert_eq!(r.code, "ok", "enqueue {i}");
+    }
+    let full = wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.records.len() == 32 && s.records.iter().all(|r| r.state == WireRecordState::Applied)
+    })
+    .await?;
+    let before = MailboxState {
+        sequence: full.sequence,
+        record_count: u32::try_from(full.records.len())?,
+        applied_count: u32::try_from(
+            full.records
+                .iter()
+                .filter(|r| r.state == WireRecordState::Applied)
+                .count(),
+        )?,
+        max_records: 32,
+        notification_active: false,
+    };
+    let compacted = core::compact_one_applied(before).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(compacted.record_count, 31);
+    assert_eq!(compacted.applied_count, 31);
+    assert_eq!(compacted.sequence, before.sequence);
+
+    let expected = core::enqueue_record(before).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(expected.evicted_applied, 1);
+
+    let r33 = enqueue(&host.cfg, "m-33", "msg 33").await?;
+    assert_eq!(r33.code, "ok");
+    assert_eq!(r33.state.sequence, expected.assigned_sequence);
+    assert_eq!(r33.state.records.len(), usize::try_from(expected.state.record_count)?);
+    assert_eq!(r33.state.records.first().map(|r| r.sequence), Some(2));
+    assert_eq!(r33.state.records.last().map(|r| r.sequence), Some(33));
+
+    // Mixed-state & zero-evictable refusal seam check: hold fence on a fresh
+    // host after 1 Applied record, fill remaining 31 slots with Queued records
+    // (total 32 = 1 Applied + 31 Queued), verify enqueue #33 evicts ONLY the
+    // 1 Applied record (preserving all 31 Queued), and enqueue #34 refuses
+    // identically to `core::compact_one_applied` / `core::enqueue_record`!
+    stop(host).await?;
+    let home2 = tmp_home()?;
+    let host2 = start(cfg(home2.path(), "seam-mbx-mixed")?).await?;
+    assert_eq!(enqueue(&host2.cfg, "mx-1", "applied one").await?.code, "ok");
+    wait_state(&host2.cfg, Duration::from_secs(10), |s| {
+        s.records.len() == 1 && s.records[0].state == WireRecordState::Applied
+    })
+    .await?;
+    assert_eq!(rpc(&host2.cfg, "hold").await?.code, "ok");
+    for i in 2..=32u32 {
+        assert_eq!(
+            enqueue(&host2.cfg, &format!("mx-{i}"), &format!("queued {i}"))
+                .await?
+                .code,
+            "ok"
+        );
+    }
+    let mixed = status(&host2.cfg).await?.state;
+    let mixed_before = MailboxState {
+        sequence: mixed.sequence,
+        record_count: u32::try_from(mixed.records.len())?,
+        applied_count: 1,
+        max_records: 32,
+        notification_active: false,
+    };
+    let mixed_compacted =
+        core::compact_one_applied(mixed_before).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(mixed_compacted.record_count, 31);
+    assert_eq!(mixed_compacted.applied_count, 0);
+    let mixed_enq = core::enqueue_record(mixed_before).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(mixed_enq.evicted_applied, 1);
+
+    let r_mx33 = enqueue(&host2.cfg, "mx-33", "queued 33").await?;
+    assert_eq!(r_mx33.code, "ok");
+    assert_eq!(r_mx33.state.sequence, mixed_enq.assigned_sequence);
+    assert_eq!(r_mx33.state.records.len(), 32);
+    assert_eq!(r_mx33.state.records.first().map(|r| r.sequence), Some(2));
+    assert!(
+        r_mx33
+            .state
+            .records
+            .iter()
+            .all(|r| r.state == WireRecordState::Queued),
+        "live Queued record was erroneously evicted"
+    );
+
+    // Now 0 Applied records remain: BOTH core and live host MUST refuse #34.
+    let zero_evict = MailboxState {
+        sequence: r_mx33.state.sequence,
+        record_count: 32,
+        applied_count: 0,
+        max_records: 32,
+        notification_active: false,
+    };
+    assert!(core::compact_one_applied(zero_evict).is_err());
+    assert!(core::enqueue_record(zero_evict).is_err());
+    let r_mx34 = enqueue(&host2.cfg, "mx-34", "overflow 34").await?;
+    assert_ne!(r_mx34.code, "ok", "full queued mailbox must refuse compaction");
+
+    stop(host2).await?;
+    Ok(())
+}

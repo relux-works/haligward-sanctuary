@@ -446,14 +446,17 @@ fn conf_006_lean_theorems_are_gated() -> Result<(), String> {
         .filter_map(|part| part.split(|c: char| c.is_whitespace() || c == ']').next())
         .filter(|name| name.starts_with("SanctuaryCore.Proofs."))
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 20);
     assert_eq!(names, gated);
     for full in names {
         let short = full
             .strip_prefix("SanctuaryCore.Proofs.")
             .ok_or_else(|| format!("{full} is outside SanctuaryCore.Proofs"))?;
         assert!(
-            PROOFS.contains(&format!("theorem {short} ")),
+            PROOFS.contains(&format!("theorem {short} "))
+                || PROOFS.contains(&format!("theorem {short}\n"))
+                || PROOFS.contains(&format!("theorem {short}("))
+                || PROOFS.contains(&format!("theorem {short}:")),
             "{full} not defined"
         );
     }

@@ -4,7 +4,7 @@
 
 use crate::{
     HostConfig, TransportError,
-    host::{Host, Interactive},
+    host::{Host, Interactive, WaitClaim},
     ipc::{self, BoxIo, ListenAcl},
     pty::{
         BracketedPasteTracker, contains_full_screen_clear, ensure_replay_bracketed_paste,
@@ -36,7 +36,7 @@ const ATTACH_WRITE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
 const RESIZE_SETTLE_MAX: Duration = Duration::from_millis(80);
 const RESIZE_SETTLE_QUIET: Duration = Duration::from_millis(15);
 const RESIZE_SETTLE_BYTES: usize = 1024 * 1024;
-const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn io_timeout(host: &Host) -> Duration {
     if host.cfg.io_timeout.is_zero() {
@@ -267,7 +267,9 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         ControlOp::ModelRevert => host.op_model_revert(),
         ControlOp::Freeze => host.op_freeze(&req.reason).await,
         ControlOp::Unfreeze => host.op_unfreeze().await,
-        ControlOp::Wait | ControlOp::Attach => Err(coded("unsupported_operation")),
+        ControlOp::Wait | ControlOp::Drain | ControlOp::Attach => {
+            Err(coded("unsupported_operation"))
+        }
     };
     let code = match result {
         Ok(()) => "ok".to_owned(),
@@ -321,6 +323,10 @@ pub(super) async fn handle(host: Arc<Host>, io: BoxIo, permit: OwnedSemaphorePer
             drop(permit);
             serve_wait(host, reader, w, req).await;
         }
+        Some(ControlOp::Drain) => {
+            serve_drain(host, reader, w, req).await;
+            drop(permit);
+        }
         Some(ControlOp::Attach) => {
             drop(permit);
             serve_attach(host, reader, w, req).await;
@@ -341,6 +347,32 @@ struct WaiterGuard {
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         self.host.unregister_waiter(self.id);
+    }
+}
+
+struct ClaimTokenGuard {
+    host: Arc<Host>,
+    token: Option<u64>,
+}
+
+impl ClaimTokenGuard {
+    fn new(host: Arc<Host>, token: u64) -> Self {
+        Self {
+            host,
+            token: Some(token),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for ClaimTokenGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.host.release_claim(token);
+        }
     }
 }
 
@@ -384,8 +416,64 @@ fn spawn_attach_frame_reader(
     (rx, task)
 }
 
+/// Nonblocking two-phase `drain`: immediately claims one bounded batch if
+/// queued, requires `WaitAck` before removing claimed items, and returns
+/// `"empty"` immediately when nothing is claimable.
+async fn serve_drain<W: AsyncWrite + Unpin>(
+    host: Arc<Host>,
+    reader: BufReader<ReadHalf<BoxIo>>,
+    mut w: W,
+    req: Request,
+) {
+    let timeout = io_timeout(&host);
+    let compact = host.compact_control_snapshot();
+    if !req.execution.is_empty() && req.execution != compact.execution {
+        send_bounded_response(&mut w, response("stale_session", compact), timeout).await;
+        return;
+    }
+    if req.epoch > 0 && req.epoch != compact.epoch {
+        send_bounded_response(&mut w, response("stale_epoch", compact), timeout).await;
+        return;
+    }
+    if host.is_shutting_down() || host.is_poisoned() {
+        send_bounded_response(&mut w, response("host_unavailable", compact), timeout).await;
+        return;
+    }
+    let Some(offer) = host.claim_for_drain() else {
+        send_bounded_response(
+            &mut w,
+            response("empty", host.compact_control_snapshot()),
+            timeout,
+        )
+        .await;
+        return;
+    };
+    let mut claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
+    let (mut frames, reader_task) = spawn_frame_reader(reader);
+    if !send_raw(&mut w, &offer.frame, timeout).await {
+        reader_task.abort();
+        return;
+    }
+    if let Ok(Some(frame)) = tokio::time::timeout(timeout, frames.recv()).await
+        && let Ok(ack) = ipc::decode::<WaitAck>(&frame)
+        && ack.delivery_id == offer.delivery.delivery_id
+    {
+        let code = match host.ack_wait(offer.token, &offer.delivery.items) {
+            Ok(()) => "acked".to_owned(),
+            Err(e) => error_code(&e),
+        };
+        claim_guard.disarm();
+        send_bounded_response(&mut w, response(code, host.snapshot()), timeout).await;
+    }
+    reader_task.abort();
+}
+
 /// Tier-1 `wait`: deliver the queued interactive items, then require a
 /// matching `WaitAck` before removing them. Unacked items are retained.
+///
+/// When `req.wait_stream` is `true`, emits an immediate `"armed"` frame after
+/// waiter registration (before inspecting backlog) and stays registered across
+/// ACKs to stream subsequent bounded batches until timeout, EOF, or shutdown.
 async fn serve_wait<W: AsyncWrite + Unpin>(
     host: Arc<Host>,
     reader: BufReader<ReadHalf<BoxIo>>,
@@ -393,15 +481,20 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
     req: Request,
 ) {
     let timeout = io_timeout(&host);
-    let state = host.snapshot();
-    if !req.execution.is_empty() && req.execution != state.execution {
-        send_bounded_response(&mut w, response("stale_session", state), timeout).await;
+    let compact = host.compact_control_snapshot();
+    if !req.execution.is_empty() && req.execution != compact.execution {
+        send_bounded_response(&mut w, response("stale_session", compact), timeout).await;
         return;
     }
     let (id, notify) = match host.register_waiter() {
         Ok(v) => v,
         Err(e) => {
-            send_bounded_response(&mut w, response(error_code(&e), host.snapshot()), timeout).await;
+            send_bounded_response(
+                &mut w,
+                response(error_code(&e), host.compact_control_snapshot()),
+                timeout,
+            )
+            .await;
             return;
         }
     };
@@ -409,49 +502,122 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         host: host.clone(),
         id,
     };
+    if req.wait_stream
+        && !send_bounded_response(
+            &mut w,
+            response("armed", host.compact_control_snapshot()),
+            timeout,
+        )
+        .await
+    {
+        return;
+    }
     let (mut frames, reader_task) = spawn_frame_reader(reader);
     let deadline = (req.wait_timeout_ms > 0).then(|| {
         let ms = u64::try_from(req.wait_timeout_ms).unwrap_or(0);
         tokio::time::Instant::now() + Duration::from_millis(ms).min(MAX_WAIT)
     });
     let mut shutdown = host.shutdown_rx();
+    let mut bypass_burst = false;
+    let mut final_flush_used = false;
+    let timeout_state = |h: &Host| {
+        if req.wait_stream {
+            h.compact_control_snapshot()
+        } else {
+            h.snapshot()
+        }
+    };
     loop {
-        if let Some(offer) = host.claim_for_wait() {
-            if !send_raw(&mut w, &offer.frame, timeout).await {
-                host.release_wait();
-                break;
-            }
-            match tokio::time::timeout(timeout, frames.recv()).await {
-                Ok(Some(frame)) => match ipc::decode::<WaitAck>(&frame) {
-                    Ok(ack) if ack.delivery_id == offer.delivery.delivery_id => {
-                        let code = match host.ack_wait(&offer.delivery.items) {
-                            Ok(()) => "acked".to_owned(),
-                            Err(e) => error_code(&e),
-                        };
-                        send_bounded_response(&mut w, response(code, host.snapshot()), timeout)
-                            .await;
-                    }
-                    _ => host.release_wait(),
-                },
-                _ => host.release_wait(),
-            }
+        if let Some(d) = deadline
+            && tokio::time::Instant::now() >= d
+            && !bypass_burst
+        {
+            send_bounded_response(&mut w, response("timeout", timeout_state(&host)), timeout).await;
             break;
         }
-        let sleep = async {
+        let claim = host.claim_for_wait_with_burst(bypass_burst);
+        let was_final_flush = bypass_burst;
+        bypass_burst = false;
+        let burst_until = match claim {
+            WaitClaim::Offer(offer) => {
+                let mut claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
+                let ack_timeout = deadline.map_or(timeout, |d| {
+                    d.saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(250))
+                        .min(timeout)
+                });
+                if !send_raw(&mut w, &offer.frame, ack_timeout).await {
+                    break;
+                }
+                let acked = match tokio::time::timeout(ack_timeout, frames.recv()).await {
+                    Ok(Some(frame)) => match ipc::decode::<WaitAck>(&frame) {
+                        Ok(ack) if ack.delivery_id == offer.delivery.delivery_id => {
+                            let code = match host.ack_wait(offer.token, &offer.delivery.items) {
+                                Ok(()) => "acked".to_owned(),
+                                Err(e) => error_code(&e),
+                            };
+                            claim_guard.disarm();
+                            let ok = code == "acked";
+                            send_bounded_response(&mut w, response(code, host.snapshot()), timeout)
+                                .await
+                                && ok
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !req.wait_stream || !acked {
+                    break;
+                }
+                if was_final_flush {
+                    send_bounded_response(
+                        &mut w,
+                        response("timeout", timeout_state(&host)),
+                        timeout,
+                    )
+                    .await;
+                    break;
+                }
+                continue;
+            }
+            WaitClaim::CoalescingUntil(until) => Some(tokio::time::Instant::from_std(until)),
+            WaitClaim::None => None,
+        };
+        let caller_sleep = async {
             match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        let burst_sleep = async {
+            match burst_until {
                 Some(d) => tokio::time::sleep_until(d).await,
                 None => std::future::pending().await,
             }
         };
         tokio::select! {
             () = notify.notified() => {}
+            () = burst_sleep => {}
             frame = frames.recv() => {
                 if frame.is_none() {
                     break;
                 }
             }
-            () = sleep => {
-                send_bounded_response(&mut w, response("timeout", host.snapshot()), timeout).await;
+            () = caller_sleep => {
+                // If items are already queued inside a burst-coalesce window
+                // when the caller's deadline arrives, grant one final flush
+                // before emitting the terminal timeout frame.
+                if burst_until.is_some() && !final_flush_used {
+                    final_flush_used = true;
+                    bypass_burst = true;
+                    continue;
+                }
+                send_bounded_response(
+                    &mut w,
+                    response("timeout", timeout_state(&host)),
+                    timeout,
+                )
+                .await;
                 break;
             }
             () = crate::util::until_true(&mut shutdown) => break,
@@ -820,9 +986,14 @@ async fn accept_loop(
 async fn dispatcher(host: Arc<Host>) {
     let mut shutdown = host.shutdown_rx();
     loop {
+        let sleep_dur = host
+            .next_burst_wait()
+            .map_or(Duration::from_millis(250), |d| {
+                d.min(Duration::from_millis(250))
+            });
         tokio::select! {
             () = host.wake.notified() => {}
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            () = tokio::time::sleep(sleep_dur) => {}
             () = crate::util::until_true(&mut shutdown) => break,
         }
         if host.interactive().is_some() {

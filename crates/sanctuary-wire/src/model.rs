@@ -150,6 +150,10 @@ pub struct State {
     pub startup_attachments: Option<StartupAttachments>,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
     pub ingress: GoSlice<IngressStatus>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub starvation_episode_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starvation: Option<QueueStarvationFinding>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -233,6 +237,29 @@ pub struct InteractiveQueueItem {
     pub created_at: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub urgent: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub interrupt: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub first_pending_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueStarvationFinding {
+    pub episode_id: u64,
+    pub oldest_age_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blocking_reason: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub first_seen_at: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub escalated: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub escalation_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_escalation_error: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

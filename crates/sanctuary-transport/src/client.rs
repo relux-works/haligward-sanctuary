@@ -2,11 +2,13 @@
 //! TLS 1.3 mutual Ed25519. Responses decode additively (unknown fields OK).
 
 use crate::{
-    ControlEndpoint, TransportError, WaitResult,
+    ControlEndpoint, TransportError, WaitResult, WaitStreamEvent,
     ipc::{self, BoxIo},
     util::coded,
 };
-use sanctuary_wire::{AttachFrame, MAX_FRAME_BYTES, Request, Response, WaitAck};
+use sanctuary_wire::{
+    AttachFrame, MAX_FRAME_BYTES, Request, Response, State, WaitAck, WaitDelivery,
+};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
@@ -218,6 +220,294 @@ pub(crate) async fn wait(
         ("timeout", _) => Ok(WaitResult::Timeout { state: first.state }),
         (code, _) => Err(TransportError::coded(code, code)),
     }
+}
+
+pub(crate) struct DrainOfferInner {
+    pub(crate) delivery: WaitDelivery,
+    pub(crate) state: State,
+    reader: BufReader<ReadHalf<BoxIo>>,
+    writer: WriteHalf<BoxIo>,
+    timeout: Duration,
+}
+
+impl DrainOfferInner {
+    pub(crate) async fn ack(mut self) -> Result<State, TransportError> {
+        let ack = WaitAck {
+            delivery_id: self.delivery.delivery_id.clone(),
+        };
+        let frame = ipc::encode(&ack)?;
+        match tokio::time::timeout(self.timeout, async {
+            self.writer.write_all(&frame).await?;
+            self.writer.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => return Err(coded("host_request_unknown")),
+        }
+        let fin = read_response(&mut self.reader, Some(self.timeout)).await?;
+        if fin.code != "acked" {
+            return Err(TransportError::coded(fin.code.clone(), fin.code));
+        }
+        Ok(fin.state)
+    }
+}
+
+/// Nonblocking two-phase `drain`: returns `Ok(Ok(offer))` when a batch was
+/// claimed (caller flushes output before calling `offer.ack()`) or
+/// `Ok(Err(state))` when the queue is empty/ineligible.
+pub(crate) async fn drain_begin(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    execution: &str,
+) -> Result<Result<DrainOfferInner, State>, TransportError> {
+    let timeout = effective_io_timeout(timeout);
+    let mut io = connect(endpoint, timeout).await?;
+    let req = Request {
+        op: "drain".to_owned(),
+        execution: execution.to_owned(),
+        ..Request::default()
+    };
+    write_line(&mut io, sanctuary_wire::to_go_json(&req)?.as_bytes(), timeout).await?;
+    let (r, writer) = tokio::io::split(io);
+    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
+    let first = read_response(&mut reader, Some(timeout)).await?;
+    match (first.code.as_str(), first.wait_delivery) {
+        ("ok", Some(mut delivery)) => {
+            if delivery.combined.is_empty() && !delivery.items.is_empty() {
+                delivery.combined = crate::host::coalesce_items(&delivery.items);
+            }
+            Ok(Ok(DrainOfferInner {
+                delivery,
+                state: first.state,
+                reader,
+                writer,
+                timeout,
+            }))
+        }
+        ("empty", _) => Ok(Err(first.state)),
+        (code, _) => Err(TransportError::coded(code, code)),
+    }
+}
+
+async fn read_frame_cancel_safe(
+    reader: &mut BufReader<ReadHalf<BoxIo>>,
+    pending: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, TransportError> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            pending.clear();
+            return Err(coded("host_response_unknown"));
+        }
+        let (take, complete) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if pending.len().saturating_add(take) > MAX_FRAME_BYTES {
+            reader.consume(take);
+            pending.clear();
+            return Err(coded("frame_too_large"));
+        }
+        pending.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if complete {
+            let mut frame = std::mem::take(pending);
+            if frame.ends_with(b"\n") {
+                frame.pop();
+            }
+            if frame.ends_with(b"\r") {
+                frame.pop();
+            }
+            return Ok(Some(frame));
+        }
+    }
+}
+
+fn normalize_wait_timeout(wait_timeout: Duration) -> (i64, Option<Duration>) {
+    if wait_timeout.is_zero() {
+        return (0, None);
+    }
+    let clamped = wait_timeout.clamp(Duration::from_millis(1), crate::server::MAX_WAIT);
+    let ms = i64::try_from(clamped.as_millis()).unwrap_or(i64::MAX).max(1);
+    (ms, Some(clamped))
+}
+
+pub(crate) struct WaitStreamInner {
+    pub(crate) armed_state: State,
+    reader: BufReader<ReadHalf<BoxIo>>,
+    pending: Vec<u8>,
+    writer: WriteHalf<BoxIo>,
+    io_timeout: Duration,
+    deadline: Option<tokio::time::Instant>,
+    awaiting_ack: bool,
+    closed: bool,
+    broken: bool,
+}
+
+impl WaitStreamInner {
+    pub(crate) async fn next_event(&mut self) -> Result<Option<WaitStreamEvent>, TransportError> {
+        if self.broken {
+            return Err(coded("stream_disconnected"));
+        }
+        if self.closed {
+            return Ok(None);
+        }
+        if self.awaiting_ack {
+            return Err(coded("stream_ack_pending"));
+        }
+        let wait = self.deadline.map(|d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+                .saturating_add(self.io_timeout)
+        });
+        let raw = match wait {
+            Some(limit) => {
+                match tokio::time::timeout(
+                    limit,
+                    read_frame_cancel_safe(&mut self.reader, &mut self.pending),
+                )
+                .await
+                {
+                    Ok(Ok(opt)) => opt,
+                    Ok(Err(e)) => {
+                        self.broken = true;
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        self.broken = true;
+                        return Err(coded("host_response_unknown"));
+                    }
+                }
+            }
+            None => match read_frame_cancel_safe(&mut self.reader, &mut self.pending).await {
+                Ok(opt) => opt,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            },
+        };
+        let Some(frame) = raw else {
+            self.broken = true;
+            return Err(coded("stream_disconnected"));
+        };
+        let resp: Response = ipc::decode(&frame).map_err(|_| {
+            self.broken = true;
+            coded("host_response_unknown")
+        })?;
+        match (resp.code.as_str(), resp.wait_delivery) {
+            ("ok", Some(mut delivery)) => {
+                if delivery.combined.is_empty() && !delivery.items.is_empty() {
+                    delivery.combined = crate::host::coalesce_items(&delivery.items);
+                }
+                self.awaiting_ack = true;
+                Ok(Some(WaitStreamEvent::Batch {
+                    delivery,
+                    state: resp.state,
+                }))
+            }
+            ("timeout", _) => {
+                self.closed = true;
+                Ok(Some(WaitStreamEvent::Timeout { state: resp.state }))
+            }
+            (code, _) => {
+                self.broken = true;
+                Err(TransportError::coded(code, code))
+            }
+        }
+    }
+
+    pub(crate) async fn ack(&mut self, delivery_id: &str) -> Result<State, TransportError> {
+        if self.broken {
+            return Err(coded("stream_disconnected"));
+        }
+        let ack = WaitAck {
+            delivery_id: delivery_id.to_owned(),
+        };
+        let frame = ipc::encode(&ack)?;
+        match tokio::time::timeout(self.io_timeout, async {
+            self.writer.write_all(&frame).await?;
+            self.writer.flush().await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => {
+                self.broken = true;
+                return Err(coded("host_request_unknown"));
+            }
+        }
+        let fin_raw = match tokio::time::timeout(
+            self.io_timeout,
+            read_frame_cancel_safe(&mut self.reader, &mut self.pending),
+        )
+        .await
+        {
+            Ok(Ok(Some(f))) => f,
+            _ => {
+                self.broken = true;
+                return Err(coded("host_response_unknown"));
+            }
+        };
+        let fin: Response = ipc::decode(&fin_raw).map_err(|_| {
+            self.broken = true;
+            coded("host_response_unknown")
+        })?;
+        self.awaiting_ack = false;
+        if fin.code != "acked" {
+            self.broken = true;
+            return Err(TransportError::coded(fin.code.clone(), fin.code));
+        }
+        Ok(fin.state)
+    }
+}
+
+/// Persistent Tier-1 `wait --stream`: connects, waits for the explicit `"armed"`
+/// frame confirming waiter registration before backlog inspection, and returns
+/// the live stream handle.
+pub(crate) async fn wait_stream(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    execution: &str,
+    wait_timeout: Duration,
+) -> Result<WaitStreamInner, TransportError> {
+    let io_timeout = effective_io_timeout(timeout);
+    let (wait_timeout_ms, eff_timeout) = normalize_wait_timeout(wait_timeout);
+    let mut io = connect(endpoint, io_timeout).await?;
+    let req = Request {
+        op: "wait".to_owned(),
+        execution: execution.to_owned(),
+        wait_timeout_ms,
+        wait_stream: true,
+        ..Request::default()
+    };
+    write_line(
+        &mut io,
+        sanctuary_wire::to_go_json(&req)?.as_bytes(),
+        io_timeout,
+    )
+    .await?;
+    let (r, writer) = tokio::io::split(io);
+    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
+    let first = read_response(&mut reader, Some(io_timeout)).await?;
+    if first.code != "armed" {
+        return Err(TransportError::coded(first.code.clone(), first.code));
+    }
+    let deadline = eff_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d));
+    Ok(WaitStreamInner {
+        armed_state: first.state,
+        reader,
+        pending: Vec::new(),
+        writer,
+        io_timeout,
+        deadline,
+        awaiting_ack: false,
+        closed: false,
+        broken: false,
+    })
 }
 
 pub(crate) async fn attach(

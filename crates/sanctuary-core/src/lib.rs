@@ -9,6 +9,7 @@
 pub mod fence;
 pub mod goal;
 pub mod hooks;
+pub mod interactive;
 pub mod mailbox;
 pub mod reminders;
 pub mod types;
@@ -16,6 +17,7 @@ pub mod types;
 pub use fence::*;
 pub use goal::*;
 pub use hooks::*;
+pub use interactive::*;
 pub use mailbox::*;
 pub use reminders::*;
 pub use types::*;

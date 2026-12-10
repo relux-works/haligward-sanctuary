@@ -1,0 +1,106 @@
+{
+  "conformance_tests": {
+    "sanctuary-cli": [
+      "binary_args_config_and_env_are_isolated",
+      "cli_wait_default_zero_timeout_delivers_acks_and_exits_zero"
+    ],
+    "sanctuary-core-tests": [
+      "conf_006_lean_theorems_are_gated",
+      "queue_health_exact_boundaries_and_orthogonality"
+    ],
+    "sanctuary-store": [
+      "pending_marker_is_fail_closed_even_if_dangling"
+    ],
+    "sanctuary-transport": [
+      "crash_restart_preserves_survivors",
+      "detach_leaks_no_fds",
+      "interrupt_admits_before_esc_and_enforces_hard_guards",
+      "nonblocking_drain_and_persistent_wait_stream_armed",
+      "queue_starvation_persists_dedups_and_surfaces_in_doctor",
+      "seam_apply_guard_command_matches_host_guard_ops",
+      "seam_compact_one_applied_matches_host_mailbox_eviction",
+      "self_heal_busy_to_idle_requires_stable_ready_and_expired_authority",
+      "tier1_waiter_cannot_double_claim_during_tier2_paste",
+      "tier2_paste_aborts_before_enter_on_attach_input_and_freeze",
+      "tls_admits_authorized_and_rejects_unknown",
+      "two_phase_ack_removes_items"
+    ],
+    "sanctuary-wire": [
+      "go_computed_sha256_vectors",
+      "strict_inbound_including_nested_objects"
+    ]
+  },
+  "conformance_tests_count": 19,
+  "conformance_tests_executed": true,
+  "counts": {
+    "conformance_only": 15,
+    "gap": 0,
+    "proven": 39,
+    "rules_total": 54,
+    "specs": 2,
+    "theorems_check_axioms_gated": 20
+  },
+  "freshness_mode": "live",
+  "leaves": {
+    "aeneas_lean_sha256": "1ec273d7ea1c746b186b8aa66f157fb713cd7d2f751859908cdeed99e93f8905",
+    "check_axioms_sha256": "4c832c03724f7fff0d16880b7d31d8dd628e2016b4f6ba6cc079a959f25396bf",
+    "conformance_tests_count": 19,
+    "conformance_tests_executed": true,
+    "freshness_mode": "live",
+    "manifest_rules_sha256": "21361ca3a43d8ab94b1f888815d8fb2ddb65dfdbadbd396c3ec7d1e5794c5e82",
+    "proofs_lean_sha256": "4420e9f5c3ba66f67915c96555b90a6358bc99fcf4ccf97d83019febd7f28a43",
+    "rust_core_files_sha256": "3cb34b79f4cca9a6967ff893bcff58f693aa4f8e6b645a2d7b46e0edf278773a",
+    "shell_crates_sha256": "6a5ba79f69e6d439b877a7da4401bfa06d2d331691e16ee02c25c956a5a482a1",
+    "spec_revs": {
+      "FSPEC-001": "rev_rl4anataipfwoblwriijl77hne",
+      "SPEC-011": "rev_roiqcvpea6uhgsm6uk7tu5wrdu"
+    },
+    "spec_revs_sha256": "c5a3ebf4aa9a85238e4f9befedca6c1d823e95a3a735c85958fb8510b84c38f2",
+    "strict_fspec": true,
+    "strict_shell_seam": true,
+    "test_crates_sha256": "3b3863f5199a54dd8094faf5845cb0699f309860ecf91e8e8b8bf64247a7a5bc",
+    "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
+  },
+  "project": "haligward-sanctuary",
+  "proof_tree_sha256": "408c9b0a08dcc3e040688e3bfd5699cf5b2ba96c701f02bf39f1b6fd81456bb7",
+  "schema_version": 2,
+  "shell_seam_audit": {
+    "binding_counts": {
+      "direct_call": 37,
+      "model_only": 2,
+      "unclassified": 0
+    },
+    "shell_crates_audited": [
+      "sanctuary-cli",
+      "sanctuary-store",
+      "sanctuary-transport",
+      "sanctuary-wire"
+    ],
+    "unaudited_dependent_crates": [],
+    "unproven_called_core_fns": []
+  },
+  "theorems": [
+    "SanctuaryCore.Proofs.access_rank_total_order_soundness",
+    "SanctuaryCore.Proofs.fence_delivery_safety",
+    "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+    "SanctuaryCore.Proofs.freeze_unfreeze_fence_roundtrip",
+    "SanctuaryCore.Proofs.goal_active_guard_soundness",
+    "SanctuaryCore.Proofs.goal_chain_progress_and_termination",
+    "SanctuaryCore.Proofs.input_state_reconcile_soundness",
+    "SanctuaryCore.Proofs.interactive_decision_totality_and_exact_admission",
+    "SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety",
+    "SanctuaryCore.Proofs.mailbox_batch_compaction_zero_loss",
+    "SanctuaryCore.Proofs.mailbox_compaction_zero_loss",
+    "SanctuaryCore.Proofs.mailbox_mark_applied_and_enqueue_progress",
+    "SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic",
+    "SanctuaryCore.Proofs.queue_health_exact_thresholds_and_starvation_orthogonality",
+    "SanctuaryCore.Proofs.quiescence_guard_soundness",
+    "SanctuaryCore.Proofs.reminder_due_and_retention_soundness",
+    "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness",
+    "SanctuaryCore.Proofs.security_stop_and_locked_irreversible",
+    "SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility",
+    "SanctuaryCore.Proofs.wakehook_dedup_and_once_safety"
+  ],
+  "verification_mode": "online",
+  "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
+}

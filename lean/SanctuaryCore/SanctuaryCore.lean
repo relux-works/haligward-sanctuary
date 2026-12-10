@@ -1187,6 +1187,529 @@ def hooks.settle_wake_hook
       }
   | types.DeliveryOutcome.Failed => ok { state := hook, remove := false }
 
+/-- [sanctuary_core::interactive::STARVATION_WARN_MS]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 12:0-12:43
+    Visibility: public -/
+@[global_simps, irreducible]
+def interactive.STARVATION_WARN_MS : Std.U64 := 60000#u64
+
+/-- [sanctuary_core::interactive::STARVATION_CRITICAL_MS]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 14:0-14:48
+    Visibility: public -/
+@[global_simps, irreducible]
+def interactive.STARVATION_CRITICAL_MS : Std.U64 := 180000#u64
+
+/-- [sanctuary_core::interactive::ChildAuthority]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 19:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.ChildAuthority where
+| AbsentOrExpired : interactive.ChildAuthority
+| AllowsIdle : interactive.ChildAuthority
+| InhibitsInput : interactive.ChildAuthority
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::ChildAuthority}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 18:9-18:14
+    Visibility: public -/
+def interactive.ChildAuthority.Insts.CoreCloneClone.clone
+  (self : interactive.ChildAuthority) : Result interactive.ChildAuthority := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::ChildAuthority}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 18:9-18:14 -/
+@[reducible]
+def interactive.ChildAuthority.Insts.CoreCloneClone : core.clone.Clone
+  interactive.ChildAuthority := {
+  clone := interactive.ChildAuthority.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::ChildAuthority}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 18:16-18:20 -/
+@[reducible]
+def interactive.ChildAuthority.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.ChildAuthority := {
+  cloneInst := interactive.ChildAuthority.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::PromptEvidence]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 31:0-41:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.PromptEvidence where
+| Unavailable : interactive.PromptEvidence
+| Ineligible : interactive.PromptEvidence
+| CurrentReady : interactive.PromptEvidence
+| StableReady : interactive.PromptEvidence
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::PromptEvidence}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 30:9-30:14
+    Visibility: public -/
+def interactive.PromptEvidence.Insts.CoreCloneClone.clone
+  (self : interactive.PromptEvidence) : Result interactive.PromptEvidence := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::PromptEvidence}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 30:9-30:14 -/
+@[reducible]
+def interactive.PromptEvidence.Insts.CoreCloneClone : core.clone.Clone
+  interactive.PromptEvidence := {
+  clone := interactive.PromptEvidence.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::PromptEvidence}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 30:16-30:20 -/
+@[reducible]
+def interactive.PromptEvidence.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.PromptEvidence := {
+  cloneInst := interactive.PromptEvidence.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::PtyAction]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 46:0-50:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.PtyAction where
+| Hold : interactive.PtyAction
+| DeliverNow : interactive.PtyAction
+| SelfHealIdleAndDeliver : interactive.PtyAction
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::PtyAction}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 45:9-45:14
+    Visibility: public -/
+def interactive.PtyAction.Insts.CoreCloneClone.clone
+  (self : interactive.PtyAction) : Result interactive.PtyAction := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::PtyAction}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 45:9-45:14 -/
+@[reducible]
+def interactive.PtyAction.Insts.CoreCloneClone : core.clone.Clone
+  interactive.PtyAction := {
+  clone := interactive.PtyAction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::PtyAction}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 45:16-45:20 -/
+@[reducible]
+def interactive.PtyAction.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.PtyAction := {
+  cloneInst := interactive.PtyAction.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::QueueHealth]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 55:0-59:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.QueueHealth where
+| Clear : interactive.QueueHealth
+| Warning : interactive.QueueHealth
+| Starved : interactive.QueueHealth
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::QueueHealth}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 54:9-54:14
+    Visibility: public -/
+def interactive.QueueHealth.Insts.CoreCloneClone.clone
+  (self : interactive.QueueHealth) : Result interactive.QueueHealth := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::QueueHealth}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 54:9-54:14 -/
+@[reducible]
+def interactive.QueueHealth.Insts.CoreCloneClone : core.clone.Clone
+  interactive.QueueHealth := {
+  clone := interactive.QueueHealth.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::QueueHealth}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 54:16-54:20 -/
+@[reducible]
+def interactive.QueueHealth.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.QueueHealth := {
+  cloneInst := interactive.QueueHealth.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::InteractiveProbe]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 64:0-76:1
+    Visibility: public -/
+structure interactive.InteractiveProbe where
+  guard : fence.SessionGuardState
+  oldest_pending_age_ms : Option Std.U64
+  wait_subscribers : Std.U32
+  auto_delivery : Bool
+  attach_input_cooling_down : Bool
+  host_available : Bool
+  claim_available : Bool
+  eligible_batch_due : Bool
+  child_authority : interactive.ChildAuthority
+  prompt : interactive.PromptEvidence
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveProbe}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14
+    Visibility: public -/
+def interactive.InteractiveProbe.Insts.CoreCloneClone.clone
+  (self : interactive.InteractiveProbe) :
+  Result interactive.InteractiveProbe
+  := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveProbe}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14 -/
+@[reducible]
+def interactive.InteractiveProbe.Insts.CoreCloneClone : core.clone.Clone
+  interactive.InteractiveProbe := {
+  clone := interactive.InteractiveProbe.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::InteractiveProbe}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:16-63:20 -/
+@[reducible]
+def interactive.InteractiveProbe.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.InteractiveProbe := {
+  cloneInst := interactive.InteractiveProbe.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::InteractiveDecision]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 81:0-84:1
+    Visibility: public -/
+structure interactive.InteractiveDecision where
+  action : interactive.PtyAction
+  health : interactive.QueueHealth
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveDecision}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:9-80:14
+    Visibility: public -/
+def interactive.InteractiveDecision.Insts.CoreCloneClone.clone
+  (self : interactive.InteractiveDecision) :
+  Result interactive.InteractiveDecision
+  := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveDecision}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:9-80:14 -/
+@[reducible]
+def interactive.InteractiveDecision.Insts.CoreCloneClone : core.clone.Clone
+  interactive.InteractiveDecision := {
+  clone := interactive.InteractiveDecision.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::InteractiveDecision}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:16-80:20 -/
+@[reducible]
+def interactive.InteractiveDecision.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.InteractiveDecision := {
+  cloneInst := interactive.InteractiveDecision.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::StarvationEpisodeState]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 89:0-93:1
+    Visibility: public -/
+structure interactive.StarvationEpisodeState where
+  active : Bool
+  episode_id : Std.U64
+  escalated : Bool
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisodeState}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14
+    Visibility: public -/
+def interactive.StarvationEpisodeState.Insts.CoreCloneClone.clone
+  (self : interactive.StarvationEpisodeState) :
+  Result interactive.StarvationEpisodeState
+  := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisodeState}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14 -/
+@[reducible]
+def interactive.StarvationEpisodeState.Insts.CoreCloneClone : core.clone.Clone
+  interactive.StarvationEpisodeState := {
+  clone := interactive.StarvationEpisodeState.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationEpisodeState}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:16-88:20 -/
+@[reducible]
+def interactive.StarvationEpisodeState.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.StarvationEpisodeState := {
+  cloneInst := interactive.StarvationEpisodeState.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::StarvationStepAction]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 98:0-103:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.StarvationStepAction where
+| None : interactive.StarvationStepAction
+| PersistFinding : interactive.StarvationStepAction
+| PersistAndEscalate : interactive.StarvationStepAction
+| ClearFinding : interactive.StarvationStepAction
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepAction}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14
+    Visibility: public -/
+def interactive.StarvationStepAction.Insts.CoreCloneClone.clone
+  (self : interactive.StarvationStepAction) :
+  Result interactive.StarvationStepAction
+  := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepAction}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14 -/
+@[reducible]
+def interactive.StarvationStepAction.Insts.CoreCloneClone : core.clone.Clone
+  interactive.StarvationStepAction := {
+  clone := interactive.StarvationStepAction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationStepAction}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:16-97:20 -/
+@[reducible]
+def interactive.StarvationStepAction.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.StarvationStepAction := {
+  cloneInst := interactive.StarvationStepAction.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::StarvationStepOutcome]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 108:0-111:1
+    Visibility: public -/
+structure interactive.StarvationStepOutcome where
+  state : interactive.StarvationEpisodeState
+  action : interactive.StarvationStepAction
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepOutcome}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:9-107:14
+    Visibility: public -/
+def interactive.StarvationStepOutcome.Insts.CoreCloneClone.clone
+  (self : interactive.StarvationStepOutcome) :
+  Result interactive.StarvationStepOutcome
+  := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepOutcome}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:9-107:14 -/
+@[reducible]
+def interactive.StarvationStepOutcome.Insts.CoreCloneClone : core.clone.Clone
+  interactive.StarvationStepOutcome := {
+  clone := interactive.StarvationStepOutcome.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationStepOutcome}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:16-107:20 -/
+@[reducible]
+def interactive.StarvationStepOutcome.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.StarvationStepOutcome := {
+  cloneInst := interactive.StarvationStepOutcome.Insts.CoreCloneClone
+}
+
+/-- [sanctuary_core::interactive::classify_queue_health]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 116:0-129:1
+    Visibility: public -/
+def interactive.classify_queue_health
+  (oldest_pending_age_ms : Option Std.U64) :
+  Result interactive.QueueHealth
+  := do
+  match oldest_pending_age_ms with
+  | none => ok interactive.QueueHealth.Clear
+  | some age_ms =>
+    if age_ms >= interactive.STARVATION_CRITICAL_MS
+    then ok interactive.QueueHealth.Starved
+    else
+      if age_ms >= interactive.STARVATION_WARN_MS
+      then ok interactive.QueueHealth.Warning
+      else ok interactive.QueueHealth.Clear
+
+/-- [sanctuary_core::interactive::heal_busy_to_idle]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 137:0-146:1
+    Visibility: public -/
+def interactive.heal_busy_to_idle
+  (guard : fence.SessionGuardState) :
+  Result (core.result.Result fence.SessionGuardState types.CoreError)
+  := do
+  match guard.input_state with
+  | types.InputState.Idle =>
+    ok (core.result.Result.Err types.CoreError.InputIneligible)
+  | types.InputState.Busy =>
+    let r ← fence.set_input_state guard types.InputState.Idle
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← fence.admit_delivery val
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok val)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          fence.SessionGuardState (core.convert.FromSame types.CoreError)
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        fence.SessionGuardState (core.convert.FromSame types.CoreError)
+        residual
+  | types.InputState.Draft =>
+    ok (core.result.Result.Err types.CoreError.InputIneligible)
+  | types.InputState.Approval =>
+    ok (core.result.Result.Err types.CoreError.InputIneligible)
+  | types.InputState.Unknown =>
+    ok (core.result.Result.Err types.CoreError.InputIneligible)
+  | types.InputState.SecurityStop =>
+    ok (core.result.Result.Err types.CoreError.InputIneligible)
+
+/-- [sanctuary_core::interactive::pty_preconditions_met]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 148:0-155:1 -/
+def interactive.pty_preconditions_met
+  (probe : interactive.InteractiveProbe) : Result Bool := do
+  if probe.host_available
+  then
+    if probe.claim_available
+    then
+      if probe.eligible_batch_due
+      then
+        if probe.auto_delivery
+        then
+          if probe.wait_subscribers = 0#u32
+          then ok (¬ probe.attach_input_cooling_down)
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [sanctuary_core::interactive::decide_pty_action]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 157:0-194:1 -/
+def interactive.decide_pty_action
+  (probe : interactive.InteractiveProbe) : Result interactive.PtyAction := do
+  let b ← interactive.pty_preconditions_met probe
+  if b
+  then
+    match probe.oldest_pending_age_ms with
+    | none => ok interactive.PtyAction.Hold
+    | some _ =>
+      let r ← fence.admit_delivery probe.guard
+      match r with
+      | core.result.Result.Ok _ =>
+        let auth_ok ←
+          match probe.child_authority with
+          | interactive.ChildAuthority.AbsentOrExpired => ok true
+          | interactive.ChildAuthority.AllowsIdle => ok true
+          | interactive.ChildAuthority.InhibitsInput => ok false
+        let prompt_ok ←
+          match probe.prompt with
+          | interactive.PromptEvidence.Unavailable => ok false
+          | interactive.PromptEvidence.Ineligible => ok false
+          | interactive.PromptEvidence.CurrentReady => ok true
+          | interactive.PromptEvidence.StableReady => ok true
+        if auth_ok
+        then
+          if prompt_ok
+          then ok interactive.PtyAction.DeliverNow
+          else ok interactive.PtyAction.Hold
+        else ok interactive.PtyAction.Hold
+      | core.result.Result.Err _ =>
+        let heal_evidence ←
+          match probe.child_authority with
+          | interactive.ChildAuthority.AbsentOrExpired =>
+            match probe.prompt with
+            | interactive.PromptEvidence.Unavailable => ok false
+            | interactive.PromptEvidence.Ineligible => ok false
+            | interactive.PromptEvidence.CurrentReady => ok false
+            | interactive.PromptEvidence.StableReady => ok true
+          | interactive.ChildAuthority.AllowsIdle => ok false
+          | interactive.ChildAuthority.InhibitsInput => ok false
+        if heal_evidence
+        then
+          let r1 ← interactive.heal_busy_to_idle probe.guard
+          match r1 with
+          | core.result.Result.Ok _ =>
+            ok interactive.PtyAction.SelfHealIdleAndDeliver
+          | core.result.Result.Err _ => ok interactive.PtyAction.Hold
+        else ok interactive.PtyAction.Hold
+  else ok interactive.PtyAction.Hold
+
+/-- [sanctuary_core::interactive::decide_interactive]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 197:0-201:1
+    Visibility: public -/
+def interactive.decide_interactive
+  (probe : interactive.InteractiveProbe) :
+  Result interactive.InteractiveDecision
+  := do
+  let health ← interactive.classify_queue_health probe.oldest_pending_age_ms
+  let action ← interactive.decide_pty_action probe
+  ok { action, health }
+
+/-- [sanctuary_core::types::MAX_U64]
+    Source: 'crates/sanctuary-core/src/types.rs', lines 3:0-3:47
+    Visibility: public -/
+@[global_simps, irreducible]
+def types.MAX_U64 : Std.U64 := 18446744073709551615#u64
+
+/-- [sanctuary_core::interactive::step_starvation_episode]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 211:0-273:1
+    Visibility: public -/
+def interactive.step_starvation_episode
+  (state : interactive.StarvationEpisodeState)
+  (health : interactive.QueueHealth) :
+  Result interactive.StarvationStepOutcome
+  := do
+  match health with
+  | interactive.QueueHealth.Clear =>
+    if state.active
+    then
+      ok
+        {
+          state := { state with active := false, escalated := false },
+          action := interactive.StarvationStepAction.ClearFinding
+        }
+    else
+      ok
+        {
+          state := { state with escalated := false },
+          action := interactive.StarvationStepAction.None
+        }
+  | interactive.QueueHealth.Warning =>
+    if state.active
+    then
+      ok
+        {
+          state := { state with active := false, escalated := false },
+          action := interactive.StarvationStepAction.ClearFinding
+        }
+    else
+      ok
+        {
+          state := { state with escalated := false },
+          action := interactive.StarvationStepAction.None
+        }
+  | interactive.QueueHealth.Starved =>
+    if state.active
+    then
+      if state.escalated
+      then
+        ok { state, action := interactive.StarvationStepAction.PersistFinding }
+      else
+        ok
+          {
+            state := { state with escalated := true },
+            action := interactive.StarvationStepAction.PersistAndEscalate
+          }
+    else
+      if state.episode_id = types.MAX_U64
+      then
+        ok
+          {
+            state :=
+              { active := true, episode_id := types.MAX_U64, escalated := true
+              },
+            action := interactive.StarvationStepAction.PersistAndEscalate
+          }
+      else
+        let next_id ← state.episode_id + 1#u64
+        ok
+          {
+            state :=
+              { active := true, episode_id := next_id, escalated := true },
+            action := interactive.StarvationStepAction.PersistAndEscalate
+          }
+
 /-- [sanctuary_core::mailbox::MailboxState]
     Source: 'crates/sanctuary-core/src/mailbox.rs', lines 14:0-25:1
     Visibility: public -/
@@ -1280,12 +1803,6 @@ def mailbox.RoomOutcome.Insts.CoreMarkerCopy : core.marker.Copy
   mailbox.RoomOutcome := {
   cloneInst := mailbox.RoomOutcome.Insts.CoreCloneClone
 }
-
-/-- [sanctuary_core::types::MAX_U64]
-    Source: 'crates/sanctuary-core/src/types.rs', lines 3:0-3:47
-    Visibility: public -/
-@[global_simps, irreducible]
-def types.MAX_U64 : Std.U64 := 18446744073709551615#u64
 
 /-- [sanctuary_core::mailbox::check_sequence_available]:
     Source: 'crates/sanctuary-core/src/mailbox.rs', lines 47:0-53:1

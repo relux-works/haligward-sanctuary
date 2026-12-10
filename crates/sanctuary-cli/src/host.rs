@@ -210,6 +210,8 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         detach_key,
         interactive_delivery,
         attach_input_cooldown: transport::DEFAULT_ATTACH_INPUT_COOLDOWN,
+        burst_coalesce_idle: transport::DEFAULT_BURST_COALESCE_IDLE,
+        burst_coalesce_max: transport::DEFAULT_BURST_COALESCE_MAX,
         cmd: f.optional("cmd"),
         tmux_session: f.optional("tmux-session"),
         runner_pid: (runner_pid > 0).then_some(runner_pid),
