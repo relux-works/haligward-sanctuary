@@ -17,7 +17,7 @@ fn ready_probe() -> InteractiveProbe {
         guard: open_idle_guard(),
         oldest_pending_age_ms: Some(1_000),
         wait_subscribers: 0,
-        auto_delivery: true,
+        delivery_policy: DeliveryPolicy::Auto,
         attach_input_cooling_down: false,
         host_available: true,
         claim_available: true,
@@ -42,6 +42,12 @@ fn queue_health_exact_boundaries_and_orthogonality() {
     p.oldest_pending_age_ms = Some(STARVATION_CRITICAL_MS);
     let d = decide_interactive(p);
     assert_eq!(d.action, PtyAction::DeliverNow);
+    assert_eq!(d.health, QueueHealth::Starved);
+
+    p.guard.input_state = InputState::Busy;
+    p.prompt = PromptEvidence::StableReady;
+    let d = decide_interactive(p);
+    assert_eq!(d.action, PtyAction::SelfHealIdleAndDeliver);
     assert_eq!(d.health, QueueHealth::Starved);
 
     // Waiters present or frozen still classify Starved.
@@ -94,7 +100,15 @@ fn deliver_now_and_self_heal_positive_and_negative_gates() {
         q.guard.input_state = state;
         q.oldest_pending_age_ms = Some(MAX_U64);
         assert_eq!(decide_interactive(q).action, PtyAction::Hold);
-        assert!(heal_busy_to_idle(q.guard).is_err());
+        q.guard.stop_requested = true;
+        let expected = if state == InputState::SecurityStop {
+            CoreError::SecurityStopped
+        } else {
+            CoreError::InputIneligible
+        };
+        assert_eq!(heal_busy_to_idle(q.guard), Err(expected));
+        q.guard.security_stopped = true;
+        assert_eq!(heal_busy_to_idle(q.guard), Err(CoreError::SecurityStopped));
     }
 
     // Hard guards force Hold even at max age + StableReady.
@@ -106,7 +120,7 @@ fn deliver_now_and_self_heal_positive_and_negative_gates() {
         |q| q.guard.fence = Fence::Held,
         |q| q.guard.fence = Fence::Unknown,
         |q| q.attach_input_cooling_down = true,
-        |q| q.auto_delivery = false,
+        |q| q.delivery_policy = DeliveryPolicy::WaitOnly,
         |q| q.wait_subscribers = 1,
         |q| q.claim_available = false,
         |q| q.host_available = false,
@@ -121,29 +135,38 @@ fn deliver_now_and_self_heal_positive_and_negative_gates() {
 
 #[test]
 fn starvation_episode_dedup_and_reemission() {
-    let s0 = StarvationEpisodeState {
-        active: false,
-        episode_id: 0,
-        escalated: false,
-    };
-    let o1 = step_starvation_episode(s0, QueueHealth::Starved);
-    assert_eq!(o1.action, StarvationStepAction::PersistAndEscalate);
-    assert_eq!(o1.state.episode_id, 1);
-    assert!(o1.state.active && o1.state.escalated);
+    use StarvationEpisode::{ActiveEscalated, ActiveUnescalated, Inactive};
+    use StarvationStepAction::{ClearFinding, PersistAndEscalate, PersistFinding};
 
-    // Repeated starved ticks retain episode_id=1 and never re-escalate.
-    let o2 = step_starvation_episode(o1.state, QueueHealth::Starved);
-    assert_eq!(o2.action, StarvationStepAction::PersistFinding);
-    assert_eq!(o2.state, o1.state);
-
-    // Recovery clears active flag while keeping episode_id monotonic.
-    let o3 = step_starvation_episode(o2.state, QueueHealth::Clear);
-    assert_eq!(o3.action, StarvationStepAction::ClearFinding);
-    assert!(!o3.state.active && !o3.state.escalated);
-    assert_eq!(o3.state.episode_id, 1);
-
-    // Subsequent independent starvation allocates episode_id=2 and escalates once.
-    let o4 = step_starvation_episode(o3.state, QueueHealth::Starved);
-    assert_eq!(o4.action, StarvationStepAction::PersistAndEscalate);
-    assert_eq!(o4.state.episode_id, 2);
+    for id in [0, MAX_U64 - 1, MAX_U64] {
+        let inactive = Inactive {
+            last_episode_id: id,
+        };
+        let retry = ActiveUnescalated { episode_id: id };
+        let active = ActiveEscalated { episode_id: id };
+        for health in [QueueHealth::Warning, QueueHealth::Clear] {
+            let cleared = step_starvation_episode(inactive, health);
+            assert_eq!(cleared.state, inactive);
+            assert_eq!(cleared.action, StarvationStepAction::None);
+            for state in [retry, active] {
+                let recovery = step_starvation_episode(state, health);
+                assert_eq!(recovery.state, inactive);
+                assert_eq!(recovery.action, ClearFinding);
+                let fresh = step_starvation_episode(recovery.state, QueueHealth::Starved);
+                assert_eq!(fresh.action, PersistAndEscalate);
+                assert_eq!(
+                    fresh.state,
+                    ActiveEscalated {
+                        episode_id: id.saturating_add(1)
+                    }
+                );
+            }
+        }
+        let resumed = step_starvation_episode(retry, QueueHealth::Starved);
+        assert_eq!(resumed.state, active);
+        assert_eq!(resumed.action, PersistAndEscalate);
+        let repeated = step_starvation_episode(resumed.state, QueueHealth::Starved);
+        assert_eq!(repeated.state, active);
+        assert_eq!(repeated.action, PersistFinding);
+    }
 }

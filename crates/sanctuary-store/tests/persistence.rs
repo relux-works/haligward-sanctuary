@@ -863,3 +863,226 @@ fn symlinked_home_resolves_fail_closed_and_protects_leaf_files() -> TestResult {
     code(save_frozen_tmux(&loop_a, &ledger), "state_directory_not_private");
     Ok(())
 }
+
+#[test]
+fn config_rejects_duplicates_before_overlay_and_retains_null_defaults() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("config.json");
+    for raw in [
+        r#"{"default_access":"local","default_access":null}"#,
+        r#"{"features":{"reminders":false,"rem\u0069nders":true}}"#,
+        r#"{"features":null,"features":{}}"#,
+    ] {
+        put(&path, raw.as_bytes(), 0o600)?;
+        code(load_global_config(home.path()), "state_corrupt");
+    }
+    put(&path, br#"{"default_access":null,"features":{"reminders":null,"external_prompt":false,"interactive_backend":" TMUX "}}"#, 0o600)?;
+    let mut expected = default_global_config();
+    expected.features.external_prompt = false;
+    expected.features.interactive_backend = Some(WireInteractiveBackend::Tmux);
+    assert_eq!(load_global_config(home.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn session_leaves_and_directory_are_private_even_after_open() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("session");
+    let store = SessionStore::open(&dir)?;
+    let link = root.path().join("link");
+    symlink(&dir, &link)?;
+    let slashed = format!("{}///", link.display());
+    code(SessionStore::open(&slashed), "state_directory_not_private");
+    code(is_lock_held(&slashed), "state_directory_not_private");
+    store.write(&fixture())?;
+    let state = dir.join("state.json");
+    let alias = root.path().join("alias");
+    fs::hard_link(&state, &alias)?;
+    code(store.read(), "state_not_private");
+    code(store.write(&fixture()), "state_not_private");
+    code(store.reset(), "state_not_private");
+    assert!(!dir.join("state.pending").exists());
+    fs::remove_file(&alias)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o644))?;
+    code(store.write(&fixture()), "state_not_private");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    code(store.read(), "state_directory_not_private");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    fs::hard_link(dir.join("host.lock"), alias)?;
+    code(is_lock_held(&dir), "invalid_state_lock");
+    Ok(())
+}
+
+#[test]
+fn abandoned_start_and_reset_reuse_locked_inode_and_pinned_directory() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("session");
+    drop(SessionStore::open(&dir)?);
+    let inode = fs::metadata(dir.join("host.lock"))?.ino();
+    let store = SessionStore::open(&dir)?;
+    assert_eq!(store.read()?, None);
+    store.write(&fixture())?;
+    store.reset()?;
+    assert!(is_lock_held(&dir)?);
+    assert_eq!(fs::metadata(dir.join("host.lock"))?.ino(), inode);
+    assert_eq!(store.read()?, None);
+    let moved = root.path().join("original");
+    fs::rename(&dir, &moved)?;
+    fs::create_dir(&dir)?;
+    store.write(&fixture())?;
+    assert!(!dir.join("state.json").exists());
+    assert_eq!(store.read()?, Some(fixture()));
+    drop(store);
+    fs::remove_file(moved.join("state.json"))?;
+    code(SessionStore::open(&moved)?.read(), "state_missing");
+    Ok(())
+}
+
+#[test]
+fn execution_and_socket_boundaries_leave_unused_paths_alone() -> TestResult {
+    for execution in ["", ".", "..", "a/b", "/tmp", "a b"] {
+        assert!(ExecutionId::parse(execution).is_err());
+        assert!(ExecutionId::try_from(execution.to_owned()).is_err());
+        code(validate_state(&State { execution: execution.into(), ..fixture() }), "state_corrupt");
+    }
+    let home = format!("/{}", "a".repeat(101));
+    let paths = resolve_session_paths(Some(Path::new(&home)), "", None, None, None)?;
+    assert!(paths.session_dir.ends_with("sessions/default"));
+    code(SocketPath::parse(&paths.host_socket), "invalid_socket_path");
+    code(SocketPath::parse(Path::new("/a\0b")), "invalid_socket_path");
+    assert!(SocketPath::parse(Path::new(&format!("/{}", "a".repeat(99)))).is_ok());
+    Ok(())
+}
+
+#[test]
+fn legacy_omitted_phase_at_64k_capacity_round_trips_without_expansion() -> TestResult {
+    use sanctuary_wire::{PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase};
+
+    let temporary = tempfile::tempdir()?;
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700))?;
+    let store = SessionStore::open(temporary.path())?;
+    let mut base = fixture();
+    base.pending_pty_submits = vec![PendingPtySubmit {
+        token: 7,
+        items: vec![PendingPtySubmitItem {
+            id: "legacy-1".into(),
+            rev: 1,
+            created_at: "2026-12-12T00:00:00Z".into(),
+            prompt_digest: "aa".repeat(32),
+        }],
+        created_at: "2026-12-12T00:00:00Z".into(),
+        phase: PendingSubmitPhase::LegacyOmitted,
+    }];
+    // Pad an interactive item so the pretty-printed snapshot sits right at
+    // MAX_FRAME_BYTES (65,536 bytes). Adding `"phase": "submit"` would blow
+    // the budget by > 16 bytes; preserving `LegacyOmitted` must stay exact.
+    base.pending_interactive = vec![InteractiveQueueItem {
+        id: "legacy-1".into(),
+        prompt: String::new(),
+        ..InteractiveQueueItem::default()
+    }]
+    .into();
+    let baseline = to_go_json_pretty(&base)?.len() + 1;
+    assert!(baseline < MAX_FRAME_BYTES);
+    let pad = MAX_FRAME_BYTES - baseline;
+    base.pending_interactive.make_mut()[0].prompt = "x".repeat(pad);
+    let raw_len = to_go_json_pretty(&base)?.len() + 1;
+    assert_eq!(raw_len, MAX_FRAME_BYTES);
+    assert!(!to_go_json_pretty(&base)?.contains("\"phase\""));
+
+    store.write(&base)?;
+    let loaded = store.read()?.ok_or("missing state")?;
+    assert_eq!(loaded.pending_pty_submits[0].phase, PendingSubmitPhase::LegacyOmitted);
+    assert!(loaded.pending_pty_submits[0].phase.is_submit_uncertain());
+    store.write(&loaded)?;
+    assert_eq!(fs::read(temporary.path().join("state.json"))?.len(), MAX_FRAME_BYTES);
+    Ok(())
+}
+
+#[test]
+fn first_start_atomic_lock_publishes_uninitialized_without_empty_window() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("atomic-first");
+    let store = SessionStore::open(&dir)?;
+    let lock_path = dir.join("host.lock");
+    let meta = fs::metadata(&lock_path)?;
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    assert_eq!(fs::read(&lock_path)?, b"uninitialized\n");
+    // No lingering temp init files remain in the state directory.
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".host.lock.init"),
+            "stale lock init file remained: {name:?}"
+        );
+    }
+    assert_eq!(store.read()?, None);
+    store.write(&fixture())?;
+    drop(store);
+    fs::remove_file(dir.join("state.json"))?;
+    code(SessionStore::open(&dir)?.read(), "state_missing");
+    Ok(())
+}
+
+#[test]
+fn interrupted_lock_publication_recovers_while_foreign_hardlink_fails_closed() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+
+    // 1. Crash after `linkat` and before `unlink(".host.lock.init")`: both
+    //    `host.lock` and `.host.lock.init` reference the same inode (`nlink == 2`).
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("crash-after-link");
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let lock_path = dir.join("host.lock");
+    let init_path = dir.join(".host.lock.init");
+    put(&init_path, b"uninitialized\n", 0o600)?;
+    fs::hard_link(&init_path, &lock_path)?;
+    assert_eq!(fs::metadata(&lock_path)?.nlink(), 2);
+    assert!(!sanctuary_store::is_lock_held(&dir)?);
+
+    let store = SessionStore::open(&dir)?;
+    assert!(!init_path.exists(), "recovery must unlink .host.lock.init");
+    assert_eq!(fs::metadata(&lock_path)?.nlink(), 1);
+    assert_eq!(store.read()?, None);
+    drop(store);
+
+    // 2. Crash before `linkat`: only `.host.lock.init` exists (empty).
+    let dir_pre = root.path().join("crash-before-link");
+    fs::create_dir(&dir_pre)?;
+    fs::set_permissions(&dir_pre, fs::Permissions::from_mode(0o700))?;
+    put(&dir_pre.join(".host.lock.init"), b"", 0o600)?;
+    let store_pre = SessionStore::open(&dir_pre)?;
+    assert!(!dir_pre.join(".host.lock.init").exists());
+    assert_eq!(fs::metadata(dir_pre.join("host.lock"))?.nlink(), 1);
+    assert_eq!(fs::read(dir_pre.join("host.lock"))?, b"uninitialized\n");
+    assert_eq!(store_pre.read()?, None);
+    drop(store_pre);
+
+    // 3. Foreign hardlink (`evil.link` -> `host.lock`, `nlink == 2`) must still fail closed.
+    let dir_foreign = root.path().join("foreign-hardlink");
+    let store_f = SessionStore::open(&dir_foreign)?;
+    drop(store_f);
+    fs::hard_link(dir_foreign.join("host.lock"), dir_foreign.join("evil.link"))?;
+    assert_eq!(fs::metadata(dir_foreign.join("host.lock"))?.nlink(), 2);
+    code(SessionStore::open(&dir_foreign), "invalid_state_lock");
+    code(sanctuary_store::is_lock_held(&dir_foreign), "invalid_state_lock");
+
+    // 4. Foreign hardlink on `.host.lock.init` with no `host.lock` (`nlink == 2`)
+    //    must fail closed WITHOUT truncating or mutating the shared inode.
+    let dir_init_foreign = root.path().join("init-foreign-hardlink");
+    fs::create_dir(&dir_init_foreign)?;
+    fs::set_permissions(&dir_init_foreign, fs::Permissions::from_mode(0o700))?;
+    let victim = dir_init_foreign.join("foreign.dat");
+    put(&victim, b"do-not-truncate\n", 0o600)?;
+    fs::hard_link(&victim, dir_init_foreign.join(".host.lock.init"))?;
+    code(SessionStore::open(&dir_init_foreign), "invalid_state_lock");
+    assert_eq!(fs::read(&victim)?, b"do-not-truncate\n");
+    assert!(!dir_init_foreign.join("host.lock").exists());
+    Ok(())
+}

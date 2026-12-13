@@ -17,7 +17,11 @@ use std::{
 };
 use tokio::net::UnixStream;
 
-const DETACHED_ENV: [&str; 2] = ["HALIGWARD_SANCTUARY_DETACHED", "ARCHON_SANCTUARY_DETACHED"];
+const DETACHED_ENV: [&str; 3] = [
+    "HALIGWARD_SANCTUARY_DETACHED",
+    "ARCHON_SANCTUARY_DETACHED",
+    "CURATOR_SANCTUARY_DETACHED",
+];
 const LOG_TAIL: usize = 2048;
 const POLL: Duration = Duration::from_millis(50);
 
@@ -77,6 +81,7 @@ fn fail_with(code: &str, log: &Path, why: &str) -> TransportError {
 }
 
 pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, TransportError> {
+    sanctuary_store::SocketPath::parse(&cfg.socket_path)?;
     let log_dir = cfg
         .log_path
         .parent()
@@ -130,10 +135,10 @@ pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, T
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
+    command.envs(cfg.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     for key in DETACHED_ENV {
         command.env_remove(key);
     }
-    command.envs(cfg.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     // No process_group(): the child must stay a non-leader so its own
     // `setsid()` (prepare_detached_child_process) succeeds.
     let mut child = match command.spawn() {
@@ -204,7 +209,8 @@ pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, T
 /// Kernel peer PID (`LOCAL_PEEREPID` / `SO_PEERCRED`) of the process that
 /// listens on `socket`; `None` when it cannot be determined.
 async fn listener_peer_pid(socket: &Path) -> Option<i32> {
-    let stream = tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(socket))
+    let path = sanctuary_store::SocketPath::parse(socket).ok()?;
+    let stream = tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(path.as_path()))
         .await
         .ok()?
         .ok()?;

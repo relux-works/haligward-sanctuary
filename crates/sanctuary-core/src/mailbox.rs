@@ -1,4 +1,4 @@
-//! Mailbox sequence and applied-record compaction FSM (`HS-VCORE-002`, `HS-VCORE-003`).
+//! Mailbox sequence and applied-record compaction FSM (`FSPEC-001`: `HS-FCORE-001`..`-004`).
 //!
 //! The mailbox is modelled by counters only: `record_count` records are retained in the
 //! active window, `applied_count` of them are `Applied`; the remaining

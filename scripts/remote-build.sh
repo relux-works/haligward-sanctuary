@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Tracked-only offloaded release builder for `Makefile` (`make RUST_TEST_REMOTE=<alias> build`).
-# Never syncs raw worktrees or untracked secrets; uses `git ls-files -z` into a
-# private 0700 temp directory on the bound build host.
+# Stage a committed archive or the tracked working files in a private directory.
 
 REMOTE=""
+REV=""
 OUT_BIN="bin/haligward-sanctuary"
 
 while [ "$#" -gt 0 ]; do
@@ -14,12 +14,20 @@ while [ "$#" -gt 0 ]; do
       REMOTE="${2:-}"
       shift 2
       ;;
+    --rev)
+      REV="${2:-}"
+      if [[ ! "$REV" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "ERROR: --rev requires a full commit SHA" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
     --out)
       OUT_BIN="${2:-}"
       shift 2
       ;;
     -h|--help)
-      echo "usage: $0 --remote <build-host-alias> [--out bin/haligward-sanctuary]"
+      echo "usage: $0 --remote <build-host-alias> [--rev <full-sha>] [--out bin/haligward-sanctuary]"
       exit 0
       ;;
     *)
@@ -55,7 +63,19 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 FILE_LIST="$TMP_LOCAL/files.lst"
-git -C "$ROOT" ls-files -z --cached > "$FILE_LIST"
+if [ -n "$REV" ]; then
+  REV="$(git -C "$ROOT" rev-parse --verify "$REV^{commit}")"
+  git -C "$ROOT" archive --format=tar "$REV" > "$TMP_LOCAL/source.tar"
+else
+  # The index also lists unstaged deletions. Skip those without adding
+  # untracked neighbours or traversing submodule worktrees.
+  git -C "$ROOT" ls-files -z --cached |
+    while IFS= read -r -d '' file; do
+      if [ -f "$ROOT/$file" ] || [ -L "$ROOT/$file" ]; then
+        printf '%s\0' "$file"
+      fi
+    done > "$FILE_LIST"
+fi
 
 REMOTE_PARENT="$(ssh "$REMOTE" 'd=$(mktemp -d /tmp/sanctuary-build.XXXXXX) && chmod 0700 "$d" && printf "%s" "$d"')"
 case "$REMOTE_PARENT" in
@@ -69,7 +89,11 @@ esac
 REMOTE_STAGE="$REMOTE_PARENT/$REPO"
 REMOTE_ARTIFACT="$REMOTE_PARENT/haligward-sanctuary.out"
 ssh "$REMOTE" "mkdir -p '$REMOTE_STAGE'"
-rsync -az --from0 --files-from="$FILE_LIST" "$ROOT/" "$REMOTE:$REMOTE_STAGE/"
+if [ -n "$REV" ]; then
+  ssh "$REMOTE" "tar -xf - -C '$REMOTE_STAGE'" < "$TMP_LOCAL/source.tar"
+else
+  rsync -az --from0 --files-from="$FILE_LIST" "$ROOT/" "$REMOTE:$REMOTE_STAGE/"
+fi
 
 # Serialize access to the shared remote Cargo target directory with an exclusive
 # kernel flock held through copying the produced binary into our invocation-private
@@ -82,7 +106,7 @@ lock_path = target_dir + '.build.lock'
 with open(lock_path, 'w') as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     subprocess.run(
-        ['cargo', 'build', '--release', '--bin', 'haligward-sanctuary'],
+        ['cargo', 'build', '--locked', '--release', '--bin', 'haligward-sanctuary'],
         cwd=stage_dir,
         check=True,
     )

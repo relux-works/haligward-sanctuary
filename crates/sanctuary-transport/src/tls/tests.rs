@@ -153,6 +153,8 @@ fn verify_server(
 ) -> Result<ServerCertVerified, rustls::Error> {
     let name =
         ServerName::try_from("localhost").map_err(|e| rustls::Error::General(e.to_string()))?;
+    let keys = PinnedServerKeys::checked(keys)
+        .map_err(|e| rustls::Error::General(e.code().to_owned()))?;
     PinnedServerVerifier { keys }.verify_server_cert(
         &CertificateDer::from(der.to_vec()),
         &[],
@@ -193,7 +195,7 @@ fn pinned_server_verifier_admits_only_pinned_keys() -> TestResult {
 #[test]
 fn pinned_server_verifier_refuses_empty_pin_set() -> TestResult {
     assert_eq!(
-        err_code(PinnedServerVerifier::new(&[])),
+        err_code(PinnedServerKeys::checked(Vec::new())),
         "server_key_required"
     );
     let server = Identity::generate()?;
@@ -202,13 +204,6 @@ fn pinned_server_verifier_refuses_empty_pin_set() -> TestResult {
         .err()
         .ok_or("unpinned accepted")?;
     assert_eq!(code_of(&err), "server_key_required");
-    let dir = tmp()?;
-    let identity = dir.path().join("id.key");
-    generate_identity_file(&identity)?;
-    assert_eq!(
-        err_code(client_config(&identity, &[])),
-        "server_key_required"
-    );
     Ok(())
 }
 
@@ -407,16 +402,16 @@ fn known_hosts_malformed_lines_fail_closed() -> TestResult {
 fn server_key_inline_and_file_forms() -> TestResult {
     let (a, b) = (key(6)?, key(7)?);
     assert_eq!(
-        parse_server_key(&format_authorized_key(&a, "host"))?,
+        parse_server_key(&format_authorized_key(&a, "host"))?.0,
         vec![a]
     );
-    assert_eq!(parse_server_key(&format_authorized_key(&a, ""))?, vec![a]);
-    assert_eq!(parse_server_key(&hex::encode(a))?, vec![a]);
+    assert_eq!(parse_server_key(&format_authorized_key(&a, ""))?.0, vec![a]);
+    assert_eq!(parse_server_key(&hex::encode(a))?.0, vec![a]);
     assert_eq!(
-        parse_server_key(&format!("  {}  ", STANDARD.encode(a)))?,
+        parse_server_key(&format!("  {}  ", STANDARD.encode(a)))?.0,
         vec![a]
     );
-    assert_eq!(parse_server_key(&STANDARD.encode(ssh_blob(&a)))?, vec![a]);
+    assert_eq!(parse_server_key(&STANDARD.encode(ssh_blob(&a)))?.0, vec![a]);
     let dir = tmp()?;
     let file = dir.path().join("server.pub");
     write_mode(
@@ -424,7 +419,7 @@ fn server_key_inline_and_file_forms() -> TestResult {
         &format!("{}\n", format_authorized_key(&a, "x")),
         0o644,
     )?;
-    assert_eq!(parse_server_key(&file.to_string_lossy())?, vec![a]);
+    assert_eq!(parse_server_key(&file.to_string_lossy())?.0, vec![a]);
     let two = dir.path().join("two.pub");
     write_mode(
         &two,
@@ -435,7 +430,7 @@ fn server_key_inline_and_file_forms() -> TestResult {
         ),
         0o600,
     )?;
-    assert_eq!(parse_server_key(&two.to_string_lossy())?, vec![a, b]);
+    assert_eq!(parse_server_key(&two.to_string_lossy())?.0, vec![a, b]);
     Ok(())
 }
 
@@ -510,20 +505,20 @@ fn server_pin_resolution_precedence_and_refusals() -> TestResult {
         &format!("h:1 {}\n", format_authorized_key(&a, "")),
         0o600,
     )?;
-    assert_eq!(resolve_server_pins(&source(None, None), "h:1")?, vec![a]);
+    assert_eq!(resolve_server_pins(&source(None, None), "h:1")?.0, vec![a]);
     assert_eq!(
         err_code(resolve_server_pins(&source(None, None), "h:2")),
         "unpinned_server_key"
     );
     assert_eq!(
-        resolve_server_pins(&source(Some(hex::encode(b)), None), "h:1")?,
+        resolve_server_pins(&source(Some(hex::encode(b)), None), "h:1")?.0,
         vec![b],
         "explicit --server-key must win over known_hosts"
     );
     let other = home.path().join("other_known_hosts");
     write_mode(&other, &format!("h:2 {}\n", hex::encode(b)), 0o644)?;
     assert_eq!(
-        resolve_server_pins(&source(None, Some(other.clone())), "h:2")?,
+        resolve_server_pins(&source(None, Some(other.clone())), "h:2")?.0,
         vec![b]
     );
     assert_eq!(
@@ -901,7 +896,7 @@ fn home_symlink_sub_dotdot_to_0755_dir_refused() -> TestResult {
         "invalid_known_hosts_permissions"
     );
     chmod(&target, 0o700)?;
-    assert_eq!(resolve_server_pins(&source, "h:1")?, vec![k]);
+    assert_eq!(resolve_server_pins(&source, "h:1")?.0, vec![k]);
     Ok(())
 }
 
@@ -958,7 +953,7 @@ fn explicit_empty_pin_flags_fail_closed() -> TestResult {
         known_hosts: known_hosts.map(PathBuf::from),
         home: home.path().to_path_buf(),
     };
-    assert_eq!(resolve_server_pins(&source(None, None), "h:1")?, vec![a]);
+    assert_eq!(resolve_server_pins(&source(None, None), "h:1")?.0, vec![a]);
     for blank in ["", "   ", "\t"] {
         assert_eq!(
             err_code(resolve_server_pins(&source(Some(blank), None), "h:1")),
@@ -1003,7 +998,7 @@ fn default_known_hosts_requires_private_home() -> TestResult {
         );
     }
     chmod(home.path(), 0o700)?;
-    assert_eq!(resolve_server_pins(&source, "h:1")?, vec![a]);
+    assert_eq!(resolve_server_pins(&source, "h:1")?.0, vec![a]);
     let missing = ServerPinSource {
         home: home.path().join("absent"),
         ..ServerPinSource::default()
@@ -1158,7 +1153,7 @@ fn server_resumption_disabled_expired_client_cert_refused() -> TestResult {
             rustls::ClientConfig::builder_with_provider(provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])?
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(&[tls.public])?))
+                .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier { keys: parse_server_key(&hex::encode(tls.public))? }))
                 .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
                     short_lived.clone(),
                 ))),
@@ -1233,6 +1228,13 @@ fn identity_vectors_shared_with_go() -> TestResult {
 #[test]
 fn load_identity_bounded() -> TestResult {
     let dir = private_dir()?;
+    let secret = dir.path().join("identity");
+    generate_identity_file(&secret)?;
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&secret, &alias)?;
+    assert_eq!(err_code(load_identity(&alias)), "identity_unavailable");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644))?;
+    assert_eq!(err_code(load_identity(&secret)), "identity_unavailable");
     let big = dir.path().join("big");
     write_mode(&big, &format!("{}\n{}", hex::encode([7u8; 32]), " ".repeat(5000)), 0o600)?;
     assert_eq!(err_code(load_identity(&big)), "unsupported_ed25519_identity");

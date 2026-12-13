@@ -1,3 +1,5 @@
 import SanctuaryCore.SanctuaryCore
+import SanctuaryCore.SpecModel
+import SanctuaryCore.Refinement
 import SanctuaryCore.Proofs
 import SanctuaryCore.CheckAxioms

@@ -14,7 +14,7 @@ pub mod osc7501;
 mod rpc;
 
 pub use attachments::*;
-pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, to_go_json, to_go_json_pretty};
+pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, reject_duplicate_json_keys, to_go_json, to_go_json_pretty};
 pub use enums::*;
 pub use launch::*;
 pub use model::*;

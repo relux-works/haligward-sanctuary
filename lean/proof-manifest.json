@@ -17,8 +17,8 @@
     "FSPEC-001"
   ],
   "specs": {
-    "FSPEC-001": "rev_rl4anataipfwoblwriijl77hne",
-    "SPEC-011": "rev_roiqcvpea6uhgsm6uk7tu5wrdu"
+    "FSPEC-001": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
+    "SPEC-011": "rev_4quxvuasgyh6vfwzhe6ut42o5u"
   },
   "shell_crates": [
     "sanctuary-cli",
@@ -30,10 +30,20 @@
     "sanctuary-cli",
     "sanctuary-conformance"
   ],
+  "excluded_targets": [
+    {
+      "package": "sanctuary-core-tests",
+      "reason": "Non-shipped core unit and property test harness"
+    },
+    {
+      "package": "sanctuary-conformance",
+      "reason": "Non-shipped interop and vector conformance harness"
+    }
+  ],
   "proven": [
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-001",
       "rust_symbol": "sanctuary_core::mailbox::enqueue_record",
       "aeneas_def": "mailbox.enqueue_record",
@@ -43,7 +53,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-002",
       "rust_symbol": "sanctuary_core::mailbox::compact_one_applied",
       "aeneas_def": "mailbox.compact_one_applied",
@@ -55,7 +65,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-003",
       "rust_symbol": "sanctuary_core::mailbox::compact_applied_batch",
       "aeneas_def": "mailbox.compact_applied_batch",
@@ -65,7 +75,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-004",
       "rust_symbol": "sanctuary_core::mailbox::mark_applied",
       "aeneas_def": "mailbox.mark_applied",
@@ -75,17 +85,23 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-005",
       "rust_symbol": "sanctuary_core::fence::admit_delivery",
       "aeneas_def": "fence.admit_delivery",
       "lean_theorem": "SanctuaryCore.Proofs.fence_delivery_safety",
       "check_axioms_gated": true,
-      "binding_kind": "direct_call"
+      "binding_kind": "direct_call",
+      "companion_conformance": {
+        "test_crate": "sanctuary-wire",
+        "test_symbol": "core_error_refusal_codes_exhaustive_literals",
+        "target_kind": "test",
+        "target_name": "contracts"
+      }
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-006",
       "rust_symbol": "sanctuary_core::fence::hold_fence",
       "aeneas_def": "fence.hold_fence",
@@ -95,7 +111,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-007",
       "rust_symbol": "sanctuary_core::fence::release_fence",
       "aeneas_def": "fence.release_fence",
@@ -105,7 +121,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-008",
       "rust_symbol": "sanctuary_core::fence::mark_fence_unknown",
       "aeneas_def": "fence.mark_fence_unknown",
@@ -115,7 +131,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-009",
       "rust_symbol": "sanctuary_core::fence::request_stop",
       "aeneas_def": "fence.request_stop",
@@ -125,7 +141,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-010",
       "rust_symbol": "sanctuary_core::fence::check_not_security_stopped",
       "aeneas_def": "fence.check_not_security_stopped",
@@ -135,7 +151,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-011",
       "rust_symbol": "sanctuary_core::fence::check_not_stop_requested",
       "aeneas_def": "fence.check_not_stop_requested",
@@ -145,7 +161,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-012",
       "rust_symbol": "sanctuary_core::fence::check_not_frozen",
       "aeneas_def": "fence.check_not_frozen",
@@ -155,7 +171,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-013",
       "rust_symbol": "sanctuary_core::fence::check_fence_open",
       "aeneas_def": "fence.check_fence_open",
@@ -165,7 +181,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-014",
       "rust_symbol": "sanctuary_core::fence::trigger_security_stop",
       "aeneas_def": "fence.trigger_security_stop",
@@ -175,7 +191,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-015",
       "rust_symbol": "sanctuary_core::fence::set_access_mode",
       "aeneas_def": "fence.set_access_mode",
@@ -185,7 +201,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-016",
       "rust_symbol": "sanctuary_core::fence::apply_guard_command",
       "aeneas_def": "fence.apply_guard_command",
@@ -197,7 +213,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-017",
       "rust_symbol": "sanctuary_core::types::access_rank",
       "aeneas_def": "types.access_rank",
@@ -207,7 +223,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-018",
       "rust_symbol": "sanctuary_core::fence::set_input_state",
       "aeneas_def": "fence.set_input_state",
@@ -217,7 +233,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-019",
       "rust_symbol": "sanctuary_core::fence::reconcile_input_state",
       "aeneas_def": "fence.reconcile_input_state",
@@ -227,7 +243,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-020",
       "rust_symbol": "sanctuary_core::fence::reconcile_fence",
       "aeneas_def": "fence.reconcile_fence",
@@ -237,7 +253,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-021",
       "rust_symbol": "sanctuary_core::fence::freeze_session",
       "aeneas_def": "fence.freeze_session",
@@ -247,7 +263,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-022",
       "rust_symbol": "sanctuary_core::fence::unfreeze_session",
       "aeneas_def": "fence.unfreeze_session",
@@ -257,7 +273,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-023",
       "rust_symbol": "sanctuary_core::goal::goal_set",
       "aeneas_def": "goal.goal_set",
@@ -267,7 +283,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-024",
       "rust_symbol": "sanctuary_core::goal::goal_advance",
       "aeneas_def": "goal.goal_advance",
@@ -277,7 +293,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-025",
       "rust_symbol": "sanctuary_core::goal::goal_nudge",
       "aeneas_def": "goal.goal_nudge",
@@ -287,7 +303,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-026",
       "rust_symbol": "sanctuary_core::goal::check_goal_active",
       "aeneas_def": "goal.check_goal_active",
@@ -297,7 +313,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-027",
       "rust_symbol": "sanctuary_core::goal::is_truly_quiescent",
       "aeneas_def": "goal.is_truly_quiescent",
@@ -307,7 +323,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-028",
       "rust_symbol": "sanctuary_core::hooks::evaluate_wake_hook",
       "aeneas_def": "hooks.evaluate_wake_hook",
@@ -317,7 +333,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-029",
       "rust_symbol": "sanctuary_core::hooks::settle_wake_hook",
       "aeneas_def": "hooks.settle_wake_hook",
@@ -327,7 +343,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-030",
       "rust_symbol": "sanctuary_core::reminders::evaluate_reminder_time",
       "aeneas_def": "reminders.evaluate_reminder_time",
@@ -337,7 +353,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-031",
       "rust_symbol": "sanctuary_core::reminders::evaluate_reminder_event",
       "aeneas_def": "reminders.evaluate_reminder_event",
@@ -347,7 +363,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-032",
       "rust_symbol": "sanctuary_core::reminders::settle_reminder",
       "aeneas_def": "reminders.settle_reminder",
@@ -357,7 +373,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-033",
       "rust_symbol": "sanctuary_core::reminders::is_timed_reminder",
       "aeneas_def": "reminders.is_timed_reminder",
@@ -367,7 +383,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-034",
       "rust_symbol": "sanctuary_core::reminders::validate_reminder_schedule",
       "aeneas_def": "reminders.validate_reminder_schedule",
@@ -377,7 +393,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-035",
       "rust_symbol": "sanctuary_core::reminders::arm_reminder",
       "aeneas_def": "reminders.arm_reminder",
@@ -387,7 +403,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-036",
       "rust_symbol": "sanctuary_core::interactive::decide_interactive",
       "aeneas_def": "interactive.decide_interactive",
@@ -407,7 +423,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-037",
       "rust_symbol": "sanctuary_core::interactive::heal_busy_to_idle",
       "aeneas_def": "interactive.heal_busy_to_idle",
@@ -421,7 +437,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-038",
       "rust_symbol": "sanctuary_core::interactive::classify_queue_health",
       "aeneas_def": "interactive.classify_queue_health",
@@ -441,7 +457,7 @@
     },
     {
       "spec_key": "FSPEC-001",
-      "spec_rev_id": "rev_rl4anataipfwoblwriijl77hne",
+      "spec_rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
       "rule_id": "HS-FCORE-039",
       "rust_symbol": "sanctuary_core::interactive::step_starvation_episode",
       "aeneas_def": "interactive.step_starvation_episode",
@@ -457,7 +473,7 @@
   "conformance_only": [
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-001",
       "boundary_reason": "cli",
       "test_crate": "sanctuary-core-tests",
@@ -465,7 +481,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-002",
       "boundary_reason": "io",
       "test_crate": "sanctuary-wire",
@@ -473,7 +489,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-003",
       "boundary_reason": "os",
       "test_crate": "sanctuary-store",
@@ -481,7 +497,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-004",
       "boundary_reason": "crypto",
       "test_crate": "sanctuary-transport",
@@ -489,7 +505,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-005",
       "boundary_reason": "os",
       "test_crate": "sanctuary-transport",
@@ -497,7 +513,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-006",
       "boundary_reason": "os",
       "test_crate": "sanctuary-transport",
@@ -505,7 +521,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-007",
       "boundary_reason": "io",
       "test_crate": "sanctuary-transport",
@@ -513,7 +529,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-008",
       "boundary_reason": "cli",
       "test_crate": "sanctuary-cli",
@@ -521,7 +537,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-009",
       "boundary_reason": "cli",
       "test_crate": "sanctuary-conformance",
@@ -529,7 +545,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-010",
       "boundary_reason": "os",
       "test_crate": "sanctuary-cli",
@@ -537,7 +553,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-011",
       "boundary_reason": "os",
       "test_crate": "sanctuary-transport",
@@ -545,7 +561,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-012",
       "boundary_reason": "io",
       "test_crate": "sanctuary-transport",
@@ -553,7 +569,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-013",
       "boundary_reason": "os",
       "test_crate": "sanctuary-transport",
@@ -561,7 +577,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-014",
       "boundary_reason": "io",
       "test_crate": "sanctuary-transport",
@@ -569,7 +585,7 @@
     },
     {
       "spec_key": "SPEC-011",
-      "spec_rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
+      "spec_rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
       "rule_id": "HS-RSHELL-015",
       "boundary_reason": "io",
       "test_crate": "sanctuary-transport",

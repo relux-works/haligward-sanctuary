@@ -97,6 +97,7 @@ fn set_input_security_stop_latches_both() {
 fn access_mode_latch_and_ceiling() {
     let locked = SessionGuardState { access_mode: AccessMode::Locked, ..open_idle() };
     assert_eq!(set_access_mode(locked, AccessMode::Local, AccessMode::Remote), Err(CoreError::LockedAccessImmutable));
+    assert_eq!(set_access_mode(locked, AccessMode::Remote, AccessMode::Local), Err(CoreError::LockedAccessImmutable));
     assert_eq!(set_access_mode(locked, AccessMode::Remote, AccessMode::Remote), Err(CoreError::LockedAccessImmutable));
     assert_eq!(set_access_mode(locked, AccessMode::Locked, AccessMode::Remote), Ok(locked));
     let local = open_idle();
@@ -169,10 +170,10 @@ fn apply_guard_command_dispatch() {
         apply_guard_command(s, GuardCommand::SetInputState(InputState::Busy)),
         set_input_state(s, InputState::Busy)
     );
-    assert_eq!(apply_guard_command(s, GuardCommand::ReconcileInputState(true, 0)), reconcile_input_state(s, true, 0));
-    assert_eq!(apply_guard_command(s, GuardCommand::ReconcileFence(false, 0)), reconcile_fence(s, false, 0));
+    assert_eq!(apply_guard_command(s, GuardCommand::ReconcileInputState { runner_healthy: true, in_flight_unknown: 0 }), reconcile_input_state(s, true, 0));
+    assert_eq!(apply_guard_command(s, GuardCommand::ReconcileFence { runner_healthy: false, in_flight_unknown: 0 }), reconcile_fence(s, false, 0));
     assert_eq!(
-        apply_guard_command(s, GuardCommand::SetAccessMode(AccessMode::Remote, AccessMode::Local)),
+        apply_guard_command(s, GuardCommand::SetAccessMode { requested: AccessMode::Remote, global_max: AccessMode::Local }),
         Err(CoreError::AccessExceedsGlobalCeiling)
     );
     assert_eq!(apply_guard_command(s, GuardCommand::Freeze), freeze_session(s));
@@ -225,4 +226,20 @@ fn hold_fence_refuses_unknown_fence() {
     );
     let reconciled = reconcile_fence(unknown, true, 0);
     assert_eq!(reconciled.and_then(hold_fence).map(|s| s.fence), Ok(Fence::Held));
+}
+
+#[test]
+fn restored_guards_preserve_independent_latches() -> Result<(), CoreError> {
+    let restored = SessionGuardState { frozen: true, fence: Fence::Held, ..open_idle() };
+    assert_eq!(unfreeze_session(restored)?, open_idle());
+
+    let latched = SessionGuardState {
+        input_state: InputState::Unknown,
+        security_stopped: true,
+        ..open_idle()
+    };
+    assert_eq!(set_input_state(latched, InputState::Idle), Err(CoreError::SecurityStopped));
+    assert_eq!(reconcile_fence(latched, false, 1), Err(CoreError::SecurityStopped));
+    assert_eq!(reconcile_input_state(latched, true, 0), Err(CoreError::SecurityStopped));
+    Ok(())
 }

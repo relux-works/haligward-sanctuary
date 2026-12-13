@@ -68,7 +68,7 @@ async fn detach_leaks_no_fds() -> TestResult {
 
 // Claim: a detach started from inside a detached environment
 // (HALIGWARD/ARCHON_SANCTUARY_DETACHED=1) completes without hanging; the
-// grandchild daemon sees both variables scrubbed and is a session leader.
+// grandchild daemon sees inherited and extra_env markers scrubbed and is a session leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nested_detach_does_not_hang() -> TestResult {
     let _serial = SERIAL.lock().await;
@@ -81,6 +81,7 @@ async fn nested_detach_does_not_hang() -> TestResult {
         .arg(&fx)
         .env("HALIGWARD_SANCTUARY_DETACHED", "1")
         .env("ARCHON_SANCTUARY_DETACHED", "1")
+        .env("CURATOR_SANCTUARY_DETACHED", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let (tx, rx) = mpsc::channel();
@@ -93,6 +94,7 @@ async fn nested_detach_does_not_hang() -> TestResult {
     let text = std::fs::read_to_string(&probe)?;
     assert!(text.contains("HALIGWARD_SANCTUARY_DETACHED=<unset>"));
     assert!(text.contains("ARCHON_SANCTUARY_DETACHED=<unset>"));
+    assert!(text.contains("CURATOR_SANCTUARY_DETACHED=<unset>"));
     assert!(text.contains("session_leader=true"));
     let c = cfg(home.path(), "nested")?;
     assert_eq!(call(&c, "stop", |_| {}).await?.code, "ok");

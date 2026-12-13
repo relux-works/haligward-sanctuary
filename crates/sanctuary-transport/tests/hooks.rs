@@ -178,7 +178,16 @@ async fn invalid_hooks_refused() -> TestResult {
     assert_eq!(call(&host.cfg, "hook.add", |r| r.hook = Some(bad)).await?.code, "invalid_wake_hook");
     let orphan = hook("orphan", &["goal_step"], true);
     assert_eq!(call(&host.cfg, "hook.add", |r| r.hook = Some(orphan)).await?.code, "invalid_wake_hook");
+    for target in [".", "..", "../escape", "/absolute"] {
+        let mut invalid = hook("traversal", &["goal_step"], true);
+        invalid.target_execution = target.into();
+        invalid.command = "true".into();
+        assert_eq!(call(&host.cfg, "hook.add", |r| r.hook = Some(invalid)).await?.code, "invalid_wake_hook");
+    }
     assert!(status(&host.cfg).await?.state.wake_hooks.is_empty());
+    let mut valid = hook("alternate", &["goal_step"], true);
+    valid.command = "true".into();
+    assert_eq!(call(&host.cfg, "hook.add", |r| r.hook = Some(valid)).await?.code, "ok");
     stop(host).await?;
     Ok(())
 }

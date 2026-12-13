@@ -7,7 +7,10 @@ use sanctuary_core::{
     self as core, AccessMode, Fence, GuardCommand, InputState, MailboxState, SessionGuardState,
 };
 use sanctuary_transport::{DrainResult, WaitResult, WaitStreamEvent};
-use sanctuary_wire::{Notice, Request, WireAccessMode, WireFence, WireInputState, WireRecordState};
+use sanctuary_wire::{
+    Notice, Request, Response, WireAccessMode, WireFence, WireInputState, WireInteractiveBackend,
+    WireInteractiveDelivery, WireMode, WireRecordState,
+};
 use std::time::{Duration, Instant};
 
 async fn wait_for_waiters(cfg: &sanctuary_transport::HostConfig, n: i64) -> TestResult {
@@ -103,6 +106,22 @@ async fn nonblocking_drain_and_persistent_wait_stream_armed() -> TestResult {
     let home = tmp_home()?;
     let host = start(cfg(home.path(), "drain-stream")?).await?;
     let c = client(&host.cfg);
+
+    let stale = c
+        .request(&Request {
+            op: "drain".into(),
+            execution: "drain-stream".into(),
+            epoch: u64::MAX,
+            ..Request::default()
+        })
+        .await?;
+    assert_eq!(stale.code, "stale_session");
+    for frame in [
+        br#"{"op":"drain","execution":"drain-stream"}"#.as_slice(),
+        br#"{"op":"drain","execution":"drain-stream","epoch":0}"#.as_slice(),
+    ] {
+        assert_eq!(c.raw_request(frame).await?.code, "empty");
+    }
 
     // 1. Nonblocking drain on empty queue returns immediately.
     let t0 = Instant::now();
@@ -329,7 +348,10 @@ async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
         assert!(
             core::apply_guard_command(
                 lock_model,
-                GuardCommand::SetAccessMode(wider.into(), AccessMode::Remote)
+                GuardCommand::SetAccessMode {
+                    requested: wider.into(),
+                    global_max: AccessMode::Remote,
+                }
             )
             .is_err()
         );
@@ -355,6 +377,28 @@ async fn seam_apply_guard_command_matches_host_guard_ops() -> TestResult {
     Ok(())
 }
 
+/// Project the contiguous evictable prefix. A later Applied record cannot
+/// compensate for an earlier gap or for a still-referenced input.
+fn projected_mailbox(state: &sanctuary_wire::State) -> Res<MailboxState> {
+    let pending = state.protocol.as_ref().map(|p| p.pending.as_slice()).unwrap_or_default();
+    let mut prefix = 0;
+    for record in state.records.iter() {
+        if record.state != WireRecordState::Applied
+            || pending.iter().any(|action| action.input_id == record.notice.id)
+        {
+            break;
+        }
+        prefix += 1;
+    }
+    Ok(MailboxState {
+        sequence: state.sequence,
+        record_count: u32::try_from(state.records.len())?,
+        applied_count: prefix,
+        max_records: u32::try_from(sanctuary_wire::MAX_RECORDS)?,
+        notification_active: state.notification.is_some(),
+    })
+}
+
 // Seam equivalence test (`model_only` proof binding): headless Host mailbox
 // compaction evicts exactly 1 `Applied` record when full, matching
 // `sanctuary_core::mailbox::compact_one_applied` + `enqueue_record`.
@@ -370,18 +414,7 @@ async fn seam_compact_one_applied_matches_host_mailbox_eviction() -> TestResult 
         s.records.len() == 32 && s.records.iter().all(|r| r.state == WireRecordState::Applied)
     })
     .await?;
-    let before = MailboxState {
-        sequence: full.sequence,
-        record_count: u32::try_from(full.records.len())?,
-        applied_count: u32::try_from(
-            full.records
-                .iter()
-                .filter(|r| r.state == WireRecordState::Applied)
-                .count(),
-        )?,
-        max_records: 32,
-        notification_active: false,
-    };
+    let before = projected_mailbox(&full)?;
     let compacted = core::compact_one_applied(before).map_err(|e| format!("{e:?}"))?;
     assert_eq!(compacted.record_count, 31);
     assert_eq!(compacted.applied_count, 31);
@@ -420,13 +453,8 @@ async fn seam_compact_one_applied_matches_host_mailbox_eviction() -> TestResult 
         );
     }
     let mixed = status(&host2.cfg).await?.state;
-    let mixed_before = MailboxState {
-        sequence: mixed.sequence,
-        record_count: u32::try_from(mixed.records.len())?,
-        applied_count: 1,
-        max_records: 32,
-        notification_active: false,
-    };
+    let mixed_before = projected_mailbox(&mixed)?;
+    assert_eq!(mixed_before.applied_count, 1);
     let mixed_compacted =
         core::compact_one_applied(mixed_before).map_err(|e| format!("{e:?}"))?;
     assert_eq!(mixed_compacted.record_count, 31);
@@ -449,18 +477,242 @@ async fn seam_compact_one_applied_matches_host_mailbox_eviction() -> TestResult 
     );
 
     // Now 0 Applied records remain: BOTH core and live host MUST refuse #34.
-    let zero_evict = MailboxState {
-        sequence: r_mx33.state.sequence,
-        record_count: 32,
-        applied_count: 0,
-        max_records: 32,
-        notification_active: false,
-    };
+    let zero_evict = projected_mailbox(&r_mx33.state)?;
+    assert_eq!(zero_evict.applied_count, 0);
     assert!(core::compact_one_applied(zero_evict).is_err());
     assert!(core::enqueue_record(zero_evict).is_err());
     let r_mx34 = enqueue(&host2.cfg, "mx-34", "overflow 34").await?;
     assert_ne!(r_mx34.code, "ok", "full queued mailbox must refuse compaction");
 
+    let config = host2.cfg.clone();
     stop(host2).await?;
+
+    // Restore successive checkpoints of out-of-order reconciliation with
+    // delivery held. Record 3 settles first but remains referenced by a
+    // pending action until the final checkpoint. Record 5 has no pending
+    // reference, but queued record 4 keeps it outside the evictable prefix.
+    use sanctuary_wire::{ProtocolState, WireAction};
+    use sha2::{Digest, Sha256};
+    let mut checkpoint = mixed;
+    checkpoint.records[0].state = WireRecordState::Queued;
+    checkpoint.records[2].state = WireRecordState::Applied;
+    checkpoint.records[4].state = WireRecordState::Applied;
+    let data = b"pending".to_vec();
+    checkpoint.protocol = Some(ProtocolState {
+        wire_sequence: 1,
+        pending: vec![WireAction {
+            sequence: 1,
+            key: "pending-3".into(),
+            input_id: checkpoint.records[2].notice.id.clone(),
+            digest: hex::encode(Sha256::digest(&data)),
+            data: data.into(),
+            ..Default::default()
+        }].into(),
+        ..Default::default()
+    });
+    for expected_prefix in 0..=3u32 {
+        match expected_prefix {
+            1 => checkpoint.records[0].state = WireRecordState::Applied,
+            2 => checkpoint.records[1].state = WireRecordState::Applied,
+            3 => checkpoint.protocol.as_mut().ok_or("missing protocol")?.pending.make_mut().clear(),
+            _ => {}
+        }
+        sanctuary_store::SessionStore::open(&config.state_dir)?.write(&checkpoint)?;
+        let running = start(config.clone()).await?;
+        let mut current = status(&running.cfg).await?.state;
+        assert_eq!(current.records, checkpoint.records);
+        assert_eq!(projected_mailbox(&current)?.applied_count, expected_prefix);
+        for remaining in (0..=expected_prefix).rev() {
+            let projection = projected_mailbox(&current)?;
+            assert_eq!(projection.applied_count, remaining);
+            let compacted = core::compact_one_applied(projection);
+            let expected = core::enqueue_record(projection);
+            let next = enqueue(&running.cfg, &format!("next-{remaining}"), "new").await?;
+            if remaining == 0 {
+                assert!(compacted.is_err() && expected.is_err());
+                assert_eq!(next.code, "queue_capacity_exceeded");
+                let unchanged = status(&running.cfg).await?.state;
+                assert_eq!(unchanged.records, current.records);
+                assert_eq!(unchanged.sequence, current.sequence);
+                break;
+            }
+            let compacted = compacted.map_err(|e| format!("{e:?}"))?;
+            let expected = expected.map_err(|e| format!("{e:?}"))?;
+            assert_eq!(next.code, "ok");
+            assert_eq!(next.state.sequence, expected.assigned_sequence);
+            assert_eq!(next.state.protocol, current.protocol);
+            assert_eq!(&next.state.records[..31], &current.records[1..]);
+            assert_eq!(projected_mailbox(&next.state)?.applied_count, compacted.applied_count);
+            current = next.state;
+        }
+        stop(running).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_releases_rpc_permit_before_delayed_ack() -> TestResult {
+    use sanctuary_wire::MAX_CONCURRENT_RPC;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "drain-permits")?;
+    c.mode = WireMode::Interactive;
+    c.interactive_backend = WireInteractiveBackend::Native;
+    c.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+    c.io_timeout = Duration::from_secs(4);
+    c.cmd = Some("exec /bin/cat".into());
+    let host = start(c).await?;
+    assert_eq!(enqueue(&host.cfg, "d-1", "hold me").await?.code, "ok");
+
+    // Hold a single in-flight unacked drain (claims the item) while saturating
+    // the remaining `MAX_CONCURRENT_RPC - 1` (31) ordinary RPC permits with
+    // simultaneous open silent connections blocked inside `read_frame`.
+    let stream = UnixStream::connect(&host.cfg.host_socket).await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = BufReader::new(r);
+    let req = serde_json::to_vec(&Request {
+        op: "drain".into(),
+        execution: host.cfg.execution.clone(),
+        ..Request::default()
+    })?;
+    w.write_all(&req).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await??;
+    let offer: Response = serde_json::from_str(&line)?;
+    assert_eq!(offer.code, "ok");
+    let delivery_id = offer
+        .wait_delivery
+        .as_ref()
+        .ok_or("expected drain offer")?
+        .delivery_id
+        .clone();
+
+    let mut held_conns = Vec::with_capacity(MAX_CONCURRENT_RPC);
+    for _ in 0..(MAX_CONCURRENT_RPC - 1) {
+        let mut s = UnixStream::connect(&host.cfg.host_socket).await?;
+        // Partial JSON line without `\n`: server accepts, acquires 1 RPC permit,
+        // and holds it inside `ipc::read_frame` until closed or `io_timeout`.
+        s.write_all(b"{").await?;
+        s.flush().await?;
+        held_conns.push(s);
+    }
+    // Give the accept loop a brief tick so all 31 silent clients hold permits.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // With 31 permits held + 1 delayed drain active, an additional ordinary
+    // `status` RPC MUST complete immediately using the 32nd permit — proving
+    // `serve_drain` released its ordinary RPC permit before awaiting ACK!
+    let resp = tokio::time::timeout(Duration::from_secs(1), status(&host.cfg))
+        .await
+        .map_err(|_| std::io::Error::other("ordinary status blocked while 31 permits + drain active"))??;
+    assert_eq!(resp.code, "ok");
+
+    // Positive control: hold one more (32nd) ordinary permit simultaneously;
+    // now all `MAX_CONCURRENT_RPC` slots are genuinely occupied, so an ordinary
+    // `status` RPC MUST NOT complete within 250ms until a slot frees.
+    let mut slot32 = UnixStream::connect(&host.cfg.host_socket).await?;
+    slot32.write_all(b"{").await?;
+    slot32.flush().await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), status(&host.cfg))
+            .await
+            .is_err(),
+        "expected status to block when all 32 RPC permits are held"
+    );
+    drop(slot32);
+    drop(held_conns);
+
+    // Complete the delayed ACK cleanly.
+    let ack = serde_json::to_vec(&serde_json::json!({ "delivery_id": delivery_id }))?;
+    w.write_all(&ack).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await??;
+    let acked: Response = serde_json::from_str(&line)?;
+    assert_eq!(acked.code, "acked");
+
+    stop(host).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_inflight_drain_ack_before_closing_storage() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "drain-shutdown")?;
+    c.mode = WireMode::Interactive;
+    c.interactive_backend = WireInteractiveBackend::Native;
+    c.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+    c.io_timeout = Duration::from_secs(3);
+    c.cmd = Some("exec /bin/cat".into());
+    let host = start(c).await?;
+    assert_eq!(enqueue(&host.cfg, "ds-1", "settle before shutdown").await?.code, "ok");
+
+    // Open a drain stream and claim the item without sending WaitAck yet.
+    let stream = UnixStream::connect(&host.cfg.host_socket).await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = BufReader::new(r);
+    let req = serde_json::to_vec(&Request {
+        op: "drain".into(),
+        execution: host.cfg.execution.clone(),
+        ..Request::default()
+    })?;
+    w.write_all(&req).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await??;
+    let offer: Response = serde_json::from_str(&line)?;
+    assert_eq!(offer.code, "ok");
+    let delivery_id = offer
+        .wait_delivery
+        .as_ref()
+        .ok_or("expected drain offer")?
+        .delivery_id
+        .clone();
+
+    // Initiate orderly shutdown while drain ACK is still in flight.
+    let stop_resp = call(&host.cfg, "stop", |_| {}).await?;
+    assert_eq!(stop_resp.code, "ok");
+
+    // Give the accept loop time to exit and enter shutdown wait; the daemon
+    // task must STILL be alive waiting on `StreamTracker` for our drain ACK.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !host.handle.is_finished(),
+        "daemon exited before active drain ACK settled"
+    );
+
+    // Send the WaitAck; the daemon must settle and persist it before exiting.
+    let ack = serde_json::to_vec(&serde_json::json!({ "delivery_id": delivery_id }))?;
+    w.write_all(&ack).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await??;
+    let acked: Response = serde_json::from_str(&line)?;
+    assert_eq!(acked.code, "acked");
+    assert!(acked.state.pending_interactive.is_empty());
+
+    // Now the daemon finishes cleanly, and persisted storage reflects the ACK.
+    let state_dir = host.cfg.state_dir.clone();
+    tokio::time::timeout(Duration::from_secs(5), host.handle)
+        .await
+        .map_err(|_| std::io::Error::other("daemon did not exit after drain settled"))???;
+    let persisted = sanctuary_store::SessionStore::open(&state_dir)?
+        .read()?
+        .ok_or("missing persisted state after shutdown")?;
+    assert!(
+        persisted.pending_interactive.is_empty(),
+        "drain ACK was not persisted before storage teardown"
+    );
     Ok(())
 }

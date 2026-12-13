@@ -7,8 +7,7 @@ fn hook(once: bool) -> WakeHookState {
         event_mask: DEFAULT_SUPERVISOR_MASK,
         once,
         fired_count: 0,
-        last_trigger_key: 0,
-        has_fired: false,
+        last_trigger_key: None,
     }
 }
 
@@ -27,6 +26,15 @@ fn wake_hook_fires_on_matching_event() {
     assert_eq!(WAKE_ALL_MASK | WAKE_UNDEFINED_BITS, u32::MAX);
 }
 
+#[test]
+fn wake_key_presence_is_independent_of_count() {
+    let h = WakeHookState { fired_count: 7, ..hook(false) };
+    assert_eq!(eval(h, WAKE_GOAL_STALLED, 0), WakeDecision::Fire);
+    let zero = WakeHookState { last_trigger_key: Some(0), ..hook(false) };
+    assert_eq!(eval(zero, WAKE_GOAL_STALLED, 0), WakeDecision::Skip);
+    assert_eq!(eval(zero, WAKE_GOAL_STALLED, 1), WakeDecision::Fire);
+}
+
 // Claim: frozen sessions and disabled wake hooks never fire.
 #[test]
 fn wake_hook_gates() {
@@ -39,7 +47,7 @@ fn wake_hook_gates() {
 fn wake_hook_dedups_delivered_key() {
     let o = settle_wake_hook(hook(false), 42, DeliveryOutcome::Delivered);
     assert!(!o.remove);
-    assert_eq!((o.state.fired_count, o.state.last_trigger_key, o.state.has_fired), (1, 42, true));
+    assert_eq!((o.state.fired_count, o.state.last_trigger_key), (1, Some(42)));
     assert_eq!(eval(o.state, WAKE_GOAL_STALLED, 42), WakeDecision::Skip);
     assert_eq!(eval(o.state, WAKE_GOAL_STALLED, 43), WakeDecision::Fire);
 }
@@ -156,4 +164,24 @@ fn reminder_rearm_overflow_boundary() {
     assert_eq!(settle_reminder(huge, 0, DeliveryOutcome::Delivered), Err(CoreError::TimestampOverflow));
     assert_eq!(compute_next_fire_ms(0, MAX_REMINDER_SECS), Ok(MAX_REMINDER_SECS * MS_PER_SEC));
     assert_eq!(MAX_REMINDER_SECS, u64::MAX / 1000);
+}
+
+#[test]
+fn reminder_overlap_priorities_and_saturated_frames() {
+    let periodic = ReminderState { fired_count: u32::MAX, ..timed(1, 0, false) };
+    let mixed = ReminderState { trigger_event_bit: WAKE_GOAL_STEP, ..periodic };
+    assert_eq!(arm_reminder(mixed, u64::MAX), Err(CoreError::InvalidReminderSchedule));
+    assert_eq!(arm_reminder(periodic, u64::MAX), Err(CoreError::TimestampOverflow));
+    let once = ReminderState { once: true, ..periodic };
+    let delayed = ReminderState { fired_count: u32::MAX, ..timed(0, 1, false) };
+    for r in [once, delayed] {
+        assert_eq!(
+            settle_reminder(r, u64::MAX, DeliveryOutcome::Delivered),
+            Ok(ReminderSettleOutcome { state: r, remove: true })
+        );
+    }
+    assert_eq!(
+        settle_reminder(periodic, u64::MAX, DeliveryOutcome::Failed),
+        Ok(ReminderSettleOutcome { state: periodic, remove: false })
+    );
 }

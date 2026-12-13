@@ -3,6 +3,7 @@
 
 use crate::{SocketAcl, TransportError, util::coded};
 use nix::unistd::{Gid, Group, Uid, User, getegid, getgid, getuid};
+use sanctuary_store::SocketPath;
 use sanctuary_wire::{MAX_FRAME_BYTES, to_go_json};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -62,6 +63,11 @@ pub(crate) fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, TransportEr
     serde_json::from_slice(frame).map_err(|_| coded("invalid_frame"))
 }
 
+pub(crate) fn decode_request(frame: &[u8]) -> Result<sanctuary_wire::Request, TransportError> {
+    sanctuary_wire::reject_duplicate_json_keys(frame).map_err(|_| coded("invalid_frame"))?;
+    decode(frame)
+}
+
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, TransportError> {
     let mut data = to_go_json(value)?.into_bytes();
     if data.len() + 1 > MAX_FRAME_BYTES {
@@ -82,11 +88,10 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 /// Effective listener policy after validation.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ListenAcl {
-    pub allow_group: bool,
-    pub gid: Option<u32>,
-    pub mode: u32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ListenAcl {
+    Private,
+    Shared(u32),
 }
 
 pub(crate) fn resolve_group_gid(name: &str) -> Result<u32, TransportError> {
@@ -123,13 +128,13 @@ fn self_in_group(gid: u32) -> bool {
     uid_in_group(getuid().as_raw(), gid)
 }
 
-/// Side-effect-free ACL validation (mode/group), run before `host.lock`.
-pub(crate) fn validate_acl(acl: &SocketAcl) -> Result<(), TransportError> {
+/// Resolve the effective mode and group once, before any mutation.
+pub(crate) fn resolve_acl(acl: &SocketAcl) -> Result<ListenAcl, TransportError> {
     let group = acl.socket_group.as_deref().map(str::trim).filter(|g| !g.is_empty());
-    match acl.socket_mode {
-        0 | 0o600 => Ok(()),
-        0o660 if group.is_some() => Ok(()),
-        0o660 => Err(coded("socket_group_required")),
+    match (acl.socket_mode, group) {
+        (0o600, _) | (0, None) => Ok(ListenAcl::Private),
+        (0 | 0o660, Some(name)) => resolve_group_gid(name).map(ListenAcl::Shared),
+        (0o660, None) => Err(coded("socket_group_required")),
         _ => Err(coded("invalid_socket_mode")),
     }
 }
@@ -146,15 +151,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// `SessionStore` depends on. Cross-UID sockets belong in a separate run
 /// directory such as `/opt/haligward/run/<exec>/host.sock`.
 pub(crate) fn check_socket_dir_separation(
-    socket: &Path,
-    acl: &SocketAcl,
+    socket: &SocketPath,
+    acl: ListenAcl,
     state_dir: &Path,
 ) -> Result<(), TransportError> {
-    let group = acl.socket_group.as_deref().map(str::trim).filter(|g| !g.is_empty());
-    let shared = acl.socket_mode == 0o660 || (acl.socket_mode == 0 && group.is_some());
-    if !shared {
+    if matches!(acl, ListenAcl::Private) {
         return Ok(());
     }
+    let socket = socket.as_path();
     let parent = socket.parent().ok_or_else(|| coded("invalid_socket_path"))?;
     if same_dir(parent, state_dir) {
         return Err(TransportError::coded(
@@ -165,69 +169,48 @@ pub(crate) fn check_socket_dir_separation(
     Ok(())
 }
 
-/// Validates the ACL request and the socket's parent directory. With
-/// `state_dir`, a group-shared socket inside it is refused before any
-/// permission change.
-pub(crate) fn prepare_socket_dir(
-    path: &Path,
-    acl: &SocketAcl,
+fn prepare_socket_dir(
+    path: &SocketPath,
+    acl: ListenAcl,
     state_dir: Option<&Path>,
-) -> Result<ListenAcl, TransportError> {
-    sanctuary_store::validate_socket_path(path)?;
-    validate_acl(acl)?;
-    if let Some(state_dir) = state_dir {
-        check_socket_dir_separation(path, acl, state_dir)?;
+) -> Result<(), TransportError> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let parent = path.as_path().parent().ok_or_else(|| coded("invalid_socket_path"))?;
+    let refused = || coded("socket_directory_not_private");
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|_| refused())?;
+    let info = dir.metadata()?;
+    if !info.is_dir() || info.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(refused());
     }
-    let group = acl
-        .socket_group
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty());
-    let mode = match acl.socket_mode {
-        0 => {
-            if group.is_some() {
-                0o660
-            } else {
-                0o600
+    match acl {
+        ListenAcl::Private => {
+            if info.mode() & 0o7777 != 0o700 {
+                return Err(refused());
             }
         }
-        0o600 | 0o660 => acl.socket_mode,
-        _ => return Err(coded("invalid_socket_mode")),
-    };
-    if mode == 0o660 && group.is_none() {
-        return Err(coded("socket_group_required"));
-    }
-    let parent = path.parent().ok_or_else(|| coded("invalid_socket_path"))?;
-    let mut listen = ListenAcl {
-        allow_group: false,
-        gid: None,
-        mode,
-    };
-    if let Some(group) = group {
-        let gid = resolve_group_gid(group)?;
-        listen.gid = Some(gid);
-        listen.allow_group = mode == 0o660;
-        // Opt-in shared directory: 0770 + group ownership (never world bits).
-        let info = fs::symlink_metadata(parent).map_err(|_| coded("socket_directory_not_private"))?;
-        if !info.is_dir() {
-            return Err(coded("socket_directory_not_private"));
-        }
-        if info.gid() != gid {
-            nix::unistd::chown(parent, None, Some(Gid::from_raw(gid)))
-                .map_err(|e| TransportError::coded("socket_directory_not_private", e.to_string()))?;
-        }
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o770))?;
-        let info = fs::symlink_metadata(parent)?;
-        if info.permissions().mode() & 0o007 != 0 {
-            return Err(coded("socket_directory_not_private"));
-        }
-    } else {
-        let info = fs::symlink_metadata(parent).map_err(|_| coded("socket_directory_not_private"))?;
-        if !info.is_dir() || info.permissions().mode() & 0o077 != 0 {
-            return Err(coded("socket_directory_not_private"));
+        ListenAcl::Shared(gid) => {
+            // Recheck the opened parent after state directory creation, when
+            // aliases that could not be canonicalized during preflight exist.
+            let state = fs::metadata(state_dir.ok_or_else(refused)?).map_err(|_| refused())?;
+            if state.dev() == info.dev() && state.ino() == info.ino() {
+                return Err(refused());
+            }
+            if info.gid() != gid {
+                nix::unistd::fchown(dir.as_raw_fd(), None, Some(Gid::from_raw(gid)))
+                    .map_err(|_| refused())?;
+            }
+            dir.set_permissions(fs::Permissions::from_mode(0o770))?;
+            let after = dir.metadata()?;
+            if after.gid() != gid || after.mode() & 0o7777 != 0o770 {
+                return Err(refused());
+            }
         }
     }
-    Ok(listen)
+    Ok(())
 }
 
 /// Outcome of probing an existing socket path.
@@ -241,6 +224,8 @@ pub(crate) enum SocketProbe {
 /// Non-destructive liveness probe: a refused/missing endpoint is stale, an
 /// accepting (or unresponsive) listener is live.
 pub(crate) async fn probe_socket(path: &Path) -> Result<SocketProbe, TransportError> {
+    let socket = SocketPath::parse(path)?;
+    let path = socket.as_path();
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SocketProbe::Absent),
@@ -268,11 +253,12 @@ pub(crate) async fn probe_socket(path: &Path) -> Result<SocketProbe, TransportEr
 /// the exclusive `host.lock` (`HS-RSHELL-006`): only then is a stale socket
 /// file safely unlinked; a live listener is refused with `host_already_active`.
 pub(crate) async fn bind_socket(
-    path: &Path,
-    acl: &SocketAcl,
+    socket: &SocketPath,
+    acl: ListenAcl,
     state_dir: Option<&Path>,
-) -> Result<(UnixListener, ListenAcl), TransportError> {
-    let listen = prepare_socket_dir(path, acl, state_dir)?;
+) -> Result<UnixListener, TransportError> {
+    prepare_socket_dir(socket, acl, state_dir)?;
+    let path = socket.as_path();
     match probe_socket(path).await? {
         SocketProbe::Absent => {}
         SocketProbe::Stale => match fs::remove_file(path) {
@@ -284,11 +270,15 @@ pub(crate) async fn bind_socket(
     }
     let listener = UnixListener::bind(path)?;
     let finish = || -> Result<(), TransportError> {
-        if let Some(gid) = listen.gid {
+        if let ListenAcl::Shared(gid) = acl {
             nix::unistd::chown(path, None, Some(Gid::from_raw(gid)))
                 .map_err(|e| TransportError::coded("socket_group_chown_failed", e.to_string()))?;
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(listen.mode))?;
+        let mode = match acl {
+            ListenAcl::Private => 0o600,
+            ListenAcl::Shared(_) => 0o660,
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
         Ok(())
     };
     if let Err(e) = finish() {
@@ -296,24 +286,50 @@ pub(crate) async fn bind_socket(
         let _ = fs::remove_file(path);
         return Err(e);
     }
-    Ok((listener, listen))
+    Ok(listener)
 }
 
-/// Server-side kernel peer check (`LOCAL_PEERCRED` / `SO_PEERCRED`): same UID,
-/// or — only in opt-in `0660` mode — a member of the socket group.
-pub(crate) fn peer_allowed(stream: &UnixStream, acl: &ListenAcl) -> Result<u32, TransportError> {
+/// Only the two authentication paths below can pair an identity with its stream.
+pub(crate) struct AuthenticatedIo {
+    io: BoxIo,
+    peer: VerifiedPeer,
+}
+
+enum VerifiedPeer {
+    Unix { uid: u32 },
+    Tls { client_key: [u8; 32] },
+}
+
+impl AuthenticatedIo {
+    pub(crate) fn into_io(self) -> BoxIo {
+        // Dispatch has no identity-specific policy after admission.
+        match self.peer {
+            VerifiedPeer::Unix { uid: _uid } => self.io,
+            VerifiedPeer::Tls { client_key: _key } => self.io,
+        }
+    }
+
+    pub(crate) async fn accept_tls(
+        server: &crate::tls::ServerTls,
+        stream: tokio::net::TcpStream,
+    ) -> Result<Self, TransportError> {
+        let (io, client_key) = server.accept(stream).await?;
+        Ok(Self { io, peer: VerifiedPeer::Tls { client_key } })
+    }
+}
+
+pub(crate) fn peer_allowed(stream: UnixStream, acl: ListenAcl) -> Result<AuthenticatedIo, TransportError> {
     let cred = stream.peer_cred().map_err(|_| coded("peer_refused"))?;
     let uid = cred.uid();
-    if uid == getuid().as_raw() {
-        return Ok(uid);
+    if uid != nix::unistd::geteuid().as_raw() {
+        let ListenAcl::Shared(gid) = acl else {
+            return Err(coded("peer_refused"));
+        };
+        if cred.gid() != gid && !uid_in_group(uid, gid) {
+            return Err(coded("peer_refused"));
+        }
     }
-    let Some(gid) = acl.gid.filter(|_| acl.allow_group) else {
-        return Err(coded("peer_refused"));
-    };
-    if cred.gid() == gid || uid_in_group(uid, gid) {
-        return Ok(uid);
-    }
-    Err(coded("peer_refused"))
+    Ok(AuthenticatedIo { io: Box::new(stream), peer: VerifiedPeer::Unix { uid } })
 }
 
 /// Client anti-squatting check: a cross-UID endpoint must be a group-shared
@@ -353,6 +369,8 @@ pub(crate) fn verify_client_peer(path: &Path, stream: &UnixStream) -> Result<(),
 
 /// Dials a host socket and applies the anti-squatting check.
 pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixStream, TransportError> {
+    let socket = SocketPath::parse(path)?;
+    let path = socket.as_path();
     let stream = match tokio::time::timeout(timeout, UnixStream::connect(path)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => return Err(TransportError::coded("host_unavailable", e.to_string())),
@@ -360,4 +378,38 @@ pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixS
     };
     verify_client_peer(path, &stream)?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_private_mode_ignores_group() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let acl = resolve_acl(&SocketAcl {
+            socket_mode: 0o600,
+            socket_group: Some(getegid().as_raw().to_string()),
+        })?;
+        assert!(matches!(acl, ListenAcl::Private));
+        prepare_socket_dir(&SocketPath::parse(&dir.path().join("test.sock"))?, acl, None)?;
+        assert_eq!(fs::metadata(dir.path())?.mode() & 0o7777, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn request_rejects_duplicates_before_nested_value_decoding() -> Result<(), TransportError> {
+        decode_request(br#"{"op":"status","notice":null,"hook":null,"reminder":null}"#)?;
+        decode_request(br#"{"op":"status","notice":{"id":"a"},"hook":{"id":"b"},"reminder":{"id":"c"},"goal":{"steps":[{"id":"d"},{"id":"e"}]}}"#)?;
+        for frame in [
+            r#"{"op":"status","notice":{"id":"a","\u0069d":"b"}}"#,
+            r#"{"op":"status","hook":{"id":"a","id":"b"}}"#,
+            r#"{"op":"status","reminder":{"id":"a","id":"b"}}"#,
+            r#"{"op":"status","goal":{"steps":[{},{"id":"a","id":"b"}]}}"#,
+        ] {
+            assert!(matches!(decode_request(frame.as_bytes()), Err(e) if e.code() == "invalid_frame"));
+        }
+        Ok(())
+    }
 }

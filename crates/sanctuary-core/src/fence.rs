@@ -1,5 +1,5 @@
 //! Session guard FSM: fence, delivery admission, input-state lifecycle, security/locked
-//! latches, and freeze round-trip (`HS-VCORE-004`, `-005`, `-006`, `-011`).
+//! latches, and freeze round-trip (`FSPEC-001`: `HS-FCORE-005`..`-022`).
 //!
 //! The unchecked raw setters are private, so every public state change goes through a guard.
 //! Claim: the raw setters are unreachable from outside the crate (`E0603`: private item).
@@ -44,9 +44,18 @@ pub enum GuardCommand {
     TriggerSecurityStop,
     RequestStop,
     SetInputState(InputState),
-    ReconcileInputState(bool, u32),
-    ReconcileFence(bool, u32),
-    SetAccessMode(AccessMode, AccessMode),
+    ReconcileInputState {
+        runner_healthy: bool,
+        in_flight_unknown: u32,
+    },
+    ReconcileFence {
+        runner_healthy: bool,
+        in_flight_unknown: u32,
+    },
+    SetAccessMode {
+        requested: AccessMode,
+        global_max: AccessMode,
+    },
     Freeze,
     Unfreeze,
 }
@@ -382,7 +391,7 @@ pub fn unfreeze_session(state: SessionGuardState) -> Result<SessionGuardState, C
 ///     access_mode: AccessMode::Local, frozen: false, stop_requested: false, security_stopped: false,
 /// };
 /// let s = apply_guard_command(s, GuardCommand::TriggerSecurityStop).ok();
-/// let s = s.and_then(|s| apply_guard_command(s, GuardCommand::ReconcileInputState(true, 0)).err());
+/// let s = s.and_then(|s| apply_guard_command(s, GuardCommand::ReconcileInputState { runner_healthy: true, in_flight_unknown: 0 }).err());
 /// assert_eq!(s, Some(CoreError::SecurityStopped));
 /// ```
 pub fn apply_guard_command(
@@ -396,15 +405,18 @@ pub fn apply_guard_command(
         GuardCommand::TriggerSecurityStop => Ok(trigger_security_stop(state)),
         GuardCommand::RequestStop => Ok(request_stop(state)),
         GuardCommand::SetInputState(next) => set_input_state(state, next),
-        GuardCommand::ReconcileInputState(healthy, in_flight) => {
-            reconcile_input_state(state, healthy, in_flight)
-        }
-        GuardCommand::ReconcileFence(healthy, in_flight) => {
-            reconcile_fence(state, healthy, in_flight)
-        }
-        GuardCommand::SetAccessMode(requested, global_max) => {
-            set_access_mode(state, requested, global_max)
-        }
+        GuardCommand::ReconcileInputState {
+            runner_healthy,
+            in_flight_unknown,
+        } => reconcile_input_state(state, runner_healthy, in_flight_unknown),
+        GuardCommand::ReconcileFence {
+            runner_healthy,
+            in_flight_unknown,
+        } => reconcile_fence(state, runner_healthy, in_flight_unknown),
+        GuardCommand::SetAccessMode {
+            requested,
+            global_max,
+        } => set_access_mode(state, requested, global_max),
         GuardCommand::Freeze => freeze_session(state),
         GuardCommand::Unfreeze => unfreeze_session(state),
     }

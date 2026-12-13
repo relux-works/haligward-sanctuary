@@ -2,10 +2,8 @@ import Lean
 import SanctuaryCore.Proofs
 
 /-!
-Kernel axiom hygiene gate (`CONF-006`, `HS-VCORE-012`).
-Fails the build unless every required safety theorem in `SanctuaryCore.Proofs` depends only on
-Lean 4's standard axioms `{propext, Classical.choice, Quot.sound}`: no unfinished proofs and no
-opaque extraction axioms.
+Kernel dependency gate for `CONF-006` and `HS-VCORE-012`.
+Check the transitive dependencies of every export, including its model and refinement lemmas.
 -/
 
 namespace SanctuaryCore.CheckAxioms
@@ -43,7 +41,7 @@ private def requiredTheorems : List Name :=
     let axioms ← collectAxioms thm
     for ax in axioms do
       if !allowedAxioms.contains ax then
-        throwError "FORBIDDEN AXIOM {ax} used by theorem {thm}"
+        throwError "Disallowed dependency {ax} in theorem {thm}"
   logInfo m!"CheckAxioms: {requiredTheorems.length} theorems use only standard axioms"
 
 end SanctuaryCore.CheckAxioms

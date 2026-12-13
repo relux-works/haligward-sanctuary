@@ -130,15 +130,45 @@ fn constants_and_closed_enums() -> TestResult {
     for value in WireGoalState::ALL {
         assert_eq!(WireGoalState::from(types::GoalState::from(*value)), *value);
     }
-    for error in [
-        types::CoreError::SequenceExhausted,
-        types::CoreError::InvalidCompaction,
-        types::CoreError::TimestampOverflow,
-        types::CoreError::InvalidGoalSpec,
-    ] {
-        assert_eq!(RefusalCode::from(error).as_code(), error.as_code());
-    }
     Ok(())
+}
+
+#[test]
+fn core_error_refusal_codes_exhaustive_literals() {
+    use types::CoreError;
+
+    // Keep the match exhaustive so new variants require a literal and a test case.
+    macro_rules! check_codes {
+        ($($error:path => $code:literal),+ $(,)?) => {{
+            let cases: [CoreError; 20] = [$($error),+];
+            for error in cases {
+                let expected = match error { $($error => $code),+ };
+                assert_eq!(RefusalCode::from(error).as_code(), expected, "{error:?}");
+            }
+        }};
+    }
+    check_codes! {
+        CoreError::SequenceExhausted => "sequence_exhausted",
+        CoreError::QueueCapacityExceeded => "queue_capacity_exceeded",
+        CoreError::SecurityStopped => "security_stopped",
+        CoreError::SessionStopped => "session_stopped",
+        CoreError::SessionFrozen => "session_frozen",
+        CoreError::ReconciliationRequired => "reconciliation_required",
+        CoreError::FenceHeld => "fence_held",
+        CoreError::InputIneligible => "input_ineligible",
+        CoreError::LockedAccessImmutable => "locked_access_immutable",
+        CoreError::AccessExceedsGlobalCeiling => "access_exceeds_global_ceiling",
+        CoreError::InvalidGoalSpec => "invalid_goal_objective",
+        CoreError::GoalNotActive => "goal_not_active",
+        CoreError::GoalPredicateUnmet => "goal_predicate_unmet",
+        CoreError::NotQuiescent => "not_quiescent",
+        CoreError::AlreadyFrozen => "already_frozen",
+        CoreError::NotFrozen => "not_frozen",
+        CoreError::InvalidReminderSchedule => "invalid_reminder_schedule",
+        CoreError::TimestampOverflow => "timestamp_overflow",
+        CoreError::InvalidCompaction => "state_corrupt",
+        CoreError::RunnerUnhealthy => "runner_unavailable",
+    }
 }
 
 #[test]

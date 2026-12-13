@@ -1,4 +1,4 @@
-//! Core closed types, hex constants, and refusal codes (`SPEC-010`).
+//! Core closed types, hex constants, and refusal codes (`FSPEC-001`).
 
 pub const MAX_U64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 /// Saturation ceiling for monotone `u32` counters (`fired_count`).
@@ -129,32 +129,4 @@ pub enum CoreError {
     TimestampOverflow,
     InvalidCompaction,
     RunnerUnhealthy,
-}
-
-#[cfg(feature = "debug")]
-impl CoreError {
-    pub const fn as_code(self) -> &'static str {
-        match self {
-            CoreError::SequenceExhausted => "sequence_exhausted",
-            CoreError::QueueCapacityExceeded => "queue_capacity_exceeded",
-            CoreError::SecurityStopped => "security_stopped",
-            CoreError::SessionStopped => "session_stopped",
-            CoreError::SessionFrozen => "session_frozen",
-            CoreError::ReconciliationRequired => "reconciliation_required",
-            CoreError::FenceHeld => "fence_held",
-            CoreError::InputIneligible => "input_ineligible",
-            CoreError::LockedAccessImmutable => "locked_access_immutable",
-            CoreError::AccessExceedsGlobalCeiling => "access_exceeds_global_ceiling",
-            CoreError::InvalidGoalSpec => "invalid_goal_objective",
-            CoreError::GoalNotActive => "goal_not_active",
-            CoreError::GoalPredicateUnmet => "goal_predicate_unmet",
-            CoreError::NotQuiescent => "not_quiescent",
-            CoreError::AlreadyFrozen => "already_frozen",
-            CoreError::NotFrozen => "not_frozen",
-            CoreError::InvalidReminderSchedule => "invalid_reminder_schedule",
-            CoreError::TimestampOverflow => "timestamp_overflow",
-            CoreError::InvalidCompaction => "state_corrupt",
-            CoreError::RunnerUnhealthy => "runner_unavailable",
-        }
-    }
 }

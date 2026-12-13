@@ -3,9 +3,13 @@
 
 use crate::{TransportError, UnstuckMatch, UnstuckRule, util::coded};
 use regex::Regex;
+use rustix::fs::{self, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs::File,
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -420,6 +424,48 @@ fn parse_file(path: &Path, raw: &str) -> Result<ParsedFile, TransportError> {
     })
 }
 
+const CONFIG_LIMIT: u64 = 256 * 1024;
+type ConfigStamp = (SystemTime, u64, u64);
+
+fn config_candidate(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// Do not treat a rejected leaf (including a dangling symlink) as deletion.
+fn config_stamp(path: Option<&Path>) -> Result<Option<ConfigStamp>, TransportError> {
+    let Some(path) = path else { return Ok(None) };
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= CONFIG_LIMIT => {
+            Ok(Some((m.modified()?, m.len(), m.ino())))
+        }
+        Ok(_) => Err(coded("invalid_unstuck_config")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_config_at(
+    dir: impl std::os::fd::AsFd,
+    path: &Path,
+) -> Result<Option<String>, TransportError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match fs::openat(dir, path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(coded("invalid_unstuck_config")),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > CONFIG_LIMIT {
+        return Err(coded("invalid_unstuck_config"));
+    }
+    let mut raw = String::new();
+    file.take(CONFIG_LIMIT + 1).read_to_string(&mut raw)?;
+    if raw.len() as u64 > CONFIG_LIMIT {
+        return Err(coded("invalid_unstuck_config"));
+    }
+    Ok(Some(raw))
+}
+
 fn parse_rules(path: &Path, raw: &str) -> Result<Vec<UnstuckRule>, TransportError> {
     Ok(parse_file(path, raw)?.rules)
 }
@@ -428,16 +474,11 @@ pub(crate) fn load_input_guard(
     config_path: Option<&Path>,
 ) -> Result<InputGuardConfig, TransportError> {
     let mut cfg = InputGuardConfig::default();
-    if let Some(path) = resolve(config_path) {
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => {
-                if let Some(parsed) = parse_file(&path, &raw)?.input_guard {
-                    cfg = parsed;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    if let Some(path) = resolve(config_path)
+        && let Some(raw) = read_config_at(fs::CWD, &path)?
+        && let Some(parsed) = parse_file(&path, &raw)?.input_guard
+    {
+        cfg = parsed;
     }
     for rule in &cfg.rules {
         validate_input_guard_rule(rule)?;
@@ -508,7 +549,7 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
     for dir in &dirs {
         for name in ["unstuck.json", "unstuck.toml"] {
             let path = dir.join(name);
-            if path.exists() {
+            if config_candidate(&path) {
                 return Some(path);
             }
         }
@@ -534,13 +575,13 @@ pub(crate) fn resolve_for_home(
     if !sanctuary_home.as_os_str().is_empty() {
         for name in ["unstuck.json", "unstuck.toml"] {
             let candidate = sanctuary_home.join(name);
-            if candidate.exists() {
+            if config_candidate(&candidate) {
                 return Some(candidate);
             }
         }
     }
     if let Some(found) = default_config_path()
-        && found.exists()
+        && config_candidate(&found)
     {
         return Some(found);
     }
@@ -559,12 +600,10 @@ fn resolve(config_path: Option<&Path>) -> Option<PathBuf> {
 
 pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>, TransportError> {
     let mut custom = Vec::new();
-    if let Some(path) = resolve(config_path) {
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => custom = parse_rules(&path, &raw)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    if let Some(path) = resolve(config_path)
+        && let Some(raw) = read_config_at(fs::CWD, &path)?
+    {
+        custom = parse_rules(&path, &raw)?;
     }
     for r in custom.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
         validate_rule(r)?;
@@ -630,14 +669,28 @@ fn format_toml(rules: &[UnstuckRule], input_guard: Option<&InputGuardConfig>) ->
 pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<PathBuf, TransportError> {
     validate_rule(&rule)?;
     let path = resolve(config_path).ok_or_else(|| coded("missing_unstuck_config_path"))?;
-    let parsed = match std::fs::read_to_string(&path) {
-        Ok(raw) => parse_file(&path, &raw)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ParsedFile {
-            rules: Vec::new(),
-            input_guard: None,
-        },
-        Err(e) => return Err(e.into()),
-    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or_else(|| coded("invalid_unstuck_config"))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    let dir = File::open(parent)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(coded("invalid_unstuck_config"));
+    }
+    // Serialize the entire read/modify/rename cycle on a stable sibling inode.
+    let private = Mode::RUSR | Mode::WUSR;
+    let flags = OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let lock = File::from(fs::openat(&dir, ".unstuck.lock", flags | OFlags::RDWR, private)
+        .map_err(std::io::Error::from)?);
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+    {
+        return Err(coded("invalid_unstuck_config"));
+    }
+    let _lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, e)| std::io::Error::from(e))?;
+    let raw = read_config_at(&dir, Path::new(name))?;
+    let parsed = parse_file(&path, raw.as_deref().unwrap_or_default())?;
     let mut existing = parsed.rules;
     let existing_guard = parsed.input_guard;
     for r in existing.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
@@ -647,13 +700,6 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
         *slot = rule;
     } else {
         existing.push(rule);
-    }
-    if let Some(parent) = path.parent() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
     }
     let body = if path
         .extension()
@@ -671,18 +717,29 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
     } else {
         format_toml(&existing, existing_guard.as_ref())
     };
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".unstuck-")
-        .tempfile_in(dir)?;
-    {
-        use std::{io::Write, os::unix::fs::PermissionsExt};
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        tmp.write_all(body.as_bytes())?;
-        tmp.as_file().sync_all()?;
+    if body.len() as u64 > CONFIG_LIMIT {
+        return Err(coded("invalid_unstuck_config"));
     }
-    tmp.persist(&path).map_err(|e| TransportError::Io(e.error))?;
+    let tmp = format!(".unstuck-{}", crate::util::random_hex(16));
+    let mut file = File::from(fs::openat(
+        &dir, tmp.as_str(), flags | OFlags::WRONLY | OFlags::EXCL, private,
+    ).map_err(std::io::Error::from)?);
+    let publish = (|| -> Result<(), TransportError> {
+        fs::fchmod(&file, private).map_err(std::io::Error::from)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        // Reject a changed or symlinked destination immediately before publication.
+        if read_config_at(&dir, Path::new(name))? != raw {
+            return Err(coded("invalid_unstuck_config"));
+        }
+        fs::renameat(&dir, tmp.as_str(), &dir, name).map_err(std::io::Error::from)?;
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = fs::unlinkat(&dir, tmp.as_str(), fs::AtFlags::empty());
+    }
+    publish?;
+    dir.sync_all()?;
     Ok(path)
 }
 
@@ -749,18 +806,18 @@ struct Retry {
     escalated: bool,
 }
 
-/// Stateful engine: `(mtime, size)` hot reload, cooldown, `max_retries` and
+/// Stateful engine: `(mtime, size, inode)` hot reload, cooldown, `max_retries` and
 /// one-time exhaustion escalation.
 pub(crate) struct Engine {
     path: Option<PathBuf>,
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<ConfigStamp>,
     compiled: Vec<(UnstuckRule, Regex)>,
     loaded: bool,
     retries: HashMap<String, Retry>,
 }
 
 impl Engine {
-    pub(crate) fn new(config_path: Option<&Path>) -> Self {
+    pub(crate) fn try_new(config_path: Option<&Path>) -> Result<Self, TransportError> {
         let mut engine = Self {
             path: resolve(config_path),
             stamp: None,
@@ -768,21 +825,25 @@ impl Engine {
             loaded: false,
             retries: HashMap::new(),
         };
-        if engine.reload(true).is_err() {
-            engine.compiled = compile(builtin_rules());
-            engine.loaded = true;
-        }
-        engine
+        engine.reload(true)?;
+        Ok(engine)
     }
 
-    /// Reloads only when the config file's `(mtime, size)` changed. A broken
+    #[cfg(test)]
+    pub(crate) fn new(config_path: Option<&Path>) -> Self {
+        Self::try_new(config_path).unwrap_or_else(|_| Self {
+            path: resolve(config_path),
+            stamp: None,
+            compiled: compile(builtin_rules()),
+            loaded: true,
+            retries: HashMap::new(),
+        })
+    }
+
+    /// Reloads only when the config file's `(mtime, size, inode)` changed. A broken
     /// edit keeps the previously compiled rules.
     pub(crate) fn reload(&mut self, force: bool) -> Result<(), TransportError> {
-        let stamp = self.path.as_ref().and_then(|p| {
-            std::fs::metadata(p)
-                .ok()
-                .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
-        });
+        let stamp = config_stamp(self.path.as_deref())?;
         if !force && self.loaded && stamp == self.stamp {
             return Ok(());
         }
@@ -1059,11 +1120,11 @@ fn evaluate_compiled_input_guard(
     None
 }
 
-/// Hot-reloadable pre-submit `input_guard` engine (`(mtime, size)` polling).
+/// Hot-reloadable pre-submit `input_guard` engine (`(mtime, size, inode)` polling).
 /// Broken config edits retain the previously compiled ruleset.
 pub struct InputGuardEngine {
     path: Option<PathBuf>,
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<ConfigStamp>,
     enabled: bool,
     double_enter_hold: bool,
     hold_window_ms: u64,
@@ -1072,7 +1133,7 @@ pub struct InputGuardEngine {
 }
 
 impl InputGuardEngine {
-    pub fn new(config_path: Option<&Path>) -> Self {
+    pub fn try_new(config_path: Option<&Path>) -> Result<Self, TransportError> {
         let mut engine = Self {
             path: resolve(config_path),
             stamp: None,
@@ -1082,19 +1143,13 @@ impl InputGuardEngine {
             compiled: Vec::new(),
             loaded: false,
         };
-        if engine.reload(true).is_err() {
-            engine.loaded = true;
-        }
-        engine
+        engine.reload(true)?;
+        Ok(engine)
     }
 
-    /// Reloads only when the config file's `(mtime, size)` changed.
+    /// Reloads only when the config file's `(mtime, size, inode)` changed.
     pub fn reload(&mut self, force: bool) -> Result<(), TransportError> {
-        let stamp = self.path.as_ref().and_then(|p| {
-            std::fs::metadata(p)
-                .ok()
-                .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
-        });
+        let stamp = config_stamp(self.path.as_deref())?;
         if !force && self.loaded && stamp == self.stamp {
             return Ok(());
         }
@@ -2359,6 +2414,34 @@ mod tests {
     }
 
     #[test]
+    fn rejected_config_keeps_last_good_rules_and_cannot_be_replaced() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rules.json");
+        let custom = rule("custom", "*", "test", ACTION_NOTIFY, "", 1000, 1);
+        assert!(load_rules(Some(&path)).is_ok());
+        add_rule(Some(&path), custom.clone())?;
+        assert_eq!(std::fs::metadata(&path)?.mode() & 0o777, 0o600);
+        let mut engine = Engine::new(Some(&path));
+        let target = dir.path().join("original");
+        std::fs::rename(&path, &target)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(engine.reload(false).is_err());
+        assert!(engine.compiled.iter().any(|(r, _)| r.id == "custom"));
+        assert!(load_input_guard(Some(&path)).is_err());
+        assert!(add_rule(Some(&path), custom.clone()).is_err());
+        assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+        std::fs::remove_file(&path)?;
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU)?;
+        assert!(load_rules(Some(&path)).is_err());
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, vec![b' '; CONFIG_LIMIT as usize + 1])?;
+        assert!(load_rules(Some(&path)).is_err());
+        assert!(add_rule(Some(&path), custom).is_err());
+        assert_eq!(std::fs::metadata(&path)?.len(), CONFIG_LIMIT + 1);
+        Ok(())
+    }
+
+    #[test]
     fn input_guard_parses_hot_reloads_and_preserves_on_add_rule() -> TestResult {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("unstuck.toml");
@@ -2385,7 +2468,7 @@ action = "warn"
 message = "Double-check phrasing."
 "#,
         )?;
-        let mut guard = InputGuardEngine::new(Some(&path));
+        let mut guard = InputGuardEngine::try_new(Some(&path))?;
         assert_eq!(guard.double_enter_hold(), (true, Duration::from_secs(5)));
         let blocked = guard
             .evaluate("codex", "please run FORBIDDEN trigger now")

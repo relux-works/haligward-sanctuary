@@ -52,6 +52,24 @@ fn resolve_rust_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     .into())
 }
 
+fn resolve_go_bin() -> PathBuf {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("go");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    for fallback in ["/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go"] {
+        let p = PathBuf::from(fallback);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("go")
+}
+
 fn resolve_or_build_go_binary(
     tmp_dir: &std::path::Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -63,7 +81,7 @@ fn resolve_or_build_go_binary(
     }
     let root = workspace_root()?;
     let out = tmp_dir.join("haligward-sanctuary-go");
-    let build = Command::new("go")
+    let build = Command::new(resolve_go_bin())
         .args(["build", "-trimpath", "-o"])
         .arg(&out)
         .arg("./cmd/haligward-sanctuary")

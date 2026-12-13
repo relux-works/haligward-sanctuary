@@ -48,9 +48,10 @@ fn config(path: &str) -> Result<HostConfig, String> {
         let sid = nix::unistd::getsid(None).ok();
         let leader = sid == Some(nix::unistd::getpid());
         let text = format!(
-            "HALIGWARD_SANCTUARY_DETACHED={}\nARCHON_SANCTUARY_DETACHED={}\nsession_leader={leader}\n",
+            "HALIGWARD_SANCTUARY_DETACHED={}\nARCHON_SANCTUARY_DETACHED={}\nCURATOR_SANCTUARY_DETACHED={}\nsession_leader={leader}\n",
             detached("HALIGWARD_SANCTUARY_DETACHED"),
             detached("ARCHON_SANCTUARY_DETACHED"),
+            detached("CURATOR_SANCTUARY_DETACHED"),
         );
         std::fs::write(probe, text).map_err(|e| e.to_string())?;
     }
@@ -93,7 +94,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 log_path: cfg.state_dir.with_extension("log"),
                 stdin_plan: None,
                 ready_timeout: Duration::from_secs(10),
-                extra_env: Vec::new(),
+                extra_env: vec![
+                    ("ARCHON_SANCTUARY_DETACHED".into(), "extra".into()),
+                    ("CURATOR_SANCTUARY_DETACHED".into(), "extra".into()),
+                ],
             };
             let receipt = runtime()?
                 .block_on(spawn_detached(detach))

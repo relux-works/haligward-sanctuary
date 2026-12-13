@@ -816,6 +816,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "sanctuary-core",
+ "sanctuary-wire",
  "serde",
  "serde_json",
 ]
@@ -826,6 +827,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "nix",
+ "rustix",
  "sanctuary-core",
  "sanctuary-wire",
  "serde",

@@ -222,15 +222,18 @@ pub(crate) async fn resolve_seat_attachments(
     host: &Host,
 ) -> Result<Option<ResolvedAttachments>, TransportError> {
     let launch_path = cfg.seat_dir().join("launch.json");
-    if !std::fs::symlink_metadata(&launch_path).is_ok_and(|m| m.is_file()) {
-        host.append_host_log(&format!(
-            "attachment_resolve event=skipped execution={} reason=launch_spec_absent",
-            cfg.execution
-        ));
-        return Ok(None);
-    }
-    if let Ok(raw) = std::fs::read(&launch_path)
-        && let Ok(spec) = serde_json::from_slice::<sanctuary_wire::LaunchSpec>(&raw)
+    let raw = match crate::seat_files::read_seat_file(&launch_path) {
+        Ok(Some(raw)) => raw,
+        result => {
+            let reason = if result.is_err() { "launch_spec_rejected" } else { "launch_spec_absent" };
+            host.append_host_log(&format!(
+                "attachment_resolve event=skipped execution={} reason={reason}",
+                cfg.execution
+            ));
+            return Ok(None);
+        }
+    };
+    if let Ok(spec) = serde_json::from_slice::<sanctuary_wire::LaunchSpec>(&raw)
         && spec.attachments.is_empty()
     {
         host.append_host_log(&format!(

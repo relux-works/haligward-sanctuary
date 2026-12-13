@@ -37,7 +37,7 @@ async fn tls_admits_authorized_and_rejects_unknown() -> TestResult {
     c.tls_listen = Some("127.0.0.1:0".to_owned());
     let host = start(c).await?;
     let addr = std::fs::read_to_string(host.cfg.state_dir.join("tls.addr"))?;
-    let pin = vec![host_key_info(home.path(), false)?.raw];
+    let pin = sanctuary_transport::parse_server_key(&hex::encode(host_key_info(home.path(), false)?.raw))?;
     let ok = ControlClient::tls(addr.trim(), &good, pin.clone(), Duration::from_secs(5));
     assert_eq!(ok.request(&status_req()).await?.code, "ok");
     let waited = ok.wait("remote", Duration::from_millis(300)).await?;

@@ -35,7 +35,7 @@ fn goal_set_validates_spec() {
     assert_eq!(goal_set(1, 0, 1), Err(CoreError::InvalidGoalSpec));
     assert_eq!(goal_set(1, 1, 0), Err(CoreError::InvalidGoalSpec));
     assert_eq!(goal_set(1, 1, 1).map(|g| g.state), Ok(GoalState::Active));
-    assert_eq!(CoreError::InvalidGoalSpec.as_code(), "invalid_goal_objective");
+    assert_eq!(sanctuary_wire::RefusalCode::from(CoreError::InvalidGoalSpec).as_code(), "invalid_goal_objective");
 }
 
 // Claim: advancing walks every step with nudges reset, and the final step completes the chain as
@@ -118,5 +118,19 @@ fn quiescence_truth_table() {
 fn nudge_counter_overflow_refused() -> Result<(), CoreError> {
     let g = GoalChainState { nudges_sent: u32::MAX, max_nudges: u32::MAX, ..chain(1, 1)? };
     assert_eq!(goal_nudge(g, quiet()), Err(CoreError::InvalidGoalSpec));
+    Ok(())
+}
+
+#[test]
+fn goal_eligibility_precedes_counter_validation() -> Result<(), CoreError> {
+    let bad = GoalChainState { current_index: 1, nudges_sent: 1, ..chain(1, 1)? };
+    let busy = QuiescenceProbe { input_state: InputState::Busy, ..quiet() };
+    assert_eq!(goal_advance(bad, false), Err(CoreError::GoalPredicateUnmet));
+    assert_eq!(goal_nudge(bad, busy), Err(CoreError::NotQuiescent));
+    assert_eq!(goal_advance(bad, true), Err(CoreError::InvalidGoalSpec));
+    assert_eq!(goal_nudge(bad, quiet()), Err(CoreError::InvalidGoalSpec));
+    let inactive = GoalChainState { state: GoalState::Inactive, ..bad };
+    assert_eq!(goal_advance(inactive, false), Err(CoreError::GoalNotActive));
+    assert_eq!(goal_nudge(inactive, busy), Err(CoreError::GoalNotActive));
     Ok(())
 }

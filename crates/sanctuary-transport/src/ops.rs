@@ -264,6 +264,9 @@ async fn socket_reachable(path: &Path) -> bool {
 }
 
 pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, TransportError> {
+    if let Some(id) = opts.execution.as_deref() {
+        sanctuary_wire::ExecutionId::parse(id).map_err(crate::util::coded)?;
+    }
     let timeout = if opts.timeout.is_zero() {
         Duration::from_secs(2)
     } else {
@@ -395,6 +398,15 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
                 findings.push(finding("wakehook_delivery_error", "warn", &execution, &hook.id, &hook.last_delivery_error, "check the hook target"));
             }
             if hook.target_execution.is_empty() && hook.target_socket.is_empty() {
+                continue;
+            }
+            if (!hook.target_execution.is_empty()
+                && sanctuary_wire::ExecutionId::parse(&hook.target_execution).is_err())
+                || (!hook.target_socket.is_empty()
+                    && sanctuary_store::SocketPath::parse(Path::new(&hook.target_socket)).is_err())
+            {
+                findings.push(finding("wakehook_invalid_target", "warn", &execution, &hook.id,
+                    "invalid hook destination", "correct or remove the hook"));
                 continue;
             }
             let mut candidates = Vec::new();
@@ -1409,8 +1421,12 @@ fn host_lock_held(state_dir: &Path) -> Result<bool, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("host.lock cannot be opened: {e}")),
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("host.lock is not a regular file".to_owned());
+    use std::os::unix::fs::MetadataExt;
+    if !file.metadata().is_ok_and(|m| {
+        m.is_file() && m.uid() == nix::unistd::geteuid().as_raw()
+            && m.nlink() == 1 && m.mode() & 0o7777 == 0o600
+    }) {
+        return Err("host.lock is not a private regular file".to_owned());
     }
     match Flock::lock(file, FlockArg::LockSharedNonblock) {
         Ok(_probe) => Ok(false),
@@ -1430,23 +1446,25 @@ async fn lock_seat_for_up(
     limit: Duration,
 ) -> Result<nix::fcntl::Flock<std::fs::File>, (&'static str, String)> {
     use nix::fcntl::{Flock, FlockArg};
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(session_dir.join("up.lock"))
+    use std::os::unix::fs::MetadataExt;
+    let mut file = crate::seat_files::open_seat_lock(session_dir, "up.lock")
         .map_err(|e| ("up_lock_failed", format!("up.lock cannot be opened: {e}")))?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(("up_lock_failed", "up.lock is not a regular file".to_owned()));
-    }
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(lock) => return Ok(lock),
+            Ok(lock) => {
+                let current = std::fs::symlink_metadata(session_dir.join("up.lock"));
+                let same = current.and_then(|m| {
+                    let held = lock.metadata()?;
+                    Ok(m.is_file() && m.dev() == held.dev() && m.ino() == held.ino()
+                        && m.uid() == nix::unistd::geteuid().as_raw()
+                        && m.nlink() == 1 && m.mode() & 0o077 == 0)
+                });
+                if !matches!(same, Ok(true)) {
+                    return Err(("up_lock_failed", "up.lock changed while waiting".into()));
+                }
+                return Ok(lock);
+            }
             Err((busy, nix::errno::Errno::EWOULDBLOCK)) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(("up_in_progress", "another up holds the seat's up.lock".to_owned()));
@@ -1631,6 +1649,20 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 }
             }
         };
+        // A waiter may have planned against an earlier launch specification.
+        // Require the same validated bytes and rebuild from current runtime
+        // and plan data. No runtime lock spans the stop RPC.
+        let revalidate = || {
+            let invalid = |why| ("invalid_seat_launch_spec", why);
+            if read_seat_file(&spec_path).map_err(invalid)?.as_deref() != Some(raw.as_slice()) {
+                return Err(invalid("launch.json changed during up".to_owned()));
+            }
+            let runtime = load_runtime(&paths.session_dir, &name).map_err(invalid)?;
+            let plan = load_plan(&paths.session_dir)?;
+            let launch = build_launch(runtime.as_ref(), plan);
+            let stdin = checked_up_plan(&launch)?;
+            Ok((launch, stdin))
+        };
         // Three-state probe: only a positively gone host is cold-started;
         // an indeterminate one fails this seat closed.
         let live = match probe_host(&paths, timeout, &probe).await {
@@ -1646,6 +1678,17 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             let mut r = with_launch(r, launch);
             r.startup_attachments = observed_attachments(live.as_deref());
             r
+        };
+        let planned = if opts.dry_run {
+            planned
+        } else {
+            match revalidate() {
+                Ok((launch, _)) => launch,
+                Err((code, why)) => {
+                    out.push(result(&name, "error", false, code, why));
+                    continue;
+                }
+            }
         };
         if live.is_some() && !effective_restart {
             out.push(with_live(result(&name, "already_running", true, "", ""), &planned));
@@ -1674,25 +1717,10 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         }
-        let runtime = match load_runtime(&paths.session_dir, &name) {
-            Ok(runtime) => runtime,
-            Err(why) => {
-                out.push(result(&name, action, false, "invalid_seat_launch_spec", why));
-                continue;
-            }
-        };
-        let headless_plan = match load_plan(&paths.session_dir) {
-            Ok(plan) => plan,
+        let (launch, stdin) = match revalidate() {
+            Ok(current) => current,
             Err((code, why)) => {
                 out.push(result(&name, action, false, code, why));
-                continue;
-            }
-        };
-        let launch = build_launch(runtime.as_ref(), headless_plan);
-        let stdin = match checked_up_plan(&launch) {
-            Ok(stdin) => stdin,
-            Err((code, why)) => {
-                out.push(with_live(result(&name, action, false, code, why), &launch));
                 continue;
             }
         };
@@ -2645,6 +2673,8 @@ mod tests {
         let rt = dir.path().join("runtime.json");
         assert_eq!(load_runtime(dir.path(), "s")?, None);
         std::fs::write(&rt, r#"{"version":"seat-runtime/v1","seat":"s","last_conversation_id":"c1"}"#)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o600))?;
         assert_eq!(load_runtime(dir.path(), "s")?.map(|r| r.last_conversation_id), Some("c1".to_owned()));
         std::fs::write(&rt, " \n\t{\"version\":\"seat-runtime/v1\",\"seat\":\"s\"}")?;
         assert!(load_runtime(dir.path(), "s")?.is_some(), "leading JSON whitespace is fine");
@@ -2839,6 +2869,7 @@ mod tests {
         // probe asks only whether the lock is held.
         std::fs::set_permissions(&paths.session_dir, std::fs::Permissions::from_mode(0o755))?;
         std::fs::write(paths.state_dir.join("host.lock"), b"")?;
+        std::fs::set_permissions(paths.state_dir.join("host.lock"), std::fs::Permissions::from_mode(0o600))?;
         assert_eq!(probe(&paths, t).await, "gone", "0755 seat dir");
         std::fs::remove_file(paths.state_dir.join("host.lock"))?;
         std::os::unix::fs::symlink("/dev/null", paths.state_dir.join("host.lock"))?;

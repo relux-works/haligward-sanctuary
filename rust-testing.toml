@@ -2,4 +2,4 @@ schema_version = 1
 timeout_seconds = 300
 proof_dir = "lean"
 proof_source = "lean/SanctuaryCore"
-proof_modules = ["SanctuaryCore.Proofs", "SanctuaryCore.CheckAxioms"]
+proof_modules = ["SanctuaryCore.SpecModel", "SanctuaryCore.Refinement", "SanctuaryCore.Proofs", "SanctuaryCore.CheckAxioms"]

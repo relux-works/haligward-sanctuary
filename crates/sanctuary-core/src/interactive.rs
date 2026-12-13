@@ -5,7 +5,7 @@
 //! Aeneas. `action` and `health` are computed orthogonally so delivery attempts,
 //! waiter presence, or guard refusals can never mask queue starvation.
 
-use crate::fence::{SessionGuardState, admit_delivery, set_input_state};
+use crate::fence::{SessionGuardState, admit_delivery, check_not_security_stopped, set_input_state};
 use crate::types::{CoreError, InputState, MAX_U64};
 
 /// Inclusive oldest-pending-item age (ms) at which queue health becomes `Warning`.
@@ -58,6 +58,14 @@ pub enum QueueHealth {
     Starved,
 }
 
+/// Interactive Tier-2 delivery policy (`Auto` allows PTY delivery; `WaitOnly` restricts to Tier-1).
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum DeliveryPolicy {
+    Auto,
+    WaitOnly,
+}
+
 /// Full pure-core observation input for interactive delivery and starvation evaluation.
 #[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
@@ -66,7 +74,7 @@ pub struct InteractiveProbe {
     /// Age in ms of the oldest pending item in the entire queue (`None` = queue empty).
     pub oldest_pending_age_ms: Option<u64>,
     pub wait_subscribers: u32,
-    pub auto_delivery: bool,
+    pub delivery_policy: DeliveryPolicy,
     pub attach_input_cooling_down: bool,
     pub host_available: bool,
     pub claim_available: bool,
@@ -83,13 +91,14 @@ pub struct InteractiveDecision {
     pub health: QueueHealth,
 }
 
-/// Durable episode-deduplication state for `QUEUE_STARVATION` findings and escalations.
+/// Durable episode-deduplication ADT for `QUEUE_STARVATION` findings and escalations.
+/// Makes the impossible ghost state `(active: false, escalated: true)` unrepresentable.
 #[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
-pub struct StarvationEpisodeState {
-    pub active: bool,
-    pub episode_id: u64,
-    pub escalated: bool,
+pub enum StarvationEpisode {
+    Inactive { last_episode_id: u64 },
+    ActiveUnescalated { episode_id: u64 },
+    ActiveEscalated { episode_id: u64 },
 }
 
 /// Shell action emitted by `step_starvation_episode`.
@@ -106,7 +115,7 @@ pub enum StarvationStepAction {
 #[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
 pub struct StarvationStepOutcome {
-    pub state: StarvationEpisodeState,
+    pub state: StarvationEpisode,
     pub action: StarvationStepAction,
 }
 
@@ -130,11 +139,13 @@ pub fn classify_queue_health(oldest_pending_age_ms: Option<u64>) -> QueueHealth 
 
 /// Attempts the strictly gated `Busy -> Idle` self-heal transition.
 ///
-/// Only `InputState::Busy` is eligible (`Draft`, `Approval`, `Unknown`, `Idle`,
-/// and `SecurityStop` are refused with `InputIneligible`). The resulting guard
-/// must pass `set_input_state(guard, Idle)` and `admit_delivery(healed)`,
-/// preserving every non-input field.
+/// Precedence: `SecurityStopped` always dominates (matching `admit_delivery`),
+/// then non-`Busy` input states (`Draft`, `Approval`, `Unknown`, `Idle`) are
+/// refused with `InputIneligible`, and finally `set_input_state(guard, Idle)`
+/// + `admit_delivery(healed)` enforce `SessionStopped > SessionFrozen >
+/// ReconciliationRequired > FenceHeld`, preserving every non-input field.
 pub fn heal_busy_to_idle(guard: SessionGuardState) -> Result<SessionGuardState, CoreError> {
+    check_not_security_stopped(guard)?;
     match guard.input_state {
         InputState::Busy => {
             let healed = set_input_state(guard, InputState::Idle)?;
@@ -149,7 +160,7 @@ fn pty_preconditions_met(probe: InteractiveProbe) -> bool {
     probe.host_available
         && probe.claim_available
         && probe.eligible_batch_due
-        && probe.auto_delivery
+        && matches!(probe.delivery_policy, DeliveryPolicy::Auto)
         && probe.wait_subscribers == 0
         && !probe.attach_input_cooling_down
 }
@@ -202,72 +213,54 @@ pub fn decide_interactive(probe: InteractiveProbe) -> InteractiveDecision {
 
 /// Advances the durable `QUEUE_STARVATION` episode deduplication FSM.
 ///
-/// - Entering `Starved` from an inactive episode allocates a new `episode_id`
-///   (saturating at `MAX_U64`) and requests `PersistAndEscalate`.
-/// - Repeated `Starved` ticks (or restarts reloading an active escalated episode)
-///   retain the same `episode_id` and emit `PersistFinding` (zero duplicate alerts).
-/// - Recovering to `Clear` or `Warning` clears the active episode while keeping
-///   `episode_id` so any later independent episode allocates a fresh key.
+/// - Entering `Starved` from `Inactive` allocates a new `episode_id`
+///   (`last_episode_id + 1`, saturating at `MAX_U64`) and requests `PersistAndEscalate`.
+/// - `ActiveUnescalated` on `Starved` preserves `episode_id` and requests `PersistAndEscalate`.
+/// - `ActiveEscalated` on `Starved` preserves `episode_id` and emits `PersistFinding`
+///   (zero duplicate alerts across ticks/restarts).
+/// - Recovering to `Clear` or `Warning` from an active episode clears to `Inactive`
+///   preserving `episode_id` so any later independent episode allocates a fresh key
+///   (whenever `< MAX_U64`); `Inactive` on `Clear`/`Warning` is a `None` no-op.
 pub fn step_starvation_episode(
-    state: StarvationEpisodeState,
+    state: StarvationEpisode,
     health: QueueHealth,
 ) -> StarvationStepOutcome {
     match health {
-        QueueHealth::Starved => {
-            if !state.active {
-                let next_id = if state.episode_id == MAX_U64 {
+        QueueHealth::Starved => match state {
+            StarvationEpisode::Inactive { last_episode_id } => {
+                let next_id = if last_episode_id == MAX_U64 {
                     MAX_U64
                 } else {
-                    state.episode_id + 1
+                    last_episode_id + 1
                 };
                 StarvationStepOutcome {
-                    state: StarvationEpisodeState {
-                        active: true,
+                    state: StarvationEpisode::ActiveEscalated {
                         episode_id: next_id,
-                        escalated: true,
                     },
                     action: StarvationStepAction::PersistAndEscalate,
                 }
-            } else if !state.escalated {
-                StarvationStepOutcome {
-                    state: StarvationEpisodeState {
-                        active: true,
-                        episode_id: state.episode_id,
-                        escalated: true,
-                    },
-                    action: StarvationStepAction::PersistAndEscalate,
-                }
-            } else {
-                StarvationStepOutcome {
-                    state: StarvationEpisodeState {
-                        active: true,
-                        episode_id: state.episode_id,
-                        escalated: true,
-                    },
-                    action: StarvationStepAction::PersistFinding,
-                }
             }
-        }
-        QueueHealth::Clear | QueueHealth::Warning => {
-            if state.active {
-                StarvationStepOutcome {
-                    state: StarvationEpisodeState {
-                        active: false,
-                        episode_id: state.episode_id,
-                        escalated: false,
-                    },
-                    action: StarvationStepAction::ClearFinding,
-                }
-            } else {
-                StarvationStepOutcome {
-                    state: StarvationEpisodeState {
-                        active: false,
-                        episode_id: state.episode_id,
-                        escalated: false,
-                    },
-                    action: StarvationStepAction::None,
-                }
-            }
-        }
+            StarvationEpisode::ActiveUnescalated { episode_id } => StarvationStepOutcome {
+                state: StarvationEpisode::ActiveEscalated { episode_id },
+                action: StarvationStepAction::PersistAndEscalate,
+            },
+            StarvationEpisode::ActiveEscalated { episode_id } => StarvationStepOutcome {
+                state: StarvationEpisode::ActiveEscalated { episode_id },
+                action: StarvationStepAction::PersistFinding,
+            },
+        },
+        QueueHealth::Clear | QueueHealth::Warning => match state {
+            StarvationEpisode::Inactive { last_episode_id } => StarvationStepOutcome {
+                state: StarvationEpisode::Inactive { last_episode_id },
+                action: StarvationStepAction::None,
+            },
+            StarvationEpisode::ActiveUnescalated { episode_id }
+            | StarvationEpisode::ActiveEscalated { episode_id } => StarvationStepOutcome {
+                state: StarvationEpisode::Inactive {
+                    last_episode_id: episode_id,
+                },
+                action: StarvationStepAction::ClearFinding,
+            },
+        },
     }
 }

@@ -120,9 +120,13 @@ async fn unstuck_content_safety_quarantines_and_notifies_without_retrying() -> T
                         rt.quarantined_reason = "content_safety_poisoned".into();
                         rt.quarantined_at = "2026-01-01T00:00:00Z".into();
                     }
-                    std::fs::write(path, serde_json::to_vec(&rt)?)?;
+                    std::fs::write(&path, serde_json::to_vec(&rt)?)?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
                 }
-                "corrupt" => std::fs::write(path, b"{invalid")?,
+                "corrupt" => {
+                    std::fs::write(&path, b"{invalid")?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                }
                 "symlink" => {
                     let target = cfg.state_dir.join("sentinel");
                     std::fs::write(&target, b"unchanged")?;
@@ -242,6 +246,7 @@ async fn healthy_turn_revokes_quarantine_and_restores_resume() -> TestResult {
             last_conversation_id: "saved".into(), ..RuntimeSnapshot::default()
         };
         std::fs::write(cfg.seat_dir.join("runtime.json"), serde_json::to_vec(&rt)?)?;
+        std::fs::set_permissions(cfg.seat_dir.join("runtime.json"), std::fs::Permissions::from_mode(0o600))?;
         Ok(())
     }).await?;
     let path = child.host.cfg.seat_dir.join("runtime.json");
@@ -297,6 +302,7 @@ async fn headless_runner_safety_quarantines_the_seat_and_never_writes_input() ->
     };
     let initial = serde_json::to_vec(&runtime)?;
     std::fs::write(&seat_runtime, &initial)?;
+    std::fs::set_permissions(&seat_runtime, std::fs::Permissions::from_mode(0o600))?;
     let trigger = home.path().join("trigger");
     let input = home.path().join("input");
     std::fs::write(&input, b"")?;
@@ -1029,7 +1035,15 @@ async fn host_raw_text_without_prompt_never_injects() -> TestResult {
 
     let child = start_redrawable_child("codex", RAW_TRUST, "", None).await?;
     wait_attempt(&child, "workspace-trust-confirm", 2, "default trust").await?;
-    let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(10)).await?;
+    let mut hook = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        hook = std::fs::read_to_string(&child.hook_log).unwrap_or_default();
+        if hook.contains("rule workspace-trust-confirm needs intervention") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         hook.contains("rule workspace-trust-confirm needs intervention"),
         "{hook:?}"
@@ -1260,7 +1274,15 @@ async fn host_osc_blocked_no_prompt_found_is_notify_only() -> TestResult {
         "osc blocked raw trust",
     )
     .await?;
-    let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(10)).await?;
+    let mut hook = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        hook = std::fs::read_to_string(&child.hook_log).unwrap_or_default();
+        if hook.contains("rule workspace-trust-confirm needs intervention") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         hook.contains("rule workspace-trust-confirm needs intervention"),
         "{hook:?}"
@@ -1371,7 +1393,15 @@ async fn host_full_screen_trust_precedence_over_clipped_tail() -> TestResult {
     let banner = "Update available\r\n1. Update now\r\n2. Skip\r\nEnter to confirm\r\n";
     let child = start_redrawable_child("codex", &screen, banner, None).await?;
     wait_attempt(&child, "workspace-trust-confirm", 2, "full-screen trust").await?;
-    let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(10)).await?;
+    let mut hook = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        hook = std::fs::read_to_string(&child.hook_log).unwrap_or_default();
+        if hook.contains("rule workspace-trust-confirm needs intervention") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         hook.contains("rule workspace-trust-confirm needs intervention"),
         "{hook:?}"
@@ -1401,7 +1431,15 @@ async fn host_osc_idle_scans_actual_classification() -> TestResult {
     );
     let child = start_modal_child("codex", &format!("{OSC_IDLE}{trust}"), None).await?;
     wait_attempt(&child, "workspace-trust-confirm", 1, "osc idle trust").await?;
-    let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(10)).await?;
+    let mut hook = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        hook = std::fs::read_to_string(&child.hook_log).unwrap_or_default();
+        if hook.contains("rule workspace-trust-confirm needs intervention") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         hook.contains("rule workspace-trust-confirm needs intervention"),
         "{hook:?}"

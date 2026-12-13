@@ -4,8 +4,8 @@
 
 use crate::{
     HostConfig, TransportError,
-    host::{Host, Interactive, WaitClaim},
-    ipc::{self, BoxIo, ListenAcl},
+    host::{DeliveryClaimToken, Host, Interactive, WaitClaim},
+    ipc::{self, AuthenticatedIo, BoxIo, ListenAcl},
     pty::{
         BracketedPasteTracker, contains_full_screen_clear, ensure_replay_bracketed_paste,
         normalize_attach_replay,
@@ -35,9 +35,10 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-/// Tracks active streaming `wait` connections independently of the bounded RPC
-/// semaphore so orderly daemon shutdown waits for every stream to flush its
-/// terminal `"shutdown"` frame before the process exits.
+/// Tracks active streaming `wait` and `drain` connections independently of the
+/// bounded RPC semaphore so orderly daemon shutdown waits for every stream to
+/// settle its in-flight ACK or flush its terminal `"shutdown"` frame before the
+/// process closes storage and exits.
 #[derive(Default)]
 pub(super) struct StreamTracker {
     active: AtomicUsize,
@@ -347,12 +348,12 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
 /// One control connection (UDS after peer ACL, or authenticated TLS).
 pub(super) async fn handle(
     host: Arc<Host>,
-    io: BoxIo,
+    io: AuthenticatedIo,
     permit: OwnedSemaphorePermit,
     wait_streams: Arc<StreamTracker>,
 ) {
     let timeout = io_timeout(&host);
-    let (r, mut w) = tokio::io::split(io);
+    let (r, mut w) = tokio::io::split(io.into_io());
     let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
     let frame = match tokio::time::timeout(timeout, ipc::read_frame(&mut reader)).await {
         Ok(Ok(Some(frame))) => frame,
@@ -362,7 +363,7 @@ pub(super) async fn handle(
         }
         _ => return,
     };
-    let req: Request = match ipc::decode(&frame) {
+    let req: Request = match ipc::decode_request(&frame) {
         Ok(req) => req,
         Err(_) => {
             send(&mut w, &response("invalid_frame", State::default()), timeout).await;
@@ -376,8 +377,9 @@ pub(super) async fn handle(
             serve_wait(host, reader, w, req).await;
         }
         Some(ControlOp::Drain) => {
-            serve_drain(host, reader, w, req).await;
+            let _stream_guard = wait_streams.enter();
             drop(permit);
+            serve_drain(host, reader, w, req).await;
         }
         Some(ControlOp::Attach) => {
             drop(permit);
@@ -404,19 +406,20 @@ impl Drop for WaiterGuard {
 
 struct ClaimTokenGuard {
     host: Arc<Host>,
-    token: Option<u64>,
+    token: Option<DeliveryClaimToken>,
 }
 
 impl ClaimTokenGuard {
-    fn new(host: Arc<Host>, token: u64) -> Self {
+    fn new(host: Arc<Host>, token: DeliveryClaimToken) -> Self {
         Self {
             host,
             token: Some(token),
         }
     }
 
-    fn disarm(&mut self) {
-        self.token = None;
+    fn ack(mut self, items: &[sanctuary_wire::InteractiveQueueItem]) -> Result<(), TransportError> {
+        let token = self.token.take().ok_or_else(|| coded("claim_not_owned"))?;
+        self.host.ack_wait(token, items)
     }
 }
 
@@ -484,37 +487,52 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
         return;
     }
     if req.epoch > 0 && req.epoch != compact.epoch {
-        send_bounded_response(&mut w, response("stale_epoch", compact), timeout).await;
+        send_bounded_response(&mut w, response("stale_session", compact), timeout).await;
         return;
     }
     if host.is_shutting_down() || host.is_poisoned() {
         send_bounded_response(&mut w, response("host_unavailable", compact), timeout).await;
         return;
     }
-    let Some(offer) = host.claim_for_drain() else {
-        send_bounded_response(
-            &mut w,
-            response("empty", host.compact_control_snapshot()),
-            timeout,
-        )
-        .await;
-        return;
+    let offer = match host.claim_for_drain() {
+        Ok(Some(offer)) => offer,
+        Ok(None) => {
+            send_bounded_response(
+                &mut w,
+                response("empty", host.compact_control_snapshot()),
+                timeout,
+            )
+            .await;
+            return;
+        }
+        Err(code) => {
+            send_bounded_response(
+                &mut w,
+                response(code, host.compact_control_snapshot()),
+                timeout,
+            )
+            .await;
+            return;
+        }
     };
-    let mut claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
+    let claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
     let (mut frames, reader_task) = spawn_frame_reader(reader);
-    if !send_raw(&mut w, &offer.frame, timeout).await {
+    // Bound offer write + ACK receipt under ONE shared `io_timeout` deadline so
+    // an active drain always settles strictly within shutdown's wait budget.
+    let drain_deadline = tokio::time::Instant::now() + timeout;
+    let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if !send_raw(&mut w, &offer.frame, remaining).await {
         reader_task.abort();
         return;
     }
-    if let Ok(Some(frame)) = tokio::time::timeout(timeout, frames.recv()).await
+    if let Ok(Some(frame)) = tokio::time::timeout_at(drain_deadline, frames.recv()).await
         && let Ok(ack) = ipc::decode::<WaitAck>(&frame)
         && ack.delivery_id == offer.delivery.delivery_id
     {
-        let code = match host.ack_wait(offer.token, &offer.delivery.items) {
+        let code = match claim_guard.ack(&offer.delivery.items) {
             Ok(()) => "acked".to_owned(),
             Err(e) => error_code(&e),
         };
-        claim_guard.disarm();
         send_bounded_response(&mut w, response(code, host.snapshot()), timeout).await;
     }
     reader_task.abort();
@@ -598,7 +616,7 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         bypass_burst = false;
         let burst_until = match claim {
             WaitClaim::Offer(offer) => {
-                let mut claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
+                let claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
                 let ack_timeout = deadline.map_or(timeout, |d| {
                     d.saturating_duration_since(tokio::time::Instant::now())
                         .max(Duration::from_millis(250))
@@ -610,11 +628,10 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 let acked = match tokio::time::timeout(ack_timeout, frames.recv()).await {
                     Ok(Some(frame)) => match ipc::decode::<WaitAck>(&frame) {
                         Ok(ack) if ack.delivery_id == offer.delivery.delivery_id => {
-                            let code = match host.ack_wait(offer.token, &offer.delivery.items) {
+                            let code = match claim_guard.ack(&offer.delivery.items) {
                                 Ok(()) => "acked".to_owned(),
                                 Err(e) => error_code(&e),
                             };
-                            claim_guard.disarm();
                             let ok = code == "acked";
                             send_bounded_response(&mut w, response(code, host.snapshot()), timeout)
                                 .await
@@ -639,6 +656,15 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 continue;
             }
             WaitClaim::CoalescingUntil(until) => Some(tokio::time::Instant::from_std(until)),
+            WaitClaim::Exhausted => {
+                send_bounded_response(
+                    &mut w,
+                    response("sequence_exhausted", host.compact_control_snapshot()),
+                    timeout,
+                )
+                .await;
+                break;
+            }
             WaitClaim::None => {
                 if was_final_flush {
                     send_bounded_response(
@@ -995,7 +1021,7 @@ async fn accept_loop(
     host: Arc<Host>,
     listener: UnixListener,
     acl: ListenAcl,
-    tls: Option<(TcpListener, tokio_rustls::TlsAcceptor)>,
+    tls: Option<(TcpListener, crate::tls::ServerTls)>,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
     let wait_streams = Arc::new(StreamTracker::default());
@@ -1015,11 +1041,9 @@ async fn accept_loop(
             () = crate::util::until_true(&mut shutdown) => break,
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
-                if ipc::peer_allowed(&stream, &acl).is_err() {
-                    continue;
-                }
+                let Ok(io) = ipc::peer_allowed(stream, acl) else { continue };
                 let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                tokio::spawn(handle(host.clone(), Box::new(stream), permit, Arc::clone(&wait_streams)));
+                tokio::spawn(handle(host.clone(), io, permit, Arc::clone(&wait_streams)));
             }
             accepted = tls_accept => {
                 let (Some((stream, _)), Some(acceptor)) = (accepted, acceptor.clone()) else { continue };
@@ -1028,26 +1052,38 @@ async fn accept_loop(
                 let wait_streams = Arc::clone(&wait_streams);
                 tokio::spawn(async move {
                     let timeout = io_timeout(&host);
-                    let Ok(Ok(tls)) = tokio::time::timeout(timeout, acceptor.accept(stream)).await else {
+                    let Ok(Ok(tls)) = tokio::time::timeout(timeout, AuthenticatedIo::accept_tls(&acceptor, stream)).await else {
                         return;
                     };
                     let Ok(permit) = slots.acquire_owned().await else { return };
-                    handle(host, Box::new(tls), permit, wait_streams).await;
+                    handle(host, tls, permit, wait_streams).await;
                 });
             }
         }
     }
-    // Wait for in-flight RPCs (notably `stop`) AND active `wait` streams
-    // (which flush their terminal `"shutdown"` frame upon shutdown signal)
-    // before `run()` tears down the daemon process.
-    let drain = io_timeout(&host).max(Duration::from_secs(7));
-    let _ = tokio::time::timeout(drain, async {
+    // Wait for in-flight RPCs (notably `stop`) AND active `wait`/`drain`
+    // streams (each bounded by `io_timeout` for ACK settlement + `io_timeout`
+    // for final ACK response flush) before `run()` tears down storage and exits.
+    let io_t = io_timeout(&host);
+    let drain = io_t
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(2))
+        .max(Duration::from_secs(7));
+    if tokio::time::timeout(drain, async {
         let _ = slots
             .acquire_many(u32::try_from(MAX_CONCURRENT_RPC).unwrap_or(32))
             .await;
         wait_streams.wait_idle().await;
     })
-    .await;
+    .await
+    .is_err()
+    {
+        eprintln!(
+            "haligward-sanctuary: shutdown wait elapsed ({}ms) before all RPC/stream handlers settled for {}",
+            drain.as_millis(),
+            host.cfg.execution
+        );
+    }
 }
 
 async fn dispatcher(host: Arc<Host>) {
@@ -1098,6 +1134,32 @@ pub(super) async fn ticker(host: Arc<Host>) {
             () = crate::util::until_true(&mut shutdown) => break,
         }
         host.tick().await;
+    }
+}
+
+/// Independent queue-starvation watchdog (`HS-RSHELL-014`). Decoupled from
+/// `ticker` so slow backend queries (e.g., 5s tmux capture timeout) cannot
+/// delay starvation persistence or escalation past `arrival + 180_000 + Δ + W`.
+pub(super) async fn starvation_watchdog(host: Arc<Host>) {
+    let period = if host.cfg.poll_interval.is_zero() {
+        Duration::from_millis(250)
+    } else {
+        host.cfg
+            .poll_interval
+            .clamp(Duration::from_millis(50), Duration::from_millis(250))
+    };
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut shutdown = host.shutdown_rx();
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = crate::util::until_true(&mut shutdown) => break,
+        }
+        if host.is_shutting_down() {
+            break;
+        }
+        host.evaluate_queue_starvation().await;
     }
 }
 
@@ -1258,7 +1320,7 @@ fn remove_quiet(path: &std::path::Path) {
 
 async fn setup_tls(
     host: &Host,
-) -> Result<Option<(TcpListener, tokio_rustls::TlsAcceptor)>, TransportError> {
+) -> Result<Option<(TcpListener, crate::tls::ServerTls)>, TransportError> {
     let remote = host.snapshot().access_mode == Some(WireAccessMode::Remote);
     let Some(addr) = host.cfg.tls_listen.as_deref().filter(|a| !a.trim().is_empty()) else {
         return Ok(None);
@@ -1269,8 +1331,7 @@ async fn setup_tls(
     let tls = crate::tls::server_config(&host.cfg.home_dir)?;
     let listener = TcpListener::bind(addr).await?;
     host.set_tls_host_public_key(crate::tls::format_authorized_key(&tls.public, ""));
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls.config);
-    Ok(Some((listener, acceptor)))
+    Ok(Some((listener, tls)))
 }
 
 /// Address the TLS listener actually bound (for `127.0.0.1:0` configs).
@@ -1280,63 +1341,31 @@ pub(crate) fn tls_local_addr_file(cfg: &HostConfig) -> std::path::PathBuf {
 
 /// Full host lifecycle (`start` / `serve`).
 pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
-    if cfg.execution.trim().is_empty() || !sanctuary_wire::is_scalar(&cfg.execution) {
-        return Err(coded("invalid_execution"));
+    sanctuary_wire::ExecutionId::parse(&cfg.execution).map_err(coded)?;
+    let socket_path = sanctuary_store::SocketPath::parse(&cfg.host_socket)?;
+    if cfg.mode == sanctuary_wire::WireMode::Headless {
+        sanctuary_store::SocketPath::parse(&cfg.runner_socket)?;
     }
-    sanctuary_store::validate_socket_path(&cfg.host_socket)?;
-    if cfg.mode == sanctuary_wire::WireMode::Headless || cfg.spawn_runner {
-        sanctuary_store::validate_socket_path(&cfg.runner_socket)?;
-    }
-    // Before touching any directory: a group-shared socket never lives in
-    // (and never loosens) the private state directory.
-    ipc::validate_acl(&cfg.socket_acl)?;
-    ipc::check_socket_dir_separation(&cfg.host_socket, &cfg.socket_acl, &cfg.state_dir)?;
-    if cfg.fresh && cfg.state_dir.is_dir() {
-        // Never unlink state guarded by a live host.lock: take the lock first
-        // (fails `host_already_active`), clear state and sockets while holding
-        // it, then drop the lock file so the store starts a fresh execution.
-        if sanctuary_store::is_lock_held(&cfg.state_dir)? {
-            return Err(coded("host_already_active"));
-        }
-        let guard = sanctuary_store::HostLockGuard::acquire(&cfg.state_dir)?;
-        remove_quiet(&cfg.state_dir.join("state.json"));
-        remove_quiet(&cfg.host_socket);
-        if cfg.spawn_runner {
-            remove_quiet(&cfg.runner_socket);
-        }
-        remove_quiet(&cfg.state_dir.join("host.lock"));
-        drop(guard);
-    }
+    let acl = ipc::resolve_acl(&cfg.socket_acl)?;
+    ipc::check_socket_dir_separation(&socket_path, acl, &cfg.state_dir)?;
     if let Some(parent) = cfg.state_dir.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
     }
-    let state_dir = cfg.state_dir.clone();
-    let store = sanctuary_store::SessionStore::open(&state_dir)?;
-    // A first start that fails before persisting anything must not leave a
-    // bare host.lock behind (the store treats that as lost state).
-    let abandon = |state_dir: &std::path::Path| {
-        if !state_dir.join("state.json").exists() {
-            remove_quiet(&state_dir.join("host.lock"));
-        }
-    };
+    let store = sanctuary_store::SessionStore::open(&cfg.state_dir)?;
+    if cfg.fresh {
+        store.reset()?;
+    }
     let prior = store.read()?;
-    let (listener, acl) = match ipc::bind_socket(&cfg.host_socket, &cfg.socket_acl, Some(&cfg.state_dir)).await {
-        Ok(bound) => bound,
-        Err(e) => {
-            drop(store);
-            abandon(&state_dir);
-            return Err(e);
-        }
-    };
+    // Bind reclaims only positively stale sockets, under the same host lock.
+    let listener = ipc::bind_socket(&socket_path, acl, Some(&cfg.state_dir)).await?;
     let socket = cfg.host_socket.clone();
     let host = match Host::new(cfg, store, prior) {
         Ok(host) => host,
         Err(e) => {
             remove_quiet(&socket);
-            abandon(&state_dir);
             return Err(e);
         }
     };
@@ -1366,7 +1395,6 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         Err(e) => {
             host.close().await;
             drop(host);
-            abandon(&state_dir);
             return Err(e);
         }
     };
@@ -1377,6 +1405,7 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
     let tasks = [
         tokio::spawn(dispatcher(host.clone())),
         tokio::spawn(ticker(host.clone())),
+        tokio::spawn(starvation_watchdog(host.clone())),
         tokio::spawn(watch_osc7501(host.clone())),
         tokio::spawn(watch_workload(host.clone())),
         tokio::spawn(watch_signals(host.clone())),

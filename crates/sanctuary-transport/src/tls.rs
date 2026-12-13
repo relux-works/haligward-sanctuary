@@ -490,17 +490,17 @@ fn identity_from_pkcs8(der: &[u8]) -> Result<Identity, TransportError> {
 /// Loads a client identity file (see [`parse_identity`]) into a pre-sized
 /// zeroizing buffer; files larger than 4 KiB are refused.
 pub(crate) fn load_identity(path: &Path) -> Result<Identity, TransportError> {
-    use std::io::Read;
-    let unavailable = |e: std::io::Error| TransportError::coded("identity_unavailable", e.to_string());
-    let file = std::fs::File::open(path).map_err(unavailable)?;
-    let capacity = usize::try_from(HOST_KEY_LIMIT.saturating_add(1)).unwrap_or(usize::MAX);
-    let mut raw = Zeroizing::new(Vec::with_capacity(capacity));
-    file.take(HOST_KEY_LIMIT.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(unavailable)?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > HOST_KEY_LIMIT {
-        return Err(coded("unsupported_ed25519_identity"));
-    }
+    let raw = match read_leaf(path, HOST_KEY_LIMIT, LeafMode::Secret) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(coded("identity_unavailable")),
+        Err(LeafError::Permissions(why)) => {
+            return Err(TransportError::coded("identity_unavailable", why));
+        }
+        Err(LeafError::TooLarge) => return Err(coded("unsupported_ed25519_identity")),
+        Err(LeafError::Unavailable(e)) => {
+            return Err(TransportError::coded("identity_unavailable", e.to_string()));
+        }
+    };
     let text = std::str::from_utf8(&raw).map_err(|_| coded("unsupported_ed25519_identity"))?;
     parse_identity(text)
 }
@@ -558,6 +558,9 @@ fn read_leaf(
         return Err(LeafError::Permissions("not_regular_file"));
     }
     let euid = nix::unistd::geteuid().as_raw();
+    if mode == LeafMode::Secret && meta.nlink() != 1 {
+        return Err(LeafError::Permissions("multiple_links"));
+    }
     let owner_ok = match mode {
         LeafMode::Public => meta.uid() == euid || meta.uid() == 0,
         LeafMode::Secret | LeafMode::OwnedPublic => meta.uid() == euid,
@@ -849,11 +852,28 @@ fn invalid_server_key(detail: impl std::fmt::Display) -> TransportError {
     TransportError::coded("invalid_server_key", detail.to_string())
 }
 
+/// Nonempty Ed25519 pins resolved from an explicit key or matching known hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedServerKeys(Vec<[u8; 32]>);
+
+impl PinnedServerKeys {
+    fn checked(keys: Vec<[u8; 32]>) -> Result<Self, TransportError> {
+        if keys.is_empty() {
+            return Err(coded("server_key_required"));
+        }
+        Ok(Self(keys))
+    }
+}
+
 /// Parses a `--server-key` value: an inline `ssh-ed25519 <b64> [comment]`
 /// line, a raw 64-hex or base64 key, or otherwise a path to a `.pub` /
 /// `authorized_keys`-style file (read with `O_NOFOLLOW`; every key in it is
 /// pinned). Anything else fails closed.
-pub fn parse_server_key(spec: &str) -> Result<Vec<[u8; 32]>, TransportError> {
+pub fn parse_server_key(spec: &str) -> Result<PinnedServerKeys, TransportError> {
+    PinnedServerKeys::checked(parse_explicit_keys(spec)?)
+}
+
+fn parse_explicit_keys(spec: &str) -> Result<Vec<[u8; 32]>, TransportError> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err(invalid_server_key("empty server key"));
@@ -1101,7 +1121,7 @@ fn default_known_hosts(home: &Path) -> Result<Option<PathBuf>, TransportError> {
 pub fn resolve_server_pins(
     source: &ServerPinSource,
     addr: &str,
-) -> Result<Vec<[u8; 32]>, TransportError> {
+) -> Result<PinnedServerKeys, TransportError> {
     let required = || {
         TransportError::coded(
             "server_key_required",
@@ -1161,7 +1181,7 @@ pub fn resolve_server_pins(
             format!("known_hosts has no entry for {addr}"),
         ));
     }
-    Ok(keys)
+    PinnedServerKeys::checked(keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,21 +1339,7 @@ impl ClientCertVerifier for AuthorizedKeysVerifier {
 /// of the pinned keys (constant-time). An empty pin set refuses every server.
 #[derive(Debug)]
 struct PinnedServerVerifier {
-    keys: Vec<[u8; 32]>,
-}
-
-impl PinnedServerVerifier {
-    fn new(keys: &[[u8; 32]]) -> Result<Self, TransportError> {
-        if keys.is_empty() {
-            return Err(TransportError::coded(
-                "server_key_required",
-                "remote TLS requires a pinned server key",
-            ));
-        }
-        Ok(Self {
-            keys: keys.to_vec(),
-        })
-    }
+    keys: PinnedServerKeys,
 }
 
 impl ServerCertVerifier for PinnedServerVerifier {
@@ -1345,12 +1351,9 @@ impl ServerCertVerifier for PinnedServerVerifier {
         _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if self.keys.is_empty() {
-            return Err(rustls::Error::General("server_key_required".into()));
-        }
         let key = verify_ed25519_leaf(end_entity, now.as_secs())
             .map_err(|f| rustls::Error::General(server_fault(f).into()))?;
-        if pinned(&self.keys, &key) {
+        if pinned(&self.keys.0, &key) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("server_key_mismatch".into()))
@@ -1500,9 +1503,26 @@ fn load_authorized_keys(home: &Path) -> Result<Vec<[u8; 32]>, TransportError> {
 }
 
 /// Remote-mode server TLS material.
+#[derive(Clone)]
 pub(crate) struct ServerTls {
-    pub(crate) config: Arc<rustls::ServerConfig>,
+    config: Arc<rustls::ServerConfig>,
     pub(crate) public: [u8; 32],
+}
+
+impl ServerTls {
+    /// The private config always requires AuthorizedKeysVerifier and disables
+    /// resumption. Extract the identity from this connection after the handshake.
+    pub(crate) async fn accept(
+        &self,
+        stream: tokio::net::TcpStream,
+    ) -> Result<(crate::ipc::BoxIo, [u8; 32]), TransportError> {
+        let tls = tokio_rustls::TlsAcceptor::from(self.config.clone()).accept(stream).await?;
+        let cert = tls.get_ref().1.peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| coded("peer_refused"))?;
+        let key = verify_client_leaf(cert, UnixTime::now().as_secs())?;
+        Ok((Box::new(tls), key))
+    }
 }
 
 /// Server config for `access_mode == remote`: refuses a missing, empty or
@@ -1536,10 +1556,10 @@ pub(crate) fn server_config(home: &Path) -> Result<ServerTls, TransportError> {
 
 pub(crate) fn client_config(
     identity_path: &Path,
-    server_keys: &[[u8; 32]],
+    server_keys: &PinnedServerKeys,
 ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
     // Fail closed before reading the identity or touching the network.
-    let verifier = Arc::new(PinnedServerVerifier::new(server_keys)?);
+    let verifier = Arc::new(PinnedServerVerifier { keys: server_keys.clone() });
     let identity = load_identity(identity_path)?;
     let certified = identity.current_certified_key()?;
     let mut config = rustls::ClientConfig::builder_with_provider(provider())
@@ -1571,7 +1591,7 @@ fn handshake_refusal(error: &TransportError) -> Option<TransportError> {
 pub(crate) async fn connect(
     addr: &str,
     identity_path: &Path,
-    server_keys: &[[u8; 32]],
+    server_keys: &PinnedServerKeys,
     timeout: std::time::Duration,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, TransportError> {
     let config = client_config(identity_path, server_keys)?;

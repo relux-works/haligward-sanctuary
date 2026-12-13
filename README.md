@@ -152,26 +152,28 @@ accounts or shared services are accessed.
 
 `crates/sanctuary-core` is the `#![no_std]`, `#![forbid(unsafe_code)]`,
 zero-dependency session-host state machine defined by
-[SPEC-010](docs/spec/SPEC-010.md): mailbox sequence and applied-record
+[FSPEC-001](.spec/specs/FSPEC-001.md). It covers mailbox sequence and applied-record
 compaction, fence and delivery admission, input-state and security/locked
 latches, goal chains and True Quiescence, wake hooks, reminders, and
 freeze/unfreeze. `crates/sanctuary-core-tests` holds its unit tests, proptest
 FSM invariants and the executable [CONF-006](docs/conformance/CONF-006-core-fsm.json)
 vector runner. The crate is extracted with Charon + Aeneas
 (`--no-default-features`) into `lean/SanctuaryCore/SanctuaryCore.lean`;
-`lean/SanctuaryCore/Proofs.lean` proves the ten `HS-THM-001`..`HS-THM-010`
-theorems and `lean/SanctuaryCore/CheckAxioms.lean` fails the build unless they
-use only `propext`, `Classical.choice` and `Quot.sound`.
+`lean/SanctuaryCore/{SpecModel,Refinement,Proofs}.lean` prove all 20 exported
+theorems over `HS-FCORE-001`..`HS-FCORE-039`, and
+`lean/SanctuaryCore/CheckAxioms.lean` fails the build unless they use only
+`propext`, `Classical.choice` and `Quot.sound`.
 
 ### Rust transport shell (`sanctuary-transport`)
 
 `crates/sanctuary-transport` is the async host runtime defined by
-[SPEC-011](docs/spec/SPEC-011.md). It provides:
+[SPEC-011](.spec/specs/SPEC-011.md). It provides:
 
-- the `host.sock` control server: 64 KiB NDJSON frames, strict request
-  decoding, the closed 26-op dispatch, a 32-slot RPC semaphore, two-phase
-  `wait` and `attach`, `0600`/`0660` peer ACLs, and optional TLS 1.3 mutual
-  Ed25519 transport in `remote` access mode;
+- the `host.sock` control server: 64 KiB NDJSON frames, strict duplicate-key-rejecting
+  request decoding, the closed 27-op dispatch (including nonblocking `drain` and
+  persistent `wait --stream`), a 32-slot RPC semaphore, two-phase `wait`/`drain`
+  and `attach`, `0600`/`0660` peer ACLs, and optional TLS 1.3 mutual Ed25519
+  transport in `remote` access mode;
 - the in-process or child runner, with monotonic `u64` write sequences and a
   256-receipt window;
 - the native PTY and `tmux` backends;
@@ -296,21 +298,30 @@ Pin and argument errors exit `2`; handshake refusals exit `1`.
 | `invalid_host_key`, `invalid_host_key_permissions`, `host_public_key_mismatch` | Host key corrupt, a symlink or loosely permissioned, or `.pub` disagrees with it |
 | `invalid_authorized_keys_permissions` | authorized_keys is a symlink or group/other-writable |
 
-Heavy Rust and Lean builds run on a remote build host through `rust-test`
-(`rust-testing.toml`); replace `HOST` with the configured remote:
+Run the verification lanes on the configured build host with `rust-test`
+0.2.4 and `rust-testing.toml`. Set `RUST_TEST_REMOTE` to the bound host alias.
 
 ```sh
-rust-test --remote HOST lint    # cargo clippy --workspace --all-targets -D warnings
-rust-test --remote HOST test    # cargo nextest run --workspace + doctests
-rust-test --remote HOST prop    # cargo test --workspace (proptest invariants)
-rust-test --remote HOST proof   # lake build + axiom gate in lean/
-rust-test --remote HOST security  # cargo audit + cargo deny check
-scripts/verify-lean.sh          # on the build host: re-extract, hygiene grep, lake build
+make rust-lint rust-test rust-prop rust-security
+make rust-proof
+make verify-proof-tree
 ```
 
-`scripts/verify-lean.sh` regenerates `lean/SanctuaryCore/SanctuaryCore.lean`;
-a clean tree must show no diff afterwards. It needs the pinned
-`nightly-2026-11-25` toolchain, Charon, Aeneas and elan (Lean 4.36.0).
+`rust-proof` runs the `proof` lane. `verify-proof-tree` validates
+`lean/proof-attestation.json`, verifies the Commit A -> Commit B attestation-only
+delta, and runs `proof-tree` at `source_rev` with `--strict-fspec --strict-shell-seam`
+and `--compare-attestation`. `PROOF_TREE_REMOTE` defaults to `RUST_TEST_REMOTE`.
+The Makefile independently enforces `APPROVED_RUST_TEST_SHA256` (or an explicit
+`RUST_TEST_WORKER_SHA`) against `rust-test proof-tree --print-verifier-sha256`
+before running any lane. `make rust-verify` verifies all six lanes against the
+same immutable `source_rev`, and `make stage-release` builds and stages strictly
+from that attested `source_rev`.
+
+> **Legacy `runtime.json` permissions migration:** private seat runtime files
+> (`runtime.json`, `runtime.lock`, `up.lock`) are enforced `0600` (owner-only,
+> `O_NOFOLLOW`, `nlink == 1`). If upgrading a seat whose legacy `runtime.json`
+> was created under umask `022` (`0644`), tighten permissions once with
+> `chmod 0600 ~/.haligward/sanctuary/sessions/<seat>/runtime.json`.
 
 ## Tools
 
@@ -335,13 +346,13 @@ a clean tree must show no diff afterwards. It needs the pinned
 | Cooperative stop fixtures | `CGO_ENABLED=1 GOMAXPROCS=2 GOTOOLCHAIN=local GOWORK=off go test -p 1 -race -count=1 -run 'TestCooperativeStop|TestOriginalChildSignalGuards|TestForcedStopAndReapedHandle' ./internal/runner` | Inert owned-child TERM, legacy EOF, retry, cutoff and signal-guard evidence on stdout; no native cleanup claim |
 | Runner identify qualification | `CGO_ENABLED=1 GOTOOLCHAIN=local go test -p 1 -run 'TestIdentify|TestPeerIdentity' ./internal/runner ./internal/localipc` | Strict wire, owned sockets, lifecycle/non-effect and post-reply ordering fixtures on stdout; external readers remain unqualified |
 | macOS ps | `/bin/ps -p PID -o stat=` in `TestOwnedKernelChildLifecycle` | Non-reaping state observation of the explicitly owned child; no process discovery |
-| Rust (Edition 2024) / cargo | `rust-test --remote HOST lint\|test\|prop` (see `rust-testing.toml`) | Clippy, nextest, doctest and proptest verdicts as JSON/compact reports; build output in the host's cargo target directory |
+| Rust (Edition 2024) / cargo | `make rust-lint rust-test rust-prop` (see `rust-testing.toml`) | Clippy, nextest, doctest and proptest verdicts as JSON/compact reports; build output in the host's cargo target directory |
 | Remote TLS pinning tests | `cargo test -p sanctuary-transport --test tls_pinning`; `cargo test -p sanctuary-transport tls::`; `cargo test -p sanctuary-cli --test cli_tls_pinning`; `go test -count=1 -run 'RemoteTLS\|HostIdentity\|HostPub\|HostHome\|HostKeyHome\|KnownHosts\|ServerKey\|ResolveServerPins\|RotatingHostCert\|VerifyEd25519Leaf\|Identity\|EmptyPin\|TLSHostPublicKey\|LeafIO' ./internal/sessionhost`; `go test -count=1 -run RemotePins ./internal/sanctuarycli` | Rogue-server/MITM, expiry, forged-signature, resumption, identity-vector, leaf-hygiene and known_hosts verdicts on stdout; private temporary homes only |
 | Declarative `up` tests | `cargo test -p sanctuary-cli --test blackbox_up`; `cargo test -p sanctuary-wire --test contracts`; `cargo test -p sanctuary-transport ops::tests`; `cargo test -p sanctuary-transport --test ops`; `go test -race -count=1 ./internal/launchspec ./internal/sanctuarycli` (the end-to-end tests build `./cmd/haligward-sanctuary`; the tmux case needs `tmux`); `go test -race -count=1 -run 'PlanUp\|ShellQuote\|ResolveHaligward\|RunnerPlanEnv\|ResumeStopped\|StopStaysStopped' ./internal/sessionhost`; `go test -race -count=1 -run FreshRunnerAdoptsSequenceBaseOnce ./internal/runner` | Dry-run plans, validation refusals, shell-injection, restart/resume, tmux ownership and headless verdicts on stdout; private `/tmp` homes, a fake `haligward` and a private tmux server (`TMUX_TMPDIR`) only |
 | Workspace-trust precedence and anti-spoofing tests (`HS-WAKE-009`) | `cargo test -p sanctuary-transport --test unstuck_trust`; `cargo test -p sanctuary-transport unstuck`; `go test -count=1 ./internal/unstuck`; `go test -count=1 -run 'WorkspaceTrust\|MixedPane\|Spoof\|WithoutPrompt\|GenerationIndicator\|HeadlessProtocolStdout\|HeadlessTicker\|SecurityStopBlocksUnstuck\|IdenticalRedraw\|FullScreenTrust\|StaticModal\|UnstuckAdmitted\|UnstuckBaseline\|SuperviseInteractive\|EvaluateUnstuck\|FlushDiscards' ./internal/sessionhost` | Notify-only and zero-keystroke verdicts on stdout, including the live supervision tick, native-PTY redraws and the headless ticker |
 | Shell conformance | `cargo build -p sanctuary-cli -p sanctuary-conformance`; `target/debug/sanctuary-conformance --suite shell --rust-bin target/debug/haligward-sanctuary --go-bin GO_BIN` | Per-vector PASS/FAIL lines on stdout (`SHELL-V05` covers TLS pinning) |
-| Charon + Aeneas | `scripts/verify-lean.sh` (`charon cargo --preset=aeneas -- --no-default-features`; `aeneas -backend lean`) | `lean/sanctuary_core.llbc` (ignored) and the generated `lean/SanctuaryCore/SanctuaryCore.lean` |
-| Lean 4.36.0 / lake | `rust-test --remote HOST proof`; `cd lean && lake build` | Kernel-checked theorems and the `CheckAxioms` gate verdict; build output in `lean/.lake/` (ignored) |
+| Charon + Aeneas | `make verify-proof-tree` via `rust-test` | Strict proof-tree and attestation comparison on the build host |
+| Lean 4.36.0 / lake | `make rust-proof` via `rust-test` | Kernel-checked theorems and the `CheckAxioms` gate verdict; build output in `lean/.lake/` (ignored) |
 | Git | `git rev-parse HEAD`; `git log --show-signature -1` | Revision and signature evidence on stdout |
 | Historical SH1 tools | See [archived extraction tooling](docs/sh1-gate.md) | Historical fixture/gate reports; not a prototype dependency or acceptance proof |
 

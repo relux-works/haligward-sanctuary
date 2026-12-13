@@ -1,4 +1,4 @@
-//! Multi-step `GoalChain` FSM and True Quiescence guard (`HS-VCORE-007`, `HS-VCORE-008`).
+//! Multi-step `GoalChain` FSM and True Quiescence guard (`FSPEC-001`: `HS-FCORE-023`..`-027`).
 
 use crate::types::{CoreError, GoalAction, GoalState, InputState};
 

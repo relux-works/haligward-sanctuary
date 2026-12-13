@@ -86,7 +86,7 @@ def fence.SessionGuardState.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::fence::GuardCommand]
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 40:0-52:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 40:0-61:1
     Visibility: public -/
 @[discriminant isize]
 inductive fence.GuardCommand where
@@ -126,7 +126,7 @@ def fence.GuardCommand.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::fence::is_security_latched]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 55:0-57:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 64:0-66:1
     Visibility: public -/
 def fence.is_security_latched
   (state : fence.SessionGuardState) : Result Bool := do
@@ -168,7 +168,7 @@ inductive types.CoreError where
 | RunnerUnhealthy : types.CoreError
 
 /-- [sanctuary_core::fence::check_not_security_stopped]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 60:0-66:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 69:0-75:1
     Visibility: public -/
 def fence.check_not_security_stopped
   (state : fence.SessionGuardState) :
@@ -180,7 +180,7 @@ def fence.check_not_security_stopped
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::check_not_stop_requested]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 69:0-75:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 78:0-84:1
     Visibility: public -/
 def fence.check_not_stop_requested
   (state : fence.SessionGuardState) :
@@ -191,7 +191,7 @@ def fence.check_not_stop_requested
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::check_not_frozen]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 78:0-84:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 87:0-93:1
     Visibility: public -/
 def fence.check_not_frozen
   (state : fence.SessionGuardState) :
@@ -202,7 +202,7 @@ def fence.check_not_frozen
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::check_fence_open]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 87:0-93:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 96:0-102:1
     Visibility: public -/
 def fence.check_fence_open
   (current : types.Fence) :
@@ -215,7 +215,7 @@ def fence.check_fence_open
     ok (core.result.Result.Err types.CoreError.ReconciliationRequired)
 
 /-- [sanctuary_core::fence::check_input_idle]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 96:0-101:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 105:0-110:1
     Visibility: public -/
 def fence.check_input_idle
   (input_state : types.InputState) :
@@ -235,7 +235,7 @@ def fence.check_input_idle
     ok (core.result.Result.Err types.CoreError.InputIneligible)
 
 /-- [sanctuary_core::fence::admit_delivery]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 108:0-114:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 117:0-123:1
     Visibility: public -/
 def fence.admit_delivery
   (state : fence.SessionGuardState) :
@@ -272,7 +272,7 @@ def fence.admit_delivery
       Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::with_fence]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 119:0-134:1 -/
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 128:0-143:1 -/
 def fence.with_fence
   (state : fence.SessionGuardState) (next_fence : types.Fence) :
   Result fence.SessionGuardState
@@ -282,7 +282,7 @@ def fence.with_fence
   else ok { state with fence := next_fence }
 
 /-- [sanctuary_core::fence::check_fence_known]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 137:0-142:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 146:0-151:1
     Visibility: public -/
 def fence.check_fence_known
   (current : types.Fence) :
@@ -295,7 +295,7 @@ def fence.check_fence_known
     ok (core.result.Result.Err types.CoreError.ReconciliationRequired)
 
 /-- [sanctuary_core::fence::check_saved_fence_known]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 145:0-151:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 154:0-160:1
     Visibility: public -/
 def fence.check_saved_fence_known
   (state : fence.SessionGuardState) :
@@ -306,7 +306,7 @@ def fence.check_saved_fence_known
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::hold_fence]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 158:0-162:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 167:0-171:1
     Visibility: public -/
 def fence.hold_fence
   (state : fence.SessionGuardState) :
@@ -331,14 +331,14 @@ def fence.hold_fence
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::mark_fence_unknown]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 165:0-167:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 174:0-176:1
     Visibility: public -/
 def fence.mark_fence_unknown
   (state : fence.SessionGuardState) : Result fence.SessionGuardState := do
   fence.with_fence state types.Fence.Unknown
 
 /-- [sanctuary_core::fence::release_fence]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 173:0-180:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 182:0-189:1
     Visibility: public -/
 def fence.release_fence
   (state : fence.SessionGuardState) :
@@ -370,7 +370,7 @@ def fence.release_fence
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::trigger_security_stop]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 183:0-193:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 192:0-202:1
     Visibility: public -/
 def fence.trigger_security_stop
   (state : fence.SessionGuardState) : Result fence.SessionGuardState := do
@@ -382,14 +382,14 @@ def fence.trigger_security_stop
     }
 
 /-- [sanctuary_core::fence::request_stop]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 196:0-206:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 205:0-215:1
     Visibility: public -/
 def fence.request_stop
   (state : fence.SessionGuardState) : Result fence.SessionGuardState := do
   ok { state with stop_requested := true }
 
 /-- [sanctuary_core::fence::check_not_unknown_to_idle]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 210:0-215:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 219:0-224:1
     Visibility: public -/
 def fence.check_not_unknown_to_idle
   (current : types.InputState) (next : types.InputState) :
@@ -412,7 +412,7 @@ def fence.check_not_unknown_to_idle
   | types.InputState.SecurityStop => ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::with_input_state]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 231:0-244:1 -/
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 240:0-253:1 -/
 def fence.with_input_state
   (state : fence.SessionGuardState) (next : types.InputState) :
   Result fence.SessionGuardState
@@ -431,7 +431,7 @@ def fence.with_input_state
   | types.InputState.SecurityStop => fence.trigger_security_stop state
 
 /-- [sanctuary_core::fence::set_input_state]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 220:0-227:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 229:0-236:1
     Visibility: public -/
 def fence.set_input_state
   (state : fence.SessionGuardState) (next : types.InputState) :
@@ -456,7 +456,7 @@ def fence.set_input_state
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::check_runner_healthy]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 248:0-256:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 257:0-265:1
     Visibility: public -/
 def fence.check_runner_healthy
   (runner_healthy : Bool) (in_flight_unknown : Std.U32) :
@@ -470,7 +470,7 @@ def fence.check_runner_healthy
   else ok (core.result.Result.Err types.CoreError.RunnerUnhealthy)
 
 /-- [sanctuary_core::fence::check_reconcile_allowed]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 259:0-267:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 268:0-276:1
     Visibility: public -/
 def fence.check_reconcile_allowed
   (state : fence.SessionGuardState) (runner_healthy : Bool)
@@ -494,7 +494,7 @@ def fence.check_reconcile_allowed
       Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::reconcile_input_state]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 271:0-290:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 280:0-299:1
     Visibility: public -/
 def fence.reconcile_input_state
   (state : fence.SessionGuardState) (runner_healthy : Bool)
@@ -520,7 +520,7 @@ def fence.reconcile_input_state
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::reconcile_fence]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 294:0-305:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 303:0-314:1
     Visibility: public -/
 def fence.reconcile_fence
   (state : fence.SessionGuardState) (runner_healthy : Bool)
@@ -551,7 +551,7 @@ def fence.reconcile_fence
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::check_locked_immutable]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 308:0-314:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 317:0-323:1
     Visibility: public -/
 def fence.check_locked_immutable
   (current : types.AccessMode) (requested : types.AccessMode) :
@@ -578,7 +578,7 @@ def types.access_rank (mode : types.AccessMode) : Result Std.U8 := do
   | types.AccessMode.Remote => ok 3#u8
 
 /-- [sanctuary_core::fence::check_access_ceiling]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 317:0-323:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 326:0-332:1
     Visibility: public -/
 def fence.check_access_ceiling
   (requested : types.AccessMode) (global_max : types.AccessMode) :
@@ -591,7 +591,7 @@ def fence.check_access_ceiling
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::fence::set_access_mode]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 326:0-342:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 335:0-351:1
     Visibility: public -/
 def fence.set_access_mode
   (state : fence.SessionGuardState) (requested : types.AccessMode)
@@ -616,7 +616,7 @@ def fence.set_access_mode
       fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::fence::freeze_session]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 345:0-358:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 354:0-367:1
     Visibility: public -/
 def fence.freeze_session
   (state : fence.SessionGuardState) :
@@ -629,7 +629,7 @@ def fence.freeze_session
       { state with pre_freeze_fence := state.fence, frozen := true })
 
 /-- [sanctuary_core::fence::unfreeze_session]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 361:0-374:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 370:0-383:1
     Visibility: public -/
 def fence.unfreeze_session
   (state : fence.SessionGuardState) :
@@ -642,7 +642,7 @@ def fence.unfreeze_session
   else ok (core.result.Result.Err types.CoreError.NotFrozen)
 
 /-- [sanctuary_core::fence::apply_guard_command]:
-    Source: 'crates/sanctuary-core/src/fence.rs', lines 388:0-411:1
+    Source: 'crates/sanctuary-core/src/fence.rs', lines 397:0-423:1
     Visibility: public -/
 def fence.apply_guard_command
   (state : fence.SessionGuardState) (command : fence.GuardCommand) :
@@ -661,10 +661,10 @@ def fence.apply_guard_command
     let sgs ← fence.request_stop state
     ok (core.result.Result.Ok sgs)
   | fence.GuardCommand.SetInputState next => fence.set_input_state state next
-  | fence.GuardCommand.ReconcileInputState healthy in_flight =>
-    fence.reconcile_input_state state healthy in_flight
-  | fence.GuardCommand.ReconcileFence healthy in_flight =>
-    fence.reconcile_fence state healthy in_flight
+  | fence.GuardCommand.ReconcileInputState runner_healthy in_flight_unknown =>
+    fence.reconcile_input_state state runner_healthy in_flight_unknown
+  | fence.GuardCommand.ReconcileFence runner_healthy in_flight_unknown =>
+    fence.reconcile_fence state runner_healthy in_flight_unknown
   | fence.GuardCommand.SetAccessMode requested global_max =>
     fence.set_access_mode state requested global_max
   | fence.GuardCommand.Freeze => fence.freeze_session state
@@ -1039,14 +1039,13 @@ def goal.goal_nudge
       goal.GoalStepOutcome (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::hooks::WakeHookState]
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 8:0-17:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 8:0-16:1
     Visibility: public -/
 structure hooks.WakeHookState where
   event_mask : Std.U32
   once : Bool
   fired_count : Std.U32
-  last_trigger_key : Std.U64
-  has_fired : Bool
+  last_trigger_key : Option Std.U64
 
 /-- [sanctuary_core::hooks::{impl core::clone::Clone for sanctuary_core::hooks::WakeHookState}::clone]:
     Source: 'crates/sanctuary-core/src/hooks.rs', lines 7:9-7:14
@@ -1072,21 +1071,21 @@ def hooks.WakeHookState.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::hooks::WakeSettleOutcome]
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 22:0-25:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 21:0-24:1
     Visibility: public -/
 structure hooks.WakeSettleOutcome where
   state : hooks.WakeHookState
   remove : Bool
 
 /-- [sanctuary_core::hooks::{impl core::clone::Clone for sanctuary_core::hooks::WakeSettleOutcome}::clone]:
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 21:9-21:14
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 20:9-20:14
     Visibility: public -/
 def hooks.WakeSettleOutcome.Insts.CoreCloneClone.clone
   (self : hooks.WakeSettleOutcome) : Result hooks.WakeSettleOutcome := do
   ok self
 
 /-- Trait implementation: [sanctuary_core::hooks::{impl core::clone::Clone for sanctuary_core::hooks::WakeSettleOutcome}]
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 21:9-21:14 -/
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 20:9-20:14 -/
 @[reducible]
 def hooks.WakeSettleOutcome.Insts.CoreCloneClone : core.clone.Clone
   hooks.WakeSettleOutcome := {
@@ -1094,7 +1093,7 @@ def hooks.WakeSettleOutcome.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::hooks::{impl core::marker::Copy for sanctuary_core::hooks::WakeSettleOutcome}]
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 21:16-21:20 -/
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 20:16-20:20 -/
 @[reducible]
 def hooks.WakeSettleOutcome.Insts.CoreMarkerCopy : core.marker.Copy
   hooks.WakeSettleOutcome := {
@@ -1102,13 +1101,13 @@ def hooks.WakeSettleOutcome.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::hooks::is_duplicate_trigger]:
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 28:0-30:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 27:0-32:1
     Visibility: public -/
 def hooks.is_duplicate_trigger
   (hook : hooks.WakeHookState) (trigger_key : Std.U64) : Result Bool := do
-  if hook.has_fired
-  then ok (hook.last_trigger_key = trigger_key)
-  else ok false
+  match hook.last_trigger_key with
+  | none => ok false
+  | some last_key => ok (last_key = trigger_key)
 
 /-- [sanctuary_core::types::WakeDecision]
     Source: 'crates/sanctuary-core/src/types.rs', lines 97:0-100:1
@@ -1119,7 +1118,7 @@ inductive types.WakeDecision where
 | Fire : types.WakeDecision
 
 /-- [sanctuary_core::hooks::evaluate_wake_hook]:
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 36:0-54:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 38:0-56:1
     Visibility: public -/
 def hooks.evaluate_wake_hook
   (hook : hooks.WakeHookState) (event_bit : Std.U32) (trigger_key : Std.U64)
@@ -1147,7 +1146,7 @@ def hooks.evaluate_wake_hook
 @[global_simps, irreducible] def types.MAX_U32 : Std.U32 := 4294967295#u32
 
 /-- [sanctuary_core::hooks::saturating_increment]:
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 57:0-59:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 59:0-61:1
     Visibility: public -/
 def hooks.saturating_increment (value : Std.U32) : Result Std.U32 := do
   if value = types.MAX_U32
@@ -1163,7 +1162,7 @@ inductive types.DeliveryOutcome where
 | Failed : types.DeliveryOutcome
 
 /-- [sanctuary_core::hooks::settle_wake_hook]:
-    Source: 'crates/sanctuary-core/src/hooks.rs', lines 72:0-93:1
+    Source: 'crates/sanctuary-core/src/hooks.rs', lines 74:0-94:1
     Visibility: public -/
 def hooks.settle_wake_hook
   (hook : hooks.WakeHookState) (trigger_key : Std.U64)
@@ -1176,12 +1175,7 @@ def hooks.settle_wake_hook
     ok
       {
         state :=
-          {
-            hook
-              with
-              fired_count := i,
-              last_trigger_key := trigger_key,
-              has_fired := true
+          { hook with fired_count := i, last_trigger_key := (some trigger_key)
           },
         remove := hook.once
       }
@@ -1328,14 +1322,45 @@ def interactive.QueueHealth.Insts.CoreMarkerCopy : core.marker.Copy
   cloneInst := interactive.QueueHealth.Insts.CoreCloneClone
 }
 
+/-- [sanctuary_core::interactive::DeliveryPolicy]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 64:0-67:1
+    Visibility: public -/
+@[discriminant isize]
+inductive interactive.DeliveryPolicy where
+| Auto : interactive.DeliveryPolicy
+| WaitOnly : interactive.DeliveryPolicy
+
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::DeliveryPolicy}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14
+    Visibility: public -/
+def interactive.DeliveryPolicy.Insts.CoreCloneClone.clone
+  (self : interactive.DeliveryPolicy) : Result interactive.DeliveryPolicy := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::DeliveryPolicy}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14 -/
+@[reducible]
+def interactive.DeliveryPolicy.Insts.CoreCloneClone : core.clone.Clone
+  interactive.DeliveryPolicy := {
+  clone := interactive.DeliveryPolicy.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::DeliveryPolicy}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:16-63:20 -/
+@[reducible]
+def interactive.DeliveryPolicy.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.DeliveryPolicy := {
+  cloneInst := interactive.DeliveryPolicy.Insts.CoreCloneClone
+}
+
 /-- [sanctuary_core::interactive::InteractiveProbe]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 64:0-76:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 72:0-84:1
     Visibility: public -/
 structure interactive.InteractiveProbe where
   guard : fence.SessionGuardState
   oldest_pending_age_ms : Option Std.U64
   wait_subscribers : Std.U32
-  auto_delivery : Bool
+  delivery_policy : interactive.DeliveryPolicy
   attach_input_cooling_down : Bool
   host_available : Bool
   claim_available : Bool
@@ -1344,7 +1369,7 @@ structure interactive.InteractiveProbe where
   prompt : interactive.PromptEvidence
 
 /-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveProbe}::clone]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 71:9-71:14
     Visibility: public -/
 def interactive.InteractiveProbe.Insts.CoreCloneClone.clone
   (self : interactive.InteractiveProbe) :
@@ -1353,7 +1378,7 @@ def interactive.InteractiveProbe.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveProbe}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:9-63:14 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 71:9-71:14 -/
 @[reducible]
 def interactive.InteractiveProbe.Insts.CoreCloneClone : core.clone.Clone
   interactive.InteractiveProbe := {
@@ -1361,7 +1386,7 @@ def interactive.InteractiveProbe.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::InteractiveProbe}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 63:16-63:20 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 71:16-71:20 -/
 @[reducible]
 def interactive.InteractiveProbe.Insts.CoreMarkerCopy : core.marker.Copy
   interactive.InteractiveProbe := {
@@ -1369,14 +1394,14 @@ def interactive.InteractiveProbe.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::interactive::InteractiveDecision]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 81:0-84:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 89:0-92:1
     Visibility: public -/
 structure interactive.InteractiveDecision where
   action : interactive.PtyAction
   health : interactive.QueueHealth
 
 /-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveDecision}::clone]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:9-80:14
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14
     Visibility: public -/
 def interactive.InteractiveDecision.Insts.CoreCloneClone.clone
   (self : interactive.InteractiveDecision) :
@@ -1385,7 +1410,7 @@ def interactive.InteractiveDecision.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::InteractiveDecision}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:9-80:14 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14 -/
 @[reducible]
 def interactive.InteractiveDecision.Insts.CoreCloneClone : core.clone.Clone
   interactive.InteractiveDecision := {
@@ -1393,48 +1418,49 @@ def interactive.InteractiveDecision.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::InteractiveDecision}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 80:16-80:20 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:16-88:20 -/
 @[reducible]
 def interactive.InteractiveDecision.Insts.CoreMarkerCopy : core.marker.Copy
   interactive.InteractiveDecision := {
   cloneInst := interactive.InteractiveDecision.Insts.CoreCloneClone
 }
 
-/-- [sanctuary_core::interactive::StarvationEpisodeState]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 89:0-93:1
+/-- [sanctuary_core::interactive::StarvationEpisode]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 98:0-102:1
     Visibility: public -/
-structure interactive.StarvationEpisodeState where
-  active : Bool
-  episode_id : Std.U64
-  escalated : Bool
+@[discriminant isize]
+inductive interactive.StarvationEpisode where
+| Inactive : Std.U64 → interactive.StarvationEpisode
+| ActiveUnescalated : Std.U64 → interactive.StarvationEpisode
+| ActiveEscalated : Std.U64 → interactive.StarvationEpisode
 
-/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisodeState}::clone]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14
+/-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisode}::clone]:
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14
     Visibility: public -/
-def interactive.StarvationEpisodeState.Insts.CoreCloneClone.clone
-  (self : interactive.StarvationEpisodeState) :
-  Result interactive.StarvationEpisodeState
+def interactive.StarvationEpisode.Insts.CoreCloneClone.clone
+  (self : interactive.StarvationEpisode) :
+  Result interactive.StarvationEpisode
   := do
   ok self
 
-/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisodeState}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:9-88:14 -/
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationEpisode}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14 -/
 @[reducible]
-def interactive.StarvationEpisodeState.Insts.CoreCloneClone : core.clone.Clone
-  interactive.StarvationEpisodeState := {
-  clone := interactive.StarvationEpisodeState.Insts.CoreCloneClone.clone
+def interactive.StarvationEpisode.Insts.CoreCloneClone : core.clone.Clone
+  interactive.StarvationEpisode := {
+  clone := interactive.StarvationEpisode.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationEpisodeState}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 88:16-88:20 -/
+/-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationEpisode}]
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:16-97:20 -/
 @[reducible]
-def interactive.StarvationEpisodeState.Insts.CoreMarkerCopy : core.marker.Copy
-  interactive.StarvationEpisodeState := {
-  cloneInst := interactive.StarvationEpisodeState.Insts.CoreCloneClone
+def interactive.StarvationEpisode.Insts.CoreMarkerCopy : core.marker.Copy
+  interactive.StarvationEpisode := {
+  cloneInst := interactive.StarvationEpisode.Insts.CoreCloneClone
 }
 
 /-- [sanctuary_core::interactive::StarvationStepAction]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 98:0-103:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:0-112:1
     Visibility: public -/
 @[discriminant isize]
 inductive interactive.StarvationStepAction where
@@ -1444,7 +1470,7 @@ inductive interactive.StarvationStepAction where
 | ClearFinding : interactive.StarvationStepAction
 
 /-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepAction}::clone]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 106:9-106:14
     Visibility: public -/
 def interactive.StarvationStepAction.Insts.CoreCloneClone.clone
   (self : interactive.StarvationStepAction) :
@@ -1453,7 +1479,7 @@ def interactive.StarvationStepAction.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepAction}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:9-97:14 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 106:9-106:14 -/
 @[reducible]
 def interactive.StarvationStepAction.Insts.CoreCloneClone : core.clone.Clone
   interactive.StarvationStepAction := {
@@ -1461,7 +1487,7 @@ def interactive.StarvationStepAction.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationStepAction}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 97:16-97:20 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 106:16-106:20 -/
 @[reducible]
 def interactive.StarvationStepAction.Insts.CoreMarkerCopy : core.marker.Copy
   interactive.StarvationStepAction := {
@@ -1469,14 +1495,14 @@ def interactive.StarvationStepAction.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::interactive::StarvationStepOutcome]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 108:0-111:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 117:0-120:1
     Visibility: public -/
 structure interactive.StarvationStepOutcome where
-  state : interactive.StarvationEpisodeState
+  state : interactive.StarvationEpisode
   action : interactive.StarvationStepAction
 
 /-- [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepOutcome}::clone]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:9-107:14
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 116:9-116:14
     Visibility: public -/
 def interactive.StarvationStepOutcome.Insts.CoreCloneClone.clone
   (self : interactive.StarvationStepOutcome) :
@@ -1485,7 +1511,7 @@ def interactive.StarvationStepOutcome.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::clone::Clone for sanctuary_core::interactive::StarvationStepOutcome}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:9-107:14 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 116:9-116:14 -/
 @[reducible]
 def interactive.StarvationStepOutcome.Insts.CoreCloneClone : core.clone.Clone
   interactive.StarvationStepOutcome := {
@@ -1493,7 +1519,7 @@ def interactive.StarvationStepOutcome.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::interactive::{impl core::marker::Copy for sanctuary_core::interactive::StarvationStepOutcome}]
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 107:16-107:20 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 116:16-116:20 -/
 @[reducible]
 def interactive.StarvationStepOutcome.Insts.CoreMarkerCopy : core.marker.Copy
   interactive.StarvationStepOutcome := {
@@ -1501,7 +1527,7 @@ def interactive.StarvationStepOutcome.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::interactive::classify_queue_health]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 116:0-129:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 125:0-138:1
     Visibility: public -/
 def interactive.classify_queue_health
   (oldest_pending_age_ms : Option Std.U64) :
@@ -1518,44 +1544,51 @@ def interactive.classify_queue_health
       else ok interactive.QueueHealth.Clear
 
 /-- [sanctuary_core::interactive::heal_busy_to_idle]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 137:0-146:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 147:0-157:1
     Visibility: public -/
 def interactive.heal_busy_to_idle
   (guard : fence.SessionGuardState) :
   Result (core.result.Result fence.SessionGuardState types.CoreError)
   := do
-  match guard.input_state with
-  | types.InputState.Idle =>
-    ok (core.result.Result.Err types.CoreError.InputIneligible)
-  | types.InputState.Busy =>
-    let r ← fence.set_input_state guard types.InputState.Idle
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ← fence.admit_delivery val
+  let r ← fence.check_not_security_stopped guard
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    match guard.input_state with
+    | types.InputState.Idle =>
+      ok (core.result.Result.Err types.CoreError.InputIneligible)
+    | types.InputState.Busy =>
+      let r1 ← fence.set_input_state guard types.InputState.Idle
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue _ =>
-        ok (core.result.Result.Ok val)
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r2 ← fence.admit_delivery val
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          ok (core.result.Result.Ok val)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            fence.SessionGuardState (core.convert.FromSame types.CoreError)
+            residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           fence.SessionGuardState (core.convert.FromSame types.CoreError)
           residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        fence.SessionGuardState (core.convert.FromSame types.CoreError)
-        residual
-  | types.InputState.Draft =>
-    ok (core.result.Result.Err types.CoreError.InputIneligible)
-  | types.InputState.Approval =>
-    ok (core.result.Result.Err types.CoreError.InputIneligible)
-  | types.InputState.Unknown =>
-    ok (core.result.Result.Err types.CoreError.InputIneligible)
-  | types.InputState.SecurityStop =>
-    ok (core.result.Result.Err types.CoreError.InputIneligible)
+    | types.InputState.Draft =>
+      ok (core.result.Result.Err types.CoreError.InputIneligible)
+    | types.InputState.Approval =>
+      ok (core.result.Result.Err types.CoreError.InputIneligible)
+    | types.InputState.Unknown =>
+      ok (core.result.Result.Err types.CoreError.InputIneligible)
+    | types.InputState.SecurityStop =>
+      ok (core.result.Result.Err types.CoreError.InputIneligible)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      fence.SessionGuardState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::interactive::pty_preconditions_met]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 148:0-155:1 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 159:0-166:1 -/
 def interactive.pty_preconditions_met
   (probe : interactive.InteractiveProbe) : Result Bool := do
   if probe.host_available
@@ -1564,7 +1597,11 @@ def interactive.pty_preconditions_met
     then
       if probe.eligible_batch_due
       then
-        if probe.auto_delivery
+        let b ←
+          match probe.delivery_policy with
+          | interactive.DeliveryPolicy.Auto => ok true
+          | interactive.DeliveryPolicy.WaitOnly => ok false
+        if b
         then
           if probe.wait_subscribers = 0#u32
           then ok (¬ probe.attach_input_cooling_down)
@@ -1575,7 +1612,7 @@ def interactive.pty_preconditions_met
   else ok false
 
 /-- [sanctuary_core::interactive::decide_pty_action]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 157:0-194:1 -/
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 168:0-205:1 -/
 def interactive.decide_pty_action
   (probe : interactive.InteractiveProbe) : Result interactive.PtyAction := do
   let b ← interactive.pty_preconditions_met probe
@@ -1626,7 +1663,7 @@ def interactive.decide_pty_action
   else ok interactive.PtyAction.Hold
 
 /-- [sanctuary_core::interactive::decide_interactive]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 197:0-201:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 208:0-212:1
     Visibility: public -/
 def interactive.decide_interactive
   (probe : interactive.InteractiveProbe) :
@@ -1643,72 +1680,71 @@ def interactive.decide_interactive
 def types.MAX_U64 : Std.U64 := 18446744073709551615#u64
 
 /-- [sanctuary_core::interactive::step_starvation_episode]:
-    Source: 'crates/sanctuary-core/src/interactive.rs', lines 211:0-273:1
+    Source: 'crates/sanctuary-core/src/interactive.rs', lines 224:0-266:1
     Visibility: public -/
 def interactive.step_starvation_episode
-  (state : interactive.StarvationEpisodeState)
-  (health : interactive.QueueHealth) :
+  (state : interactive.StarvationEpisode) (health : interactive.QueueHealth) :
   Result interactive.StarvationStepOutcome
   := do
   match health with
   | interactive.QueueHealth.Clear =>
-    if state.active
-    then
+    match state with
+    | interactive.StarvationEpisode.Inactive _ =>
+      ok { state, action := interactive.StarvationStepAction.None }
+    | interactive.StarvationEpisode.ActiveUnescalated episode_id =>
       ok
         {
-          state := { state with active := false, escalated := false },
+          state := (interactive.StarvationEpisode.Inactive episode_id),
           action := interactive.StarvationStepAction.ClearFinding
         }
-    else
+    | interactive.StarvationEpisode.ActiveEscalated episode_id =>
       ok
         {
-          state := { state with escalated := false },
-          action := interactive.StarvationStepAction.None
+          state := (interactive.StarvationEpisode.Inactive episode_id),
+          action := interactive.StarvationStepAction.ClearFinding
         }
   | interactive.QueueHealth.Warning =>
-    if state.active
-    then
+    match state with
+    | interactive.StarvationEpisode.Inactive _ =>
+      ok { state, action := interactive.StarvationStepAction.None }
+    | interactive.StarvationEpisode.ActiveUnescalated episode_id =>
       ok
         {
-          state := { state with active := false, escalated := false },
+          state := (interactive.StarvationEpisode.Inactive episode_id),
           action := interactive.StarvationStepAction.ClearFinding
         }
-    else
+    | interactive.StarvationEpisode.ActiveEscalated episode_id =>
       ok
         {
-          state := { state with escalated := false },
-          action := interactive.StarvationStepAction.None
+          state := (interactive.StarvationEpisode.Inactive episode_id),
+          action := interactive.StarvationStepAction.ClearFinding
         }
   | interactive.QueueHealth.Starved =>
-    if state.active
-    then
-      if state.escalated
-      then
-        ok { state, action := interactive.StarvationStepAction.PersistFinding }
-      else
-        ok
-          {
-            state := { state with escalated := true },
-            action := interactive.StarvationStepAction.PersistAndEscalate
-          }
-    else
-      if state.episode_id = types.MAX_U64
+    match state with
+    | interactive.StarvationEpisode.Inactive last_episode_id =>
+      if last_episode_id = types.MAX_U64
       then
         ok
           {
             state :=
-              { active := true, episode_id := types.MAX_U64, escalated := true
-              },
+              (interactive.StarvationEpisode.ActiveEscalated types.MAX_U64),
             action := interactive.StarvationStepAction.PersistAndEscalate
           }
       else
-        let next_id ← state.episode_id + 1#u64
+        let next_id ← last_episode_id + 1#u64
         ok
           {
-            state :=
-              { active := true, episode_id := next_id, escalated := true },
+            state := (interactive.StarvationEpisode.ActiveEscalated next_id),
             action := interactive.StarvationStepAction.PersistAndEscalate
           }
+    | interactive.StarvationEpisode.ActiveUnescalated episode_id =>
+      ok
+        {
+          state := (interactive.StarvationEpisode.ActiveEscalated episode_id),
+          action := interactive.StarvationStepAction.PersistAndEscalate
+        }
+    | interactive.StarvationEpisode.ActiveEscalated _ =>
+      ok { state, action := interactive.StarvationStepAction.PersistFinding }
 
 /-- [sanctuary_core::mailbox::MailboxState]
     Source: 'crates/sanctuary-core/src/mailbox.rs', lines 14:0-25:1

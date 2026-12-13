@@ -2,7 +2,7 @@
   "schema_version": 1,
   "suite_id": "CONF-006",
   "governing_spec": "SPEC-010",
-  "runner_tool": "TOOL-004",
+  "runner_tool": "TOOL-005",
   "description": "Positive and negative executable FSM conformance vectors and Lean 4 theorem checklist for sanctuary-core.",
   "lean_required_theorems": [
     "SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic",

@@ -1,4 +1,4 @@
-//! Verified Sanctuary protocol core (`SPEC-010`): pure, `no_std`, zero-dependency session-host
+//! Verified Sanctuary protocol core (`FSPEC-001`): pure, `no_std`, zero-dependency session-host
 //! state machines extracted to Lean 4 via Charon + Aeneas (`lean/SanctuaryCore/`).
 #![no_std]
 #![forbid(unsafe_code)]

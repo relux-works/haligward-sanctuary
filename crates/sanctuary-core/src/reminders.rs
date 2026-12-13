@@ -1,4 +1,4 @@
-//! `Reminder` scheduling, due evaluation, and settlement (`HS-VCORE-010`).
+//! `Reminder` scheduling, due evaluation, and settlement (`FSPEC-001`: `HS-FCORE-030`..`-035`).
 //!
 //! Claim: the unchecked raw setter `with_fired` is private (`E0603`); only the settlement
 //! functions (`settle_delivered`, `settle_reminder`) advance `fired_count`.

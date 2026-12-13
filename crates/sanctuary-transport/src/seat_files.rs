@@ -38,6 +38,47 @@ fn regular(file: File) -> io::Result<File> {
     Ok(file)
 }
 
+fn seat_file(file: File, private: bool) -> io::Result<File> {
+    let file = regular(file)?;
+    let meta = file.metadata()?;
+    if meta.uid() != nix::unistd::geteuid().as_raw() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid owner or link count",
+        ));
+    }
+    if private && meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "seat file permissions {:04o} are too permissive (must be 0600); run `chmod 0600` to migrate legacy seat file",
+                meta.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+fn open_dir(path: &Path) -> io::Result<File> {
+    Ok(fs::open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())?.into())
+}
+
+pub(crate) fn open_seat_lock(dir: &Path, name: &str) -> io::Result<File> {
+    open_lock(&open_dir(dir)?, name)
+}
+
+fn open_lock(dir: &File, name: &str) -> io::Result<File> {
+    let flags = OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    seat_file(fs::openat(dir, name, flags, RUNTIME_MODE)?.into(), true)
+}
+
+fn open_seat_file(path: &Path, name: &str) -> io::Result<File> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = open_dir(parent)?;
+    let fd = fs::openat(&dir, name, READ_FLAGS, Mode::empty())?;
+    seat_file(fd.into(), matches!(name, RUNTIME_FILE | RUNTIME_LOCK | "up.lock"))
+}
+
 fn read_bounded(file: &File) -> io::Result<Vec<u8>> {
     let limit = MAX_SEAT_FILE_BYTES as u64;
     let too_large = || {
@@ -62,7 +103,7 @@ pub(crate) fn read_seat_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("seat file");
-    match open_regular(path) {
+    match open_seat_file(path, name) {
         Ok(file) => read_bounded(&file)
             .map(Some)
             .map_err(|e| format!("{name}: {e}")),
@@ -167,21 +208,14 @@ pub(crate) fn load_headless_plan(dir: &Path) -> Result<Option<RunnerPlan>, Strin
 
 fn open_runtime(dir: &File) -> io::Result<Option<File>> {
     match fs::openat(dir, RUNTIME_FILE, READ_FLAGS, Mode::empty()) {
-        Ok(fd) => regular(fd.into()).map(Some),
+        Ok(fd) => seat_file(fd.into(), true).map(Some),
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
 fn lock_runtime(dir: &File, limit: Duration) -> io::Result<Flock<File>> {
-    let flags = OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut file = regular(fs::openat(dir, RUNTIME_LOCK, flags, RUNTIME_MODE)?.into())?;
-    if file.metadata()?.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime.lock must be mode 0600",
-        ));
-    }
+    let mut file = open_lock(dir, RUNTIME_LOCK)?;
     let deadline = Instant::now() + limit;
     loop {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
@@ -224,7 +258,7 @@ fn write_runtime(
         .fill(&mut nonce)
         .map_err(|_| io::Error::other("cannot name runtime temp file"))?;
     let temp = format!(".runtime-{}", hex::encode(nonce));
-    let mut file = File::from(fs::openat(
+    let file = File::from(fs::openat(
         dir,
         temp.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
@@ -232,6 +266,7 @@ fn write_runtime(
     )?);
     let result = (|| {
         fs::fchmod(&file, RUNTIME_MODE)?;
+        let mut file = seat_file(file, true)?;
         file.write_all(&raw)?;
         file.sync_all()?;
         if let Some(before) = original {
@@ -271,11 +306,7 @@ fn update_runtime(
     update: impl FnOnce(Option<RuntimeSnapshot>) -> Option<RuntimeSnapshot>,
 ) -> Result<(), String> {
     let file_error = |e: io::Error| format!("{RUNTIME_FILE}: {e}");
-    let dir = File::from(
-        fs::open(dir, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
-            .map_err(io::Error::from)
-            .map_err(file_error)?,
-    );
+    let dir = open_dir(dir).map_err(file_error)?;
     let _lock = lock_runtime(&dir, Duration::from_secs(5))
         .map_err(|error| format!("{RUNTIME_LOCK}: {error}"))?;
     let file = open_runtime(&dir).map_err(file_error)?;
@@ -353,6 +384,40 @@ mod tests {
     const SEAT: &str = "seat";
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn put_runtime(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(path, bytes)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+
+    #[test]
+    fn runtime_and_locks_refuse_loose_modes_and_extra_links() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        for name in [RUNTIME_FILE, RUNTIME_LOCK, "up.lock"] {
+            let path = dir.path().join(name);
+            put_runtime(&path, &serde_json::to_vec(&snapshot())?)?;
+            let rejected = || {
+                if name == RUNTIME_FILE {
+                    load_runtime(dir.path(), SEAT).is_err()
+                } else {
+                    open_seat_lock(dir.path(), name).is_err()
+                }
+            };
+            assert!(!rejected());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            assert!(rejected());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::hard_link(&path, dir.path().join(format!("{name}.link")))?;
+            assert!(rejected());
+        }
+        for name in ["launch.json", PLAN_FILE] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"{}")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            assert!(read_seat_file(&path)?.is_some());
+        }
+        Ok(())
+    }
+
     fn snapshot() -> RuntimeSnapshot {
         RuntimeSnapshot {
             version: SEAT_RUNTIME_VERSION.into(),
@@ -366,7 +431,7 @@ mod tests {
     fn quarantine_replaces_the_previous_poisoned_id() -> TestResult {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(RUNTIME_FILE);
-        std::fs::write(&path, serde_json::to_vec(&snapshot())?)?;
+        put_runtime(&path, &serde_json::to_vec(&snapshot())?)?;
         quarantine_runtime(dir.path(), SEAT)?;
         let mut state = load_runtime(dir.path(), SEAT)?.ok_or("missing runtime")?;
         assert_eq!(state.quarantined_conversation_id, "previous");
@@ -396,7 +461,7 @@ mod tests {
             rt.quarantined_conversation_id = "previous".into();
             rt.quarantined_reason = SAFETY_QUARANTINE_REASON.into();
             rt.quarantined_at = "2026-01-01T00:00:00Z".into();
-            std::fs::write(dir.path().join(RUNTIME_FILE), serde_json::to_vec(&rt)?)?;
+            put_runtime(&dir.path().join(RUNTIME_FILE), &serde_json::to_vec(&rt)?)?;
             unquarantine_runtime(dir.path(), SEAT)?;
             let expected = if current.is_empty() { snapshot() } else {
                 RuntimeSnapshot { last_conversation_id: current.into(), ..snapshot() }
@@ -415,7 +480,7 @@ mod tests {
         for reason in ["", "other"] {
             let rt = RuntimeSnapshot { quarantined_reason: reason.into(), ..snapshot() };
             let bytes = serde_json::to_vec(&rt)?;
-            std::fs::write(&path, &bytes)?;
+            put_runtime(&path, &bytes)?;
             unquarantine_runtime(dir.path(), SEAT)?;
             assert_eq!(std::fs::read(&path)?, bytes);
         }
@@ -427,7 +492,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let seat_dir = dir.path();
         let path = seat_dir.join(RUNTIME_FILE);
-        std::fs::write(&path, serde_json::to_vec(&snapshot())?)?;
+        put_runtime(&path, &serde_json::to_vec(&snapshot())?)?;
         let descriptor = File::open(seat_dir)?;
         let held = lock_runtime(&descriptor, Duration::ZERO)?;
         assert_eq!(held.metadata()?.permissions().mode() & 0o777, 0o600);

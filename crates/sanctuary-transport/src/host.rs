@@ -18,16 +18,16 @@ use crate::{
     util::{self, coded, core_err},
 };
 use sanctuary_core::{
-    self as core, ChildAuthority, DeliveryOutcome, Fence, GoalAction, GoalChainState, GoalState,
-    InputState, InteractiveProbe, MailboxState, PromptEvidence, PtyAction, QuiescenceProbe,
-    ReminderDecision, ReminderState, SessionGuardState, StarvationEpisodeState,
-    StarvationStepAction, WakeDecision, WakeHookState,
+    self as core, ChildAuthority, DeliveryOutcome, DeliveryPolicy, Fence, GoalAction,
+    GoalChainState, GoalState, InputState, InteractiveProbe, MailboxState, PromptEvidence,
+    PtyAction, QuiescenceProbe, ReminderDecision, ReminderState, SessionGuardState,
+    StarvationEpisode, StarvationStepAction, WakeDecision, WakeHookState,
 };
 use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
     IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
-    PendingPtySubmit, PendingPtySubmitItem, QueueStarvationFinding, Record, Reminder, Request,
+    PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase, QueueStarvationFinding, Record, Reminder, Request,
     Response, RunnerRequest, RunnerResponse,
     Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
     WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
@@ -145,13 +145,21 @@ struct ActiveDeliveryClaim {
     revoked: bool,
 }
 
+/// The unique right to settle or release an active delivery claim.
+pub(crate) struct DeliveryClaimToken(u64);
+
+enum GoalAuthority {
+    SelfToken,
+    External,
+}
+
 struct LocalClaimGuard<'a> {
     host: &'a Host,
-    token: Option<u64>,
+    token: Option<DeliveryClaimToken>,
 }
 
 impl<'a> LocalClaimGuard<'a> {
-    fn new(host: &'a Host, token: u64) -> Self {
+    fn new(host: &'a Host, token: DeliveryClaimToken) -> Self {
         Self {
             host,
             token: Some(token),
@@ -207,7 +215,8 @@ pub(crate) struct Inner {
     last_prompt: Option<PromptObservation>,
     last_delivery_error: Option<String>,
     last_starvation_persist: Option<Instant>,
-    starvation_escalation_inflight: Option<u64>,
+    starvation_escalation_inflight: Option<String>,
+    starvation_sat_nonce: u64,
     hooks_inflight: HashSet<String>,
     /// Monotonic per-id hook generation, bumped by every external
     /// `hook.add` / removed by `hook.remove` / `hook.clear`. An in-flight
@@ -548,14 +557,25 @@ impl Inner {
         }
     }
 
-    fn next_item_rev(&mut self) -> u64 {
-        self.item_rev_next = self.item_rev_next.wrapping_add(1).max(1);
-        self.item_rev_next
+    fn next_item_rev(&mut self) -> Result<u64, TransportError> {
+        let next = self
+            .item_rev_next
+            .checked_add(1)
+            .ok_or_else(|| coded("sequence_exhausted"))?;
+        self.item_rev_next = next;
+        Ok(next)
     }
 
-    fn next_claim_token(&mut self) -> u64 {
-        self.claim_token_next = self.claim_token_next.wrapping_add(1).max(1);
-        self.claim_token_next
+    fn checked_next_item_rev(state_seq: u64, inner_next: u64) -> Result<u64, TransportError> {
+        state_seq
+            .max(inner_next)
+            .checked_add(1)
+            .ok_or_else(|| coded("sequence_exhausted"))
+    }
+
+    fn next_claim_token(&mut self) -> Option<DeliveryClaimToken> {
+        self.claim_token_next = self.claim_token_next.checked_add(1)?;
+        Some(DeliveryClaimToken(self.claim_token_next))
     }
 
     /// Seeds monotonic age tracking and restart-stable item revisions for
@@ -563,7 +583,7 @@ impl Inner {
     /// findings without an identifiable `oldest_item_id` never transfer their
     /// age floor onto unrelated surviving items (recovering instead from each
     /// item's own timestamp).
-    fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) {
+    fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) -> Result<(), TransportError> {
         self.item_rev_next = self.item_rev_next.max(self.state.item_rev_seq);
         let max_persisted_token = self
             .state
@@ -598,7 +618,7 @@ impl Inner {
                 self.item_rev_next = self.item_rev_next.max(persisted_rev);
                 persisted_rev
             } else {
-                self.next_item_rev()
+                self.next_item_rev()?
             };
             self.item_revs.insert(id.clone(), rev);
             let mut prior_ms = util::ms_from_rfc3339(&first_at)
@@ -618,7 +638,7 @@ impl Inner {
         // - `phase == "pasted"` means Phase 1 paste capacity was reserved (or
         //   Enter was definitively unsent): block blind Tier-2 re-paste while
         //   keeping explicit Tier-1 `wait`/`drain` recovery open.
-        // - `phase == "submit"` (or legacy `""`) means Enter may have reached
+        // - `phase == "submit"` (or legacy omitted) means Enter may have reached
         //   the PTY: block BOTH Tier-1 and Tier-2 blind replay.
         let mut unresolved = Vec::new();
         if let Some(legacy) = self.state.pending_pty_submit.as_ref() {
@@ -628,7 +648,7 @@ impl Inner {
             unresolved.push(sub);
         }
         for pending in unresolved {
-            let pasted_only = pending.phase == "pasted";
+            let pasted_only = pending.phase.is_pasted();
             for item in &pending.items {
                 if self
                     .state
@@ -643,6 +663,7 @@ impl Inner {
                 }
             }
         }
+        Ok(())
     }
 
     /// Returns `(item_id, age_ms)` of the oldest pending item across the entire
@@ -809,8 +830,60 @@ pub(crate) fn apply_guard(s: &mut State, g: SessionGuardState) {
     s.security_stopped = g.security_stopped;
 }
 
+/// Production reconciliation mutation shared by `poll_runner_output` and
+/// regression tests: promotes matched `Unknown` records to `Applied` via
+/// total-applied `core::mark_applied`, and reopens the fence when zero unknown
+/// records remain and the runner is healthy.
+pub(crate) fn apply_reconciled_records(
+    s: &mut State,
+    matched_ids: &HashSet<String>,
+    runner_healthy: bool,
+) -> Result<bool, TransportError> {
+    if s.frozen
+        || s.stop_requested
+        || s.security_stopped
+        || s.fence != Some(WireFence::Unknown)
+    {
+        return Ok(false);
+    }
+    let indices: Vec<usize> = s
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.state == WireRecordState::Unknown && matched_ids.contains(&r.notice.id))
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
+        return Ok(false);
+    }
+    for idx in indices {
+        let next = core::mark_applied(mailbox_applied_total_of(s)).map_err(core_err)?;
+        s.records.make_mut()[idx].state = WireRecordState::Applied;
+        s.sequence = next.sequence;
+        let total_applied = u32::try_from(
+            s.records
+                .iter()
+                .filter(|r| r.state == WireRecordState::Applied)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        if total_applied != next.applied_count {
+            return Err(coded("state_corrupt"));
+        }
+    }
+    let remaining = unknown_in_flight(s);
+    if remaining == 0 && runner_healthy {
+        let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
+        apply_guard(s, g);
+        Ok(g.fence == Fence::Open)
+    } else {
+        Ok(false)
+    }
+}
+
 /// The compactable prefix is what the core may evict: only *leading* applied
-/// records are ever dropped, so core's `applied_count` is that prefix length.
+/// records that are not pinned by `protocol.pending` are ever dropped, so
+/// compaction/eviction projects `applied_count` to that contiguous prefix.
 pub(crate) fn mailbox_of(s: &State) -> MailboxState {
     let leading = s
         .records
@@ -828,6 +901,24 @@ pub(crate) fn mailbox_of(s: &State) -> MailboxState {
         sequence: s.sequence,
         record_count: u32::try_from(s.records.len()).unwrap_or(u32::MAX),
         applied_count: u32::try_from(leading).unwrap_or(u32::MAX),
+        max_records: u32::try_from(MAX_RECORDS).unwrap_or(32),
+        notification_active: s.notification.is_some(),
+    }
+}
+
+/// Total applied-record projection for `core::mark_applied`, which commutes
+/// faithfully with out-of-order record reconciliation (e.g. `[Unknown, Applied]`
+/// -> `[Applied, Applied]` increments total applied count by exactly `1`).
+pub(crate) fn mailbox_applied_total_of(s: &State) -> MailboxState {
+    let applied = s
+        .records
+        .iter()
+        .filter(|r| r.state == WireRecordState::Applied)
+        .count();
+    MailboxState {
+        sequence: s.sequence,
+        record_count: u32::try_from(s.records.len()).unwrap_or(u32::MAX),
+        applied_count: u32::try_from(applied).unwrap_or(u32::MAX),
         max_records: u32::try_from(MAX_RECORDS).unwrap_or(32),
         notification_active: s.notification.is_some(),
     }
@@ -918,10 +1009,18 @@ fn retain_without_claimed_submit(s: &mut State, token: u64, claimed_revs: &[(Str
 }
 
 fn prune_stale_pending_submits(s: &mut State) {
-    if let Some(legacy) = s.pending_pty_submit.take()
-        && !s.pending_pty_submits.iter().any(|p| p.token == legacy.token && p.items == legacy.items)
-    {
-        s.pending_pty_submits.push(legacy);
+    let markers = std::mem::take(&mut s.pending_pty_submits);
+    for marker in markers.into_iter().chain(s.pending_pty_submit.take()) {
+        if let Some(previous) = s.pending_pty_submits.iter_mut()
+            .find(|p| p.token == marker.token && p.items == marker.items)
+        {
+            // An Enter may have been sent. Never downgrade this to paste-only.
+            if marker.phase.is_submit_uncertain() && previous.phase.is_pasted() {
+                previous.phase = marker.phase;
+            }
+        } else {
+            s.pending_pty_submits.push(marker);
+        }
     }
     let live = s.pending_interactive.as_slice();
     s.pending_pty_submits.retain(|sub| {
@@ -931,13 +1030,36 @@ fn prune_stale_pending_submits(s: &mut State) {
     });
 }
 
-fn starvation_notice_id(execution: &str, episode_id: u64) -> String {
+fn starvation_key_discriminator(key: &str, episode_id: u64) -> &str {
+    if episode_id != u64::MAX {
+        return "";
+    }
+    key.rsplit(":ep")
+        .next()
+        .and_then(|s| s.split_once('-'))
+        .map_or(key, |(_, disc)| disc)
+}
+
+fn starvation_notice_id(execution: &str, episode_id: u64, discriminator: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(execution.as_bytes());
     hasher.update(b"\0");
     hasher.update(episode_id.to_le_bytes());
+    if !discriminator.is_empty() {
+        hasher.update(b"\0");
+        hasher.update(discriminator.as_bytes());
+    }
     let digest = hasher.finalize();
-    format!("qstarv-{}-ep{episode_id}", hex::encode(&digest[..8]))
+    if discriminator.is_empty() {
+        format!("qstarv-{}-ep{episode_id}", hex::encode(&digest[..8]))
+    } else {
+        format!("qstarv-{}-sat", hex::encode(&digest[..12]))
+    }
+}
+
+enum HookAttemptError {
+    Cancelled,
+    Failed(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -975,8 +1097,8 @@ fn hook_state(h: &WakeHook) -> WakeHookState {
         event_mask: event_mask(&h.events).unwrap_or(0),
         once: h.once,
         fired_count: util::clamp_u32(h.fired_count),
-        last_trigger_key: util::trigger_fingerprint(&h.last_trigger_key),
-        has_fired: !h.last_trigger_key.is_empty(),
+        last_trigger_key: (!h.last_trigger_key.is_empty())
+            .then(|| util::trigger_fingerprint(&h.last_trigger_key)),
     }
 }
 
@@ -1026,7 +1148,7 @@ fn flatten(prompt: &str) -> String {
 /// Pre-encoded Tier-1 `wait`/`drain` offer whose NDJSON wire frame is already
 /// verified `<= MAX_FRAME_BYTES`, bound to its unified claim owner `token`.
 pub(crate) struct WaitOffer {
-    pub token: u64,
+    pub token: DeliveryClaimToken,
     pub delivery: WaitDelivery,
     pub frame: Vec<u8>,
 }
@@ -1036,6 +1158,7 @@ pub(crate) struct WaitOffer {
 pub(crate) enum WaitClaim {
     Offer(WaitOffer),
     CoalescingUntil(Instant),
+    Exhausted,
     None,
 }
 
@@ -1070,12 +1193,17 @@ pub(crate) fn compact_wait_offer_state(s: &State, waiters: usize, background: i6
     }
 }
 
+struct EncodedOffer {
+    delivery: WaitDelivery,
+    frame: Vec<u8>,
+}
+
 fn try_encode_wait_offer(
     state: &State,
     delivery_id: &str,
     items: &[InteractiveQueueItem],
     include_combined: bool,
-) -> Option<WaitOffer> {
+) -> Option<EncodedOffer> {
     let delivery = WaitDelivery {
         delivery_id: delivery_id.to_owned(),
         combined: if include_combined {
@@ -1092,14 +1220,13 @@ fn try_encode_wait_offer(
         ..Response::default()
     };
     let frame = ipc::encode(&resp).ok()?;
-    Some(WaitOffer {
-        token: 0,
+    Some(EncodedOffer {
         delivery,
         frame,
     })
 }
 
-/// Builds a `WaitOffer` guaranteed to fit within `MAX_FRAME_BYTES` by selecting
+/// Builds an `EncodedOffer` guaranteed to fit within `MAX_FRAME_BYTES` by selecting
 /// the longest eligible prefix `eligible[..k]` (`k >= 1`) that encodes within
 /// the frame budget.
 ///
@@ -1111,11 +1238,11 @@ fn try_encode_wait_offer(
 ///    both `items[0].prompt` and `combined`, elide wire `combined` (`""`) so
 ///    the item still fits cleanly; `client::wait` reconstructs `combined`
 ///    locally via `coalesce_items`.
-pub(crate) fn build_bounded_wait_offer(
+fn build_bounded_wait_offer(
     state: State,
     delivery_id: String,
     eligible: &[InteractiveQueueItem],
-) -> Option<WaitOffer> {
+) -> Option<EncodedOffer> {
     if eligible.is_empty() {
         return None;
     }
@@ -1124,7 +1251,7 @@ pub(crate) fn build_bounded_wait_offer(
     }
     let mut lo = 1usize;
     let mut hi = eligible.len().saturating_sub(1);
-    let mut best: Option<WaitOffer> = None;
+    let mut best: Option<EncodedOffer> = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         if let Some(offer) = try_encode_wait_offer(&state, &delivery_id, &eligible[..mid], true) {
@@ -1596,10 +1723,11 @@ impl Host {
             state.interactive_detach_key = cfg.detach_key.clone();
             state.interactive_delivery = Some(cfg.interactive_delivery);
             if cfg.interactive_backend == WireInteractiveBackend::Tmux {
-                state.tmux_session = cfg
-                    .tmux_session
-                    .clone()
-                    .unwrap_or_else(|| format!("sanctuary-{}", cfg.execution));
+                if let Some(explicit) = &cfg.tmux_session {
+                    state.tmux_session = explicit.clone();
+                } else if state.tmux_session.is_empty() {
+                    state.tmux_session = format!("sanctuary-{}", cfg.execution);
+                }
             }
         } else {
             state.interactive_backend = None;
@@ -1639,8 +1767,8 @@ impl Host {
         }
         let resolved_unstuck =
             unstuck::resolve_for_home(cfg.unstuck_config.as_deref(), &cfg.home_dir);
-        let unstuck = Engine::new(resolved_unstuck.as_deref());
-        let input_guard = unstuck::InputGuardEngine::new(resolved_unstuck.as_deref());
+        let unstuck = Engine::try_new(resolved_unstuck.as_deref())?;
+        let input_guard = unstuck::InputGuardEngine::try_new(resolved_unstuck.as_deref())?;
         let (shutdown_tx, _) = watch::channel(false);
         let (interactive_gen_tx, _) = watch::channel(0u64);
         let mut init_inner = Inner {
@@ -1648,7 +1776,7 @@ impl Host {
             osc_commit_tokens: OSC_COMMIT_BURST,
             ..Inner::default()
         };
-        init_inner.seed_pending_tracking(Instant::now(), util::now_ms());
+        init_inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
         Ok(Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
             store: Mutex::new(Some(store)),
@@ -2205,13 +2333,26 @@ impl Host {
         match result {
             Ok(()) => {
                 self.commit(|_, s| {
-                    let next = core::mark_applied(mailbox_of(s)).map_err(core_err)?;
+                    let next = core::mark_applied(mailbox_applied_total_of(s)).map_err(core_err)?;
                     let records = s.records.make_mut();
                     let Some(rec) = records.iter_mut().find(|r| r.notice.id == id) else {
                         return Err(coded("state_update_unknown"));
                     };
+                    if rec.state == WireRecordState::Applied {
+                        return Err(coded("state_corrupt"));
+                    }
                     rec.state = WireRecordState::Applied;
                     s.sequence = next.sequence;
+                    let total_applied = u32::try_from(
+                        s.records
+                            .iter()
+                            .filter(|r| r.state == WireRecordState::Applied)
+                            .count(),
+                    )
+                    .unwrap_or(u32::MAX);
+                    if total_applied != next.applied_count {
+                        return Err(coded("state_corrupt"));
+                    }
                     Ok(())
                 })?;
                 self.lock().idle_since = Some(Instant::now());
@@ -2347,40 +2488,7 @@ impl Host {
             return false;
         }
         let reopened = self
-            .commit(|_, s| {
-                if s.frozen
-                    || s.stop_requested
-                    || s.security_stopped
-                    || s.fence != Some(WireFence::Unknown)
-                {
-                    return Ok(false);
-                }
-                let indices: Vec<usize> = s
-                    .records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        r.state == WireRecordState::Unknown && matched_ids.contains(&r.notice.id)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if indices.is_empty() {
-                    return Ok(false);
-                }
-                for idx in indices {
-                    let next = core::mark_applied(mailbox_of(s)).map_err(core_err)?;
-                    s.records.make_mut()[idx].state = WireRecordState::Applied;
-                    s.sequence = next.sequence;
-                }
-                let remaining = unknown_in_flight(s);
-                if remaining == 0 && runner_healthy {
-                    let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
-                    apply_guard(s, g);
-                    Ok(g.fence == Fence::Open)
-                } else {
-                    Ok(false)
-                }
-            })
+            .commit(|_, s| apply_reconciled_records(s, &matched_ids, runner_healthy))
             .unwrap_or(false);
         if reopened {
             self.lock().idle_since = Some(Instant::now());
@@ -2630,7 +2738,7 @@ impl Host {
         urgent: bool,
         interrupt: bool,
         reserve_preempt: bool,
-    ) -> Result<Option<(u64, Interactive, Option<u64>)>, TransportError> {
+    ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err(coded("empty_prompt"));
@@ -2651,7 +2759,7 @@ impl Host {
             rev: 0,
         };
         let mut revoked_claim = false;
-        let mut preempt_reservation: Option<(u64, Interactive, Option<u64>)> = None;
+        let mut preempt_reservation: Option<(DeliveryClaimToken, Interactive, Option<u64>)> = None;
         self.commit_admission_then(
             |inner, s| {
                 let is_reminder = source.starts_with("reminder:");
@@ -2702,11 +2810,7 @@ impl Host {
                 let final_rev = if exact_noop && item.rev > 0 {
                     item.rev
                 } else {
-                    let next = s
-                        .item_rev_seq
-                        .max(inner.item_rev_next)
-                        .wrapping_add(1)
-                        .max(1);
+                    let next = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
                     s.item_rev_seq = next;
                     item.rev = next;
                     next
@@ -2789,14 +2893,14 @@ impl Host {
                     && inner.waiters.is_empty()
                     && inner.active_claim.is_none()
                     && self.pty_delivery_allowed(inner, now_mono)
+                    && let Some(token) = inner.next_claim_token()
                 {
-                    let token = inner.next_claim_token();
                     let expected_epoch = match &interactive {
                         Interactive::Native(s) => Some(s.current_input_epoch()),
                         Interactive::Tmux(_) => None,
                     };
                     inner.active_claim = Some(ActiveDeliveryClaim {
-                        token,
+                        token: token.0,
                         kind: ClaimKind::Preempt,
                         items: vec![(final_id.clone(), final_rev)],
                         workload_epoch: inner.workload_epoch,
@@ -2854,11 +2958,7 @@ impl Host {
                 let q = s.pending_interactive.make_mut();
                 q.retain(|e| e.source != source);
                 let binding = if !q.iter().any(|e| e.prompt == item.prompt) {
-                    let rev = s
-                        .item_rev_seq
-                        .max(inner.item_rev_next)
-                        .wrapping_add(1)
-                        .max(1);
+                    let rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
                     s.item_rev_seq = rev;
                     let mut item = item.clone();
                     item.rev = rev;
@@ -3071,10 +3171,12 @@ impl Host {
         let delivery_id = format!("wd-{}-{}", util::now_nanos(), next_seq);
         let offer_state =
             compact_wait_offer_state(&inner.state, inner.waiters.len(), inner.background);
-        let Some(mut offer) = build_bounded_wait_offer(offer_state, delivery_id, &items) else {
+        let Some(offer) = build_bounded_wait_offer(offer_state, delivery_id, &items) else {
             return WaitClaim::None;
         };
-        let token = inner.next_claim_token();
+        let Some(token) = inner.next_claim_token() else {
+            return WaitClaim::Exhausted;
+        };
         let claimed_revs: Vec<(String, u64)> = offer
             .delivery
             .items
@@ -3082,7 +3184,7 @@ impl Host {
             .map(|i| (i.id.clone(), inner.item_revs.get(&i.id).copied().unwrap_or(0)))
             .collect();
         inner.active_claim = Some(ActiveDeliveryClaim {
-            token,
+            token: token.0,
             kind,
             items: claimed_revs,
             workload_epoch: inner.workload_epoch,
@@ -3091,18 +3193,22 @@ impl Host {
             revoked: false,
         });
         inner.wait_seq = next_seq;
-        offer.token = token;
-        WaitClaim::Offer(offer)
+        WaitClaim::Offer(WaitOffer {
+            token,
+            delivery: offer.delivery,
+            frame: offer.frame,
+        })
     }
 
     pub(crate) fn claim_for_wait_with_burst(&self, bypass_burst: bool) -> WaitClaim {
         self.claim_for_wait_ex(ClaimKind::Wait, bypass_burst)
     }
 
-    pub(crate) fn claim_for_drain(&self) -> Option<WaitOffer> {
+    pub(crate) fn claim_for_drain(&self) -> Result<Option<WaitOffer>, &'static str> {
         match self.claim_for_wait_ex(ClaimKind::Drain, true) {
-            WaitClaim::Offer(offer) => Some(offer),
-            WaitClaim::CoalescingUntil(_) | WaitClaim::None => None,
+            WaitClaim::Offer(offer) => Ok(Some(offer)),
+            WaitClaim::Exhausted => Err("sequence_exhausted"),
+            WaitClaim::CoalescingUntil(_) | WaitClaim::None => Ok(None),
         }
     }
 
@@ -3110,26 +3216,24 @@ impl Host {
     pub(crate) fn claim_for_wait(&self) -> Option<WaitOffer> {
         match self.claim_for_wait_ex(ClaimKind::Wait, true) {
             WaitClaim::Offer(offer) => Some(offer),
-            WaitClaim::CoalescingUntil(_) | WaitClaim::None => None,
+            WaitClaim::CoalescingUntil(_) | WaitClaim::Exhausted | WaitClaim::None => None,
         }
     }
 
     pub(crate) fn ack_wait(
         &self,
-        token: u64,
+        DeliveryClaimToken(token): DeliveryClaimToken,
         items: &[InteractiveQueueItem],
     ) -> Result<(), TransportError> {
-        let acked_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
         let result = self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
                 let claimed: HashMap<String, u64> = match inner.active_claim.as_ref() {
-                    Some(claim) if claim.token == token => claim
-                        .items
-                        .iter()
-                        .filter(|(id, _)| acked_ids.contains(id.as_str()))
-                        .cloned()
-                        .collect(),
+                    Some(claim) if claim.token == token
+                        && claim.items.iter().map(|(id, _)| id).eq(items.iter().map(|i| &i.id)) =>
+                    {
+                        claim.items.iter().cloned().collect()
+                    }
                     _ => return Err(coded("claim_not_owned")),
                 };
                 s.pending_interactive.make_mut().retain(|i| {
@@ -3168,7 +3272,7 @@ impl Host {
         result
     }
 
-    pub(crate) fn release_claim(&self, token: u64) {
+    pub(crate) fn release_claim(&self, DeliveryClaimToken(token): DeliveryClaimToken) {
         {
             let mut inner = self.lock();
             if inner
@@ -3255,8 +3359,13 @@ impl Host {
             wait_subscribers: util::clamp_u32(
                 i64::try_from(inner.waiters.len()).unwrap_or(i64::MAX),
             ),
-            auto_delivery: self.effective_interactive_delivery(&inner.state)
-                == WireInteractiveDelivery::Auto,
+            delivery_policy: if self.effective_interactive_delivery(&inner.state)
+                == WireInteractiveDelivery::Auto
+            {
+                DeliveryPolicy::Auto
+            } else {
+                DeliveryPolicy::WaitOnly
+            },
             attach_input_cooling_down: attach_input_cooling_down(
                 inner.last_attach_input_at,
                 self.cfg.attach_input_cooldown,
@@ -3422,7 +3531,7 @@ impl Host {
         // from the batch (NEVER joined with `" | "` or settled) and preserved
         // verbatim in the queue for explicit Tier-1 delivery.
         struct Phase1Claimed {
-            token: u64,
+            token: DeliveryClaimToken,
             claimed_items: Vec<InteractiveQueueItem>,
             claimed_revs: Vec<(String, u64)>,
             combined: String,
@@ -3489,7 +3598,8 @@ impl Host {
                 if deliverable_items.is_empty() {
                     return Ok(Phase1Outcome::AllEmpty(empty_sanitized_ids));
                 }
-                let token = inner.claim_token_next.wrapping_add(1).max(1);
+                let token = inner.claim_token_next.checked_add(1)
+                    .ok_or_else(|| coded("sequence_exhausted"))?;
                 let claimed_revs: Vec<(String, u64)> = deliverable_items
                     .iter()
                     .map(|i| {
@@ -3509,7 +3619,7 @@ impl Host {
                         })
                         .collect(),
                     created_at: util::now_rfc3339(),
-                    phase: "pasted".to_owned(),
+                    phase: PendingSubmitPhase::Pasted,
                 };
                 prune_stale_pending_submits(s);
                 s.pending_pty_submits.push(pending_submit);
@@ -3518,7 +3628,7 @@ impl Host {
                 let program_status_seq = inner.program_status_seq;
                 let paste_epoch = Some(session.current_input_epoch());
                 Ok(Phase1Outcome::Claimed(Box::new(Phase1Claimed {
-                    token,
+                    token: DeliveryClaimToken(token),
                     claimed_items: deliverable_items,
                     claimed_revs,
                     combined: sanitized_parts.join(" | "),
@@ -3538,12 +3648,12 @@ impl Host {
                     inner.last_delivery_error = Some("empty_sanitized_payload".to_owned());
                 }
                 Phase1Outcome::Claimed(c) => {
-                    inner.claim_token_next = inner.claim_token_next.max(c.token);
+                    inner.claim_token_next = inner.claim_token_next.max(c.token.0);
                     for id in &c.empty_sanitized_ids {
                         inner.uncertain_items.insert(id.clone());
                     }
                     inner.active_claim = Some(ActiveDeliveryClaim {
-                        token: c.token,
+                        token: c.token.0,
                         kind: ClaimKind::Pty,
                         items: c.claimed_revs.clone(),
                         workload_epoch: c.workload_epoch,
@@ -3584,7 +3694,7 @@ impl Host {
         };
 
         let Phase1Claimed {
-            token,
+            token: owner,
             claimed_items,
             claimed_revs,
             combined,
@@ -3594,7 +3704,8 @@ impl Host {
             program_status_seq,
             paste_epoch,
         } = claimed;
-        let mut claim_guard = LocalClaimGuard::new(self, token);
+        let token = owner.0;
+        let mut claim_guard = LocalClaimGuard::new(self, owner);
 
         let write_timeout = if self.cfg.io_timeout.is_zero() {
             Duration::from_secs(5)
@@ -3722,7 +3833,7 @@ impl Host {
                 inner.last_delivery_error = Some("submit_aborted_before_enter".to_owned());
                 return Ok(None);
             };
-            marker.phase = "submit".to_owned();
+            marker.phase = PendingSubmitPhase::Submit;
             Ok(Some(Some(session.current_input_epoch())))
         });
         let enter_epoch = match commit_res {
@@ -3770,13 +3881,13 @@ impl Host {
                 let downgraded = self.commit(|inner, s| {
                     for sub in &mut s.pending_pty_submits {
                         if pending_submit_matches_claimed(sub, token, &claimed_revs) {
-                            sub.phase = "pasted".to_owned();
+                            sub.phase = PendingSubmitPhase::Pasted;
                         }
                     }
                     if let Some(legacy) = s.pending_pty_submit.as_mut()
                         && pending_submit_matches_claimed(legacy, token, &claimed_revs)
                     {
-                        legacy.phase = "pasted".to_owned();
+                        legacy.phase = PendingSubmitPhase::Pasted;
                     }
                     for (id, _) in &claimed_revs {
                         inner.uncertain_items.insert(id.clone());
@@ -4201,26 +4312,26 @@ impl Host {
         Ok(result)
     }
 
-    fn goal_auth(&self, token: &str) -> Result<bool, TransportError> {
+    fn goal_auth(&self, token: &str) -> Result<GoalAuthority, TransportError> {
         let is_self = self.verify_self(token);
         let s = self.snapshot();
         let f = features(&s);
         if is_self && f.agent_self_goals {
-            return Ok(true);
+            return Ok(GoalAuthority::SelfToken);
         }
         self.check_external(&s, f.external_goals)?;
-        Ok(false)
+        Ok(GoalAuthority::External)
     }
 
     pub(crate) fn op_goal_set(&self, req: &Request) -> Result<(), TransportError> {
-        let is_self = self.goal_auth(&req.self_token)?;
+        let authority = self.goal_auth(&req.self_token)?;
         let Some(goal) = req.goal.as_ref() else {
             return Err(coded("invalid_goal_objective"));
         };
         if !features(&self.snapshot()).goal_chain {
             return Err(coded("goal_chain_disabled"));
         }
-        let status = build_goal(goal, is_self)?;
+        let status = build_goal(goal, authority)?;
         self.commit_admission_then(
             |_, s| {
                 s.goal = Some(status);
@@ -4325,6 +4436,12 @@ impl Host {
         {
             return Ok(());
         }
+        // Preflight the newly selected target before stopping the running
+        // workload or committing mode/epoch changes so invalid endpoints fail
+        // closed with the original workload intact.
+        if mode == WireMode::Headless {
+            sanctuary_store::SocketPath::parse(&self.cfg.runner_socket)?;
+        }
         // Tear down the old workload.
         if let Some(Interactive::Native(session)) = self.interactive() {
             session.stop(Duration::from_secs(2)).await?;
@@ -4410,8 +4527,12 @@ impl Host {
         {
             return Err(coded("invalid_wake_hook"));
         }
+        if !hook.target_execution.is_empty() {
+            sanctuary_wire::ExecutionId::parse(&hook.target_execution)
+                .map_err(|_| coded("invalid_wake_hook"))?;
+        }
         if !hook.target_socket.is_empty() {
-            sanctuary_store::validate_socket_path(std::path::Path::new(&hook.target_socket))
+            sanctuary_store::SocketPath::parse(std::path::Path::new(&hook.target_socket))
                 .map_err(|_| coded("invalid_wake_hook"))?;
         }
         hook.fired_count = 0;
@@ -4696,6 +4817,15 @@ impl Host {
         spawned
     }
 
+    fn starvation_episode_active(&self, key: &str) -> bool {
+        let inner = self.lock();
+        inner
+            .state
+            .starvation
+            .as_ref()
+            .is_some_and(|st| st.escalation_key == key)
+    }
+
     async fn deliver_hook(
         self: Arc<Self>,
         hook: WakeHook,
@@ -4705,40 +4835,57 @@ impl Host {
         detail: &str,
     ) {
         let execution = self.cfg.execution.clone();
+        let is_starvation = key.starts_with("queue_starvation:");
         let mut persist_err: Option<String> = None;
-        let message = if key.starts_with("queue_starvation:") {
+        let (message, starvation_notice_id) = if is_starvation {
             // Persist the final rendered starvation outbound message per hook
-            // destination BEFORE the first delivery attempt and reuse it
-            // verbatim on every retry (even across template edits or restarts)
-            // so retries never trigger `request_conflict`.
+            // destination and capture the canonical episode notice ID BEFORE
+            // the first delivery attempt, reusing BOTH verbatim across every
+            // retry so retries never synthesize a mismatched ID or trigger
+            // `request_conflict`. If the starvation finding was already cleared
+            // or superseded before this task started, cancel delivery cleanly.
             let fallback = render_hook_message(&hook, event, &execution, detail);
             match self.commit(|_, s| {
-                if let Some(st) = s.starvation.as_mut()
-                    && st.escalation_key == key
-                {
-                    if let Some(existing) = st.escalation_rendered.get(&hook.id)
-                        && !existing.is_empty()
-                    {
-                        return Ok(existing.clone());
-                    }
-                    st.escalation_rendered
-                        .insert(hook.id.clone(), fallback.clone());
+                let Some(st) = s.starvation.as_mut().filter(|st| st.escalation_key == key) else {
+                    return Ok(None);
+                };
+                if st.escalation_notice_id.is_empty() {
+                    let disc = starvation_key_discriminator(key, st.episode_id);
+                    st.escalation_notice_id =
+                        starvation_notice_id(&execution, st.episode_id, disc);
                 }
-                Ok(fallback.clone())
+                let notice_id = st.escalation_notice_id.clone();
+                if let Some(existing) = st.escalation_rendered.get(&hook.id)
+                    && !existing.is_empty()
+                {
+                    return Ok(Some((existing.clone(), notice_id)));
+                }
+                st.escalation_rendered
+                    .insert(hook.id.clone(), fallback.clone());
+                Ok(Some((fallback.clone(), notice_id)))
             }) {
-                Ok(msg) => msg,
+                Ok(Some((msg, nid))) => (msg, Some(nid)),
+                Ok(None) => {
+                    let mut inner = self.lock();
+                    inner.hooks_inflight.remove(&hook.id);
+                    if inner.starvation_escalation_inflight.as_deref() == Some(key) {
+                        inner.starvation_escalation_inflight = None;
+                    }
+                    return;
+                }
                 Err(err) => {
                     persist_err = Some(err.code().to_owned());
-                    fallback
+                    (fallback, None)
                 }
             }
         } else {
-            render_hook_message(&hook, event, &execution, detail)
+            (render_hook_message(&hook, event, &execution, detail), None)
         };
         let mut attempts = 0usize;
         let mut last_error = String::new();
         let mut shutdown = self.shutdown_rx();
         let mut delivered = false;
+        let mut cancelled = false;
         if let Some(err) = persist_err {
             last_error = err;
         } else if let Err(err) = self.check_input_guard(&format!("wake_hook:{}", hook.id), &message) {
@@ -4751,17 +4898,32 @@ impl Host {
                         () = util::until_true(&mut shutdown) => break,
                     }
                 }
+                if is_starvation && !self.starvation_episode_active(key) {
+                    cancelled = true;
+                    break;
+                }
                 if self.lock().state.frozen {
                     last_error = "session_frozen".to_owned();
                     break;
                 }
                 attempts += 1;
-                match self.try_deliver_hook(&hook, event, key, &message).await {
+                match self
+                    .try_deliver_hook(&hook, event, key, starvation_notice_id.as_deref(), &message)
+                    .await
+                {
                     Ok(()) => {
                         delivered = true;
                         break;
                     }
-                    Err(code) => {
+                    Err(HookAttemptError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(HookAttemptError::Failed(code)) => {
+                        if is_starvation && !self.starvation_episode_active(key) {
+                            cancelled = true;
+                            break;
+                        }
                         let transient = HOOK_TRANSIENT.iter().any(|t| code.starts_with(t))
                             || code.contains("EOF");
                         last_error = code;
@@ -4771,6 +4933,14 @@ impl Host {
                     }
                 }
             }
+        }
+        if cancelled {
+            let mut inner = self.lock();
+            inner.hooks_inflight.remove(&hook.id);
+            if inner.starvation_escalation_inflight.as_deref() == Some(key) {
+                inner.starvation_escalation_inflight = None;
+            }
+            return;
         }
         let outcome = if delivered {
             DeliveryOutcome::Delivered
@@ -4804,7 +4974,7 @@ impl Host {
             }
             // Commit starvation delivery receipt atomically in the exact same
             // transaction as one-shot hook removal or steady-state hook update.
-            if key.starts_with("queue_starvation:")
+            if is_starvation
                 && let Some(st) = s.starvation.as_mut()
                 && st.escalation_key == key
             {
@@ -4816,14 +4986,16 @@ impl Host {
                     st.escalation_status = "failed".to_owned();
                     st.last_escalation_error = format!("{last_error} after {attempts} attempts");
                 }
-                inner.starvation_escalation_inflight = None;
+                if inner.starvation_escalation_inflight.as_deref() == Some(key) {
+                    inner.starvation_escalation_inflight = None;
+                }
             }
             Ok(())
         });
         {
             let mut inner = self.lock();
             inner.hooks_inflight.remove(&hook.id);
-            if key.starts_with("queue_starvation:") {
+            if is_starvation && inner.starvation_escalation_inflight.as_deref() == Some(key) {
                 inner.starvation_escalation_inflight = None;
             }
         }
@@ -4834,50 +5006,43 @@ impl Host {
         hook: &WakeHook,
         event: &str,
         key: &str,
+        starvation_notice_id: Option<&str>,
         message: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), HookAttemptError> {
+        let is_starvation = key.starts_with("queue_starvation:");
         if !hook.target_execution.is_empty() || !hook.target_socket.is_empty() {
             let socket = if hook.target_socket.is_empty() {
                 sanctuary_store::resolve_existing_host_socket(
                     Some(&self.cfg.home_dir),
                     &hook.target_execution,
                 )
-                .map_err(|e| e.as_code().to_owned())?
+                .map_err(|e| HookAttemptError::Failed(e.as_code().to_owned()))?
             } else {
                 PathBuf::from(&hook.target_socket)
             };
             let client = ControlClient::unix(socket, Duration::from_secs(3));
-            let status = client
+            let status_res = client
                 .request(&Request {
                     op: "status".to_owned(),
                     ..Request::default()
                 })
-                .await
-                .map_err(|e| io_code(&e))?;
-            if status.code != "ok" {
-                return Err(status.code);
+                .await;
+            // Revalidate matching starvation episode immediately after awaiting
+            // `status`, before handling either success or failure, so a cleared
+            // episode never records a stale `last_delivery_error` or sends an
+            // obsolete enqueue.
+            if is_starvation && !self.starvation_episode_active(key) {
+                return Err(HookAttemptError::Cancelled);
             }
-            let id = if key.starts_with("queue_starvation:") {
-                // Bounded (`<= 46 B <= 128 B`) per-episode idempotency key
-                // persisted on `s.starvation` so retries across restarts or
-                // lost replies never exceed MAX_NOTICE_ID_BYTES or conflict.
-                let persisted = {
-                    let inner = self.lock();
-                    inner
-                        .state
-                        .starvation
-                        .as_ref()
-                        .filter(|st| st.escalation_key == key && !st.escalation_notice_id.is_empty())
-                        .map(|st| st.escalation_notice_id.clone())
-                };
-                persisted.unwrap_or_else(|| {
-                    let ep = key
-                        .rsplit(":ep")
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    starvation_notice_id(&self.cfg.execution, ep)
-                })
+            let status = status_res.map_err(|e| HookAttemptError::Failed(io_code(&e)))?;
+            if status.code != "ok" {
+                return Err(HookAttemptError::Failed(status.code));
+            }
+            let id = if is_starvation {
+                starvation_notice_id
+                    .filter(|s| !s.is_empty())
+                    .ok_or(HookAttemptError::Cancelled)?
+                    .to_owned()
             } else {
                 format!(
                     "wake-{}-{}-{}",
@@ -4898,8 +5063,18 @@ impl Host {
                 },
                 ..Request::default()
             };
-            let resp = client.request(&req).await.map_err(|e| io_code(&e))?;
-            return if resp.code == "ok" { Ok(()) } else { Err(resp.code) };
+            let resp = client
+                .request(&req)
+                .await
+                .map_err(|e| HookAttemptError::Failed(io_code(&e)))?;
+            return if resp.code == "ok" {
+                Ok(())
+            } else {
+                Err(HookAttemptError::Failed(resp.code))
+            };
+        }
+        if is_starvation && !self.starvation_episode_active(key) {
+            return Err(HookAttemptError::Cancelled);
         }
         if !hook.command.is_empty() {
             let mut command = tokio::process::Command::new("/bin/sh");
@@ -4913,9 +5088,12 @@ impl Host {
                 .kill_on_drop(true);
             return match tokio::time::timeout(Duration::from_secs(5), command.status()).await {
                 Ok(Ok(st)) if st.success() => Ok(()),
-                Ok(Ok(st)) => Err(format!("command_failed:{}", st.code().unwrap_or(-1))),
-                Ok(Err(e)) => Err(format!("command_failed:{e}")),
-                Err(_) => Err("command_timeout".to_owned()),
+                Ok(Ok(st)) => Err(HookAttemptError::Failed(format!(
+                    "command_failed:{}",
+                    st.code().unwrap_or(-1)
+                ))),
+                Ok(Err(e)) => Err(HookAttemptError::Failed(format!("command_failed:{e}"))),
+                Err(_) => Err(HookAttemptError::Failed("command_timeout".to_owned())),
             };
         }
         if !hook.tmux_session.is_empty() {
@@ -4932,9 +5110,9 @@ impl Host {
             return tmux
                 .paste(&buf_id, message)
                 .await
-                .map_err(|e| e.code().to_owned());
+                .map_err(|e| HookAttemptError::Failed(e.code().to_owned()));
         }
-        Err("invalid_wake_hook".to_owned())
+        Err(HookAttemptError::Failed("invalid_wake_hook".to_owned()))
     }
 
     fn fire_reminder(&self, r: &Reminder) {
@@ -5365,22 +5543,31 @@ impl Host {
                 }
             });
             let cur_escalated = effectively_delivered
-                || s.starvation
-                    .as_ref()
-                    .is_some_and(|f| inner.starvation_escalation_inflight == Some(f.episode_id));
-            let ep_state = StarvationEpisodeState {
-                active: s.starvation.is_some(),
-                episode_id: s
-                    .starvation
-                    .as_ref()
-                    .map_or(s.starvation_episode_seq, |f| f.episode_id),
-                escalated: cur_escalated,
+                || s.starvation.as_ref().is_some_and(|f| {
+                    inner.starvation_escalation_inflight.as_deref()
+                        == Some(f.escalation_key.as_str())
+                });
+            let ep_state = match s.starvation.as_ref() {
+                None => StarvationEpisode::Inactive {
+                    last_episode_id: s.starvation_episode_seq,
+                },
+                Some(f) if cur_escalated => StarvationEpisode::ActiveEscalated {
+                    episode_id: f.episode_id,
+                },
+                Some(f) => StarvationEpisode::ActiveUnescalated {
+                    episode_id: f.episode_id,
+                },
             };
             let outcome = core::step_starvation_episode(ep_state, health);
+            let next_episode_id = match outcome.state {
+                StarvationEpisode::Inactive { last_episode_id } => last_episode_id,
+                StarvationEpisode::ActiveUnescalated { episode_id }
+                | StarvationEpisode::ActiveEscalated { episode_id } => episode_id,
+            };
             match outcome.action {
                 StarvationStepAction::None => Ok(None),
                 StarvationStepAction::ClearFinding => {
-                    s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
+                    s.starvation_episode_seq = s.starvation_episode_seq.max(next_episode_id);
                     s.starvation = None;
                     inner.last_starvation_persist = None;
                     inner.starvation_escalation_inflight = None;
@@ -5401,7 +5588,7 @@ impl Host {
                     if !should_refresh {
                         return Ok(None);
                     }
-                    s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
+                    s.starvation_episode_seq = s.starvation_episode_seq.max(next_episode_id);
                     if let Some(cur) = s.starvation.as_mut() {
                         cur.oldest_age_ms = oldest_age_ms.unwrap_or(0);
                         cur.oldest_item_id = oldest_item_id;
@@ -5414,20 +5601,46 @@ impl Host {
                 StarvationStepAction::PersistAndEscalate => {
                     let age = oldest_age_ms.unwrap_or(0);
                     let reason = self.diagnose_blocking_reason(inner, now);
-                    let key = format!(
-                        "queue_starvation:{}:ep{}",
-                        self.cfg.execution, outcome.state.episode_id
-                    );
                     let same_ep = s
                         .starvation
                         .as_ref()
-                        .filter(|cur| cur.episode_id == outcome.state.episode_id);
-                    let notice_id = same_ep
-                        .filter(|cur| !cur.escalation_notice_id.is_empty())
-                        .map_or_else(
-                            || starvation_notice_id(&self.cfg.execution, outcome.state.episode_id),
-                            |cur| cur.escalation_notice_id.clone(),
+                        .filter(|cur| cur.episode_id == next_episode_id);
+                    // Preserve exact episode identity across retries. When the
+                    // numeric counter saturates at `u64::MAX`, allocate a fresh
+                    // per-episode discriminator so distinct recovered episodes
+                    // never collide on WakeHook deduplication or notice IDs.
+                    let (key, notice_id) = if let Some(cur) =
+                        same_ep.filter(|c| !c.escalation_key.is_empty())
+                    {
+                        let nid = if !cur.escalation_notice_id.is_empty() {
+                            cur.escalation_notice_id.clone()
+                        } else {
+                            let disc =
+                                starvation_key_discriminator(&cur.escalation_key, next_episode_id);
+                            starvation_notice_id(&self.cfg.execution, next_episode_id, disc)
+                        };
+                        (cur.escalation_key.clone(), nid)
+                    } else if next_episode_id == u64::MAX {
+                        inner.starvation_sat_nonce = inner.starvation_sat_nonce.wrapping_add(1);
+                        let disc = format!(
+                            "s{}-{}",
+                            util::now_nanos(),
+                            inner.starvation_sat_nonce
                         );
+                        let key = format!(
+                            "queue_starvation:{}:ep{next_episode_id}-{disc}",
+                            self.cfg.execution
+                        );
+                        let nid = starvation_notice_id(&self.cfg.execution, next_episode_id, &disc);
+                        (key, nid)
+                    } else {
+                        let key = format!(
+                            "queue_starvation:{}:ep{next_episode_id}",
+                            self.cfg.execution
+                        );
+                        let nid = starvation_notice_id(&self.cfg.execution, next_episode_id, "");
+                        (key, nid)
+                    };
                     // Persist exact outbound payload on first escalation attempt
                     // and reuse it verbatim on retry so an accepted-but-lost-reply
                     // supervisor never rejects the retry with `request_conflict`.
@@ -5436,8 +5649,7 @@ impl Host {
                         .map_or_else(
                             || {
                                 format!(
-                                    "QUEUE_STARVATION episode={} oldest_age_ms={age} reason={reason}",
-                                    outcome.state.episode_id
+                                    "QUEUE_STARVATION episode={next_episode_id} oldest_age_ms={age} reason={reason}"
                                 )
                             },
                             |cur| cur.escalation_payload.clone(),
@@ -5456,7 +5668,7 @@ impl Host {
                     let first_seen = same_ep
                         .map_or_else(|| now_rfc3339.clone(), |cur| cur.first_seen_at.clone());
                     let finding = QueueStarvationFinding {
-                        episode_id: outcome.state.episode_id,
+                        episode_id: next_episode_id,
                         oldest_age_ms: age,
                         oldest_item_id,
                         blocking_reason: reason.clone(),
@@ -5473,12 +5685,12 @@ impl Host {
                             .map_or_else(BTreeMap::new, |cur| cur.escalation_rendered.clone()),
                         last_escalation_error: escalation_note,
                     };
-                    s.starvation_episode_seq = s.starvation_episode_seq.max(outcome.state.episode_id);
+                    s.starvation_episode_seq = s.starvation_episode_seq.max(next_episode_id);
                     s.starvation = Some(finding);
                     inner.last_starvation_persist = Some(now);
                     if should_dispatch {
-                        inner.starvation_escalation_inflight = Some(outcome.state.episode_id);
-                        Ok(Some((outcome.state.episode_id, age, reason, key, outbound_payload)))
+                        inner.starvation_escalation_inflight = Some(key.clone());
+                        Ok(Some((next_episode_id, age, reason, key, outbound_payload)))
                     } else {
                         Ok(None)
                     }
@@ -5495,7 +5707,7 @@ impl Host {
                 // Every matching hook was already in-flight (or unavailable):
                 // release inflight guard so the next tick retries cleanly.
                 let mut inner = self.lock();
-                if inner.starvation_escalation_inflight == Some(episode_id) {
+                if inner.starvation_escalation_inflight.as_deref() == Some(key.as_str()) {
                     inner.starvation_escalation_inflight = None;
                 }
             }
@@ -6475,7 +6687,7 @@ fn apply_chain(goal: &mut GoalStatus, chain: GoalChainState) {
     }
 }
 
-fn build_goal(ctrl: &GoalControl, self_goal: bool) -> Result<GoalStatus, TransportError> {
+fn build_goal(ctrl: &GoalControl, authority: GoalAuthority) -> Result<GoalStatus, TransportError> {
     let objective = if ctrl.objective.trim().is_empty() {
         ctrl.reference.trim().to_owned()
     } else {
@@ -6530,7 +6742,7 @@ fn build_goal(ctrl: &GoalControl, self_goal: bool) -> Result<GoalStatus, Transpo
             steps: GoSlice::default(),
             grace_ms: i64::try_from(grace).unwrap_or(i64::MAX),
             max_nudges: i64::from(max_nudges),
-            self_goal: self_goal || ctrl.self_goal,
+            self_goal: matches!(authority, GoalAuthority::SelfToken) || ctrl.self_goal,
         },
         steps: GoSlice::from(steps),
         idle_since: GO_ZERO_TIME.to_owned(),
@@ -6708,7 +6920,7 @@ mod tests {
             let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
             let task = tokio::spawn(server::handle(
                 host.clone(),
-                Box::new(peer),
+                ipc::peer_allowed(peer, ipc::ListenAcl::Private)?,
                 permit,
                 Arc::new(server::StreamTracker::default()),
             ));
@@ -7607,6 +7819,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_keeps_strongest_phase_and_never_reuses_exhausted_token() -> TestResult {
+        let submit = PendingPtySubmit {
+            token: u64::MAX,
+            items: vec![PendingPtySubmitItem { id: "a".into(), ..Default::default() }],
+            phase: PendingSubmitPhase::Submit,
+            ..Default::default()
+        };
+        let pasted = PendingPtySubmit { phase: PendingSubmitPhase::Pasted, ..submit.clone() };
+        for (legacy, other) in [(&submit, &pasted), (&pasted, &submit)] {
+            let mut inner = Inner::default();
+            inner.state.pending_interactive = vec![InteractiveQueueItem {
+                id: "a".into(), ..Default::default()
+            }].into();
+            inner.state.pending_pty_submit = Some(legacy.clone());
+            inner.state.pending_pty_submits = vec![pasted.clone(), other.clone()];
+            prune_stale_pending_submits(&mut inner.state);
+            assert_eq!(
+                inner.state.pending_pty_submits.as_slice(),
+                std::slice::from_ref(&submit)
+            );
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
+            assert!(inner.submit_uncertain_items.contains("a"));
+            assert!(inner.next_claim_token().is_none());
+            assert_eq!(inner.claim_token_next, u64::MAX);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bounded_wait_offer_batches_large_queue_and_compacts_state() -> TestResult {
         let mut state = State {
             version: 1,
@@ -8091,7 +8332,7 @@ mod tests {
         {
             let mut inner = host.lock();
             inner.first_pending_origin.clear();
-            inner.seed_pending_tracking(Instant::now(), 0);
+            inner.seed_pending_tracking(Instant::now(), 0)?;
             assert!(
                 inner.first_pending_origin.get(&oldest_id).map_or(0, |v| v.1)
                     >= core::STARVATION_CRITICAL_MS,
@@ -8371,7 +8612,7 @@ mod tests {
                         prompt_digest: item_content_digest(&item_a),
                     }],
                     created_at: util::now_rfc3339(),
-                    phase: "submit".to_owned(),
+                    phase: PendingSubmitPhase::Submit,
                 },
                 PendingPtySubmit {
                     token: 102,
@@ -8382,7 +8623,7 @@ mod tests {
                         prompt_digest: item_content_digest(&item_b),
                     }],
                     created_at: util::now_rfc3339(),
-                    phase: "submit".to_owned(),
+                    phase: PendingSubmitPhase::Submit,
                 },
             ];
         })?;
@@ -8400,7 +8641,7 @@ mod tests {
             let mut inner = host.lock();
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             assert!(inner.uncertain_items.contains(&item_a.id));
             assert!(inner.submit_uncertain_items.contains(&item_a.id));
         }
@@ -8421,7 +8662,7 @@ mod tests {
             let mut inner = host.lock();
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             assert!(
                 !inner.submit_uncertain_items.contains(&item_a.id),
                 "stale revision falsely poisoned newer revision of same ID"
@@ -8475,7 +8716,7 @@ mod tests {
         {
             let mut inner = host.lock();
             inner.first_pending_origin.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             let seeded_ms = inner
                 .first_pending_origin
                 .get(&item_a.id)
@@ -8489,8 +8730,10 @@ mod tests {
         // Bounded `<= 128B` episode notice ID for a 200-char execution name,
         // unique tmux buffer names, and fail-closed non-`%` tmux pane target.
         let long_exec = "x".repeat(200);
-        let nid = starvation_notice_id(&long_exec, 42);
+        let nid = starvation_notice_id(&long_exec, 42, "");
         assert!(nid.len() <= 128, "starvation notice ID exceeded 128B: {nid}");
+        let sat_nid = starvation_notice_id(&long_exec, u64::MAX, "s12345-1");
+        assert!(sat_nid.len() <= 128, "saturated starvation notice ID exceeded 128B: {sat_nid}");
         let b1 = crate::tmux::sanitize_buffer_id("same-hook");
         let b2 = crate::tmux::sanitize_buffer_id("same-hook");
         assert_ne!(b1, b2, "tmux buffer IDs collided for identical hook IDs");
@@ -8654,7 +8897,7 @@ mod tests {
                     prompt_digest: item_content_digest(&item_a),
                 }],
                 created_at: util::now_rfc3339(),
-                phase: "submit".to_owned(),
+                phase: PendingSubmitPhase::Submit,
             }];
         })?;
         {
@@ -8662,7 +8905,7 @@ mod tests {
             inner.claim_token_next = 0;
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             assert!(
                 inner.claim_token_next >= 1,
                 "seed_pending_tracking must advance claim_token_next past persisted token 1"
@@ -8719,7 +8962,7 @@ mod tests {
             let mut inner = host.lock();
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             assert!(inner.uncertain_items.contains(&item_a.id));
             assert!(inner.submit_uncertain_items.contains(&item_a.id));
         }
@@ -8809,14 +9052,14 @@ mod tests {
                     prompt_digest: item_content_digest(&item_c),
                 }],
                 created_at: util::now_rfc3339(),
-                phase: "pasted".to_owned(),
+                phase: PendingSubmitPhase::Pasted,
             }];
         })?;
         {
             let mut inner = host.lock();
             inner.uncertain_items.clear();
             inner.submit_uncertain_items.clear();
-            inner.seed_pending_tracking(Instant::now(), util::now_ms());
+            inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
             assert!(inner.uncertain_items.contains(&item_c.id));
             assert!(
                 !inner.submit_uncertain_items.contains(&item_c.id),
@@ -9084,6 +9327,694 @@ mod tests {
         assert_eq!(final_st.escalation_status, "delivered");
 
         session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_applied_total_commutes_with_out_of_order_reconciliation() -> TestResult {
+        use sanctuary_wire::{ProtocolState, WireAction};
+
+        let mut s = State {
+            sequence: 2,
+            fence: Some(WireFence::Unknown),
+            input_state: Some(WireInputState::Idle),
+            records: vec![
+                Record {
+                    sequence: 1,
+                    state: WireRecordState::Unknown,
+                    notice: Notice {
+                        id: "r1".into(),
+                        prompt: "first".into(),
+                        ..Notice::default()
+                    },
+                    ..Record::default()
+                },
+                Record {
+                    sequence: 2,
+                    state: WireRecordState::Applied,
+                    notice: Notice {
+                        id: "r2".into(),
+                        prompt: "second".into(),
+                        ..Notice::default()
+                    },
+                    ..Record::default()
+                },
+            ]
+            .into(),
+            protocol: Some(ProtocolState {
+                wire_sequence: 1,
+                pending: vec![WireAction {
+                    sequence: 1,
+                    key: "k1".into(),
+                    input_id: "r1".into(),
+                    ..WireAction::default()
+                }]
+                .into(),
+                ..ProtocolState::default()
+            }),
+            ..State::default()
+        };
+        // Evictable prefix is 0 (index 0 is Unknown AND pinned), while total
+        // applied count is 1 (index 1 is Applied).
+        assert_eq!(mailbox_of(&s).applied_count, 0);
+        assert_eq!(mailbox_applied_total_of(&s).applied_count, 1);
+
+        // Exercise the real production reconciliation mutation on `[Unknown, Applied]`
+        // with `protocol.pending` pinning `r1`: total applied advances 1 -> 2,
+        // fence reopens to `Open`, and `mailbox_of` remains 0 until unpinned.
+        let matched = HashSet::from(["r1".to_owned()]);
+        let reopened = apply_reconciled_records(&mut s, &matched, true)?;
+        assert!(reopened, "fence must reopen once all Unknown records reconcile");
+        assert_eq!(s.fence, Some(WireFence::Open));
+        assert_eq!(s.records[0].state, WireRecordState::Applied);
+        assert_eq!(s.sequence, 2);
+        assert_eq!(mailbox_applied_total_of(&s).applied_count, 2);
+        assert_eq!(mailbox_of(&s).applied_count, 0);
+        s.protocol.as_mut().ok_or("protocol")?.pending.make_mut().clear();
+        assert_eq!(mailbox_of(&s).applied_count, 2);
+        Ok(())
+    }
+
+    fn open_host_with_cfg(cfg: HostConfig) -> Result<Arc<Host>, TransportError> {
+        if let Some(parent) = cfg.state_dir.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent);
+        }
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let prior = store.read()?;
+        Host::new(cfg, store, prior)
+    }
+
+    #[tokio::test]
+    async fn switch_mode_to_headless_preflights_runner_socket_before_teardown() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(dir.path(), "switch-preflight")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Native;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        cfg.runner_socket = dir.path().join("r".repeat(120)).join("runner.sock");
+        let host = open_host_with_cfg(cfg)?;
+        let session = NativeSession::start(&StartSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "exec /bin/cat".into()],
+            env: Vec::new(),
+            workdir: dir.path().to_path_buf(),
+            rows: 24,
+            cols: 80,
+            scrollback_lines: 200,
+        })?;
+        host.lock().interactive = Some(Interactive::Native(session.clone()));
+        let epoch_before = host.snapshot().epoch;
+
+        let req = Request {
+            op: "switch_mode".into(),
+            mode: "headless".into(),
+            ..Request::default()
+        };
+        let err1 = host
+            .op_switch_mode(&req)
+            .await
+            .err()
+            .ok_or("expected overlength runner socket preflight refusal")?;
+        assert_eq!(err1.code(), "invalid_socket_path");
+        assert_eq!(host.snapshot().mode, Some(WireMode::Interactive));
+        assert_eq!(host.snapshot().epoch, epoch_before);
+        assert!(session.is_alive(), "native workload must remain alive on preflight failure");
+        assert!(host.interactive().is_some(), "interactive handle must remain attached");
+
+        // Repeating the same switch request must fail identically (no same-mode shortcut).
+        let err2 = host
+            .op_switch_mode(&req)
+            .await
+            .err()
+            .ok_or("repeated switch_mode must still refuse")?;
+        assert_eq!(err2.code(), "invalid_socket_path");
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starvation_hook_cancels_cleanly_when_ack_clears_finding() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("stale-hook-ran.txt");
+        let mut cfg = HostConfig::for_session(dir.path(), "starv-cancel")?;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host = open_host_with_cfg(cfg)?;
+        let ep_key = "queue_starvation:starv-cancel:ep3";
+        let hook = WakeHook {
+            id: "sup-cancel".into(),
+            events: vec!["intervention_needed".into()].into(),
+            command: format!("printf ran > '{}'", marker.display()),
+            ..WakeHook::default()
+        };
+        set_state(&host, |s| {
+            s.wake_hooks = vec![hook.clone()].into();
+            s.starvation = None; // Cleared by drain ACK before async hook started.
+        })?;
+        let gen_id = {
+            let mut inner = host.lock();
+            inner.hooks_inflight.insert(hook.id.clone());
+            inner.starvation_escalation_inflight = Some(ep_key.to_owned());
+            let g = inner.hook_gen.entry(hook.id.clone()).or_insert(0);
+            *g += 1;
+            *g
+        };
+        host.clone()
+            .deliver_hook(
+                hook,
+                gen_id,
+                "intervention_needed",
+                ep_key,
+                "QUEUE_STARVATION episode=3 oldest_age_ms=200000 reason=busy",
+            )
+            .await;
+        assert!(
+            !marker.exists(),
+            "starvation hook delivered after finding was cleared"
+        );
+        let inner = host.lock();
+        assert!(inner.hooks_inflight.is_empty());
+        assert!(inner.starvation_escalation_inflight.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starvation_watchdog_persists_within_bound_despite_slow_ticker() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::BufReader;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("hs-wd-")
+            .tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "watchdog-indep")?;
+        cfg.mode = WireMode::Headless;
+        cfg.poll_interval = Duration::from_millis(50);
+        cfg.io_timeout = Duration::from_secs(4);
+        cfg.runner_socket = dir.path().join("runner.sock");
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let listener = UnixListener::bind(&cfg.runner_socket)?;
+        let ticker_blocked = Arc::new(Notify::new());
+        let backend_replied = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&ticker_blocked);
+        let replied_clone = Arc::clone(&backend_replied);
+        let mock_runner = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = tokio::io::split(stream);
+            let mut reader = BufReader::new(r);
+            if let Ok(Some(_frame)) = ipc::read_frame(&mut reader).await {
+                entered_clone.notify_one();
+                // Stall the backend status response for 2.5s so production
+                // `ticker -> host.tick() -> poll_runner_output` is genuinely
+                // blocked inside the runner RPC.
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let _ = ipc::write_frame(
+                    &mut w,
+                    &RunnerResponse {
+                        code: "ok".into(),
+                        ..RunnerResponse::default()
+                    },
+                )
+                .await;
+                replied_clone.store(true, Ordering::Release);
+            }
+        });
+
+        let host = open_host_with_cfg(cfg.clone())?;
+        let client = RunnerClient::dial(&cfg.runner_socket, Duration::from_secs(4)).await?;
+        *host.runner.lock().await = Some(RunnerLink {
+            client,
+            epoch: 1,
+            offset: 0,
+            partial: Vec::new(),
+            diagnostic_block: unstuck::ExampleBlock::default(),
+            truncated_line: false,
+        });
+
+        // Spawn BOTH production supervision tasks (`ticker` and `starvation_watchdog`).
+        let ticker_task = tokio::spawn(crate::server::ticker(host.clone()));
+        let watchdog_task = tokio::spawn(crate::server::starvation_watchdog(host.clone()));
+
+        // Wait until production `ticker` has actually entered and blocked on
+        // the 2.5s slow backend `status` query.
+        tokio::time::timeout(Duration::from_secs(2), ticker_blocked.notified())
+            .await
+            .map_err(|_| "ticker did not enter backend status query")?;
+
+        let item = InteractiveQueueItem {
+            id: "iq-slow".into(),
+            source: "peer".into(),
+            prompt: "stuck".into(),
+            created_at: util::now_rfc3339(),
+            first_pending_at: util::now_rfc3339(),
+            rev: 1,
+            ..InteractiveQueueItem::default()
+        };
+        set_state(&host, |s| {
+            s.pending_interactive = vec![item.clone()].into();
+        })?;
+        {
+            let mut inner = host.lock();
+            inner
+                .first_pending_origin
+                .insert(item.id.clone(), (Instant::now(), core::STARVATION_CRITICAL_MS + 500));
+        }
+
+        let started = Instant::now();
+        let state_file = cfg.state_dir.join("state.json");
+        let mut persisted_at = None;
+        for _ in 0..40 {
+            if let Ok(bytes) = std::fs::read(&state_file)
+                && let Ok(disk) = serde_json::from_slice::<State>(&bytes)
+                && disk.starvation.is_some()
+            {
+                persisted_at = Some(started.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let still_blocked = !backend_replied.load(Ordering::Acquire);
+        host.trigger_shutdown();
+        let _ = watchdog_task.await;
+        ticker_task.abort();
+        mock_runner.abort();
+
+        let elapsed = persisted_at.ok_or("watchdog failed to persist QUEUE_STARVATION to disk")?;
+        assert!(
+            still_blocked,
+            "backend replied before watchdog persisted finding; slow-ticker contention not exercised"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "watchdog took {elapsed:?}, exceeding 500ms scheduling + persistence bound"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starvation_retry_cancels_when_cleared_and_preserves_saturated_notice_id() -> TestResult {
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::BufReader;
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("hs-sr-")
+            .tempdir_in("/tmp")?;
+        let target_sock = dir.path().join("target.sock");
+        let listener = UnixListener::bind(&target_sock)?;
+        let seen_enqueues: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let first_attempt_done = Arc::new(Notify::new());
+        let drop_first_reply = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let notify_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clear_on_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status_gate = Arc::new(Notify::new());
+        let status_release = Arc::new(Notify::new());
+
+        let seen_c = Arc::clone(&seen_enqueues);
+        let first_done_c = Arc::clone(&first_attempt_done);
+        let drop_first_c = Arc::clone(&drop_first_reply);
+        let notify_drop_c = Arc::clone(&notify_on_drop);
+        let clear_status_c = Arc::clone(&clear_on_status);
+        let gate_c = Arc::clone(&status_gate);
+        let release_c = Arc::clone(&status_release);
+        let mock_target = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (r, mut w) = tokio::io::split(stream);
+                let mut reader = BufReader::new(r);
+                let Ok(Some(frame)) = ipc::read_frame(&mut reader).await else {
+                    continue;
+                };
+                let Ok(req) = ipc::decode_request(&frame) else {
+                    continue;
+                };
+                if req.op == "status" {
+                    if clear_status_c.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        gate_c.notify_one();
+                        release_c.notified().await;
+                    }
+                    let resp = Response {
+                        code: "ok".into(),
+                        state: State {
+                            execution: "sup".into(),
+                            epoch: 1,
+                            ..State::default()
+                        },
+                        ..Response::default()
+                    };
+                    let _ = ipc::write_frame(&mut w, &resp).await;
+                } else if req.op == "enqueue" {
+                    if let Ok(mut guard) = seen_c.lock() {
+                        guard.push((req.notice.id.clone(), req.notice.prompt.clone()));
+                    }
+                    if drop_first_c.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        if notify_drop_c.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            first_done_c.notify_one();
+                        }
+                        // Close connection with 0 bytes to simulate a lost reply
+                        // after target accepted the enqueue (`EOF` transient retry).
+                        drop(w);
+                    } else {
+                        let resp = Response {
+                            code: "ok".into(),
+                            ..Response::default()
+                        };
+                        let _ = ipc::write_frame(&mut w, &resp).await;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = HostConfig::for_session(dir.path(), "sat-retry")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host = open_host_with_cfg(cfg)?;
+        let hook = WakeHook {
+            id: "sup-sat".into(),
+            events: vec!["intervention_needed".into()].into(),
+            target_socket: target_sock.to_string_lossy().into_owned(),
+            ..WakeHook::default()
+        };
+
+        // Case 1: Saturated `u64::MAX` episode loses reply on attempt 1, then
+        // retries cleanly -> BOTH attempts must send the EXACT SAME notice ID
+        // (matching `escalation_notice_id` and `starvation_key_discriminator`).
+        let disc = "s123456-1";
+        let ep_key = format!("queue_starvation:sat-retry:ep{}-{disc}", u64::MAX);
+        let expected_nid = starvation_notice_id("sat-retry", u64::MAX, disc);
+        assert_eq!(
+            starvation_key_discriminator(&ep_key, u64::MAX),
+            disc,
+            "discriminator extractor must match initial saturated allocation"
+        );
+        set_state(&host, |s| {
+            s.wake_hooks = vec![hook.clone()].into();
+            s.starvation = Some(sanctuary_wire::QueueStarvationFinding {
+                episode_id: u64::MAX,
+                escalation_key: ep_key.clone(),
+                escalation_notice_id: expected_nid.clone(),
+                escalation_payload: "QUEUE_STARVATION sat".into(),
+                ..Default::default()
+            });
+        })?;
+        let gen1 = {
+            let mut inner = host.lock();
+            inner.hooks_inflight.insert(hook.id.clone());
+            inner.starvation_escalation_inflight = Some(ep_key.clone());
+            inner.hook_gen.insert(hook.id.clone(), 1);
+            1
+        };
+        host.clone()
+            .deliver_hook(hook.clone(), gen1, "intervention_needed", &ep_key, "QUEUE_STARVATION sat")
+            .await;
+        {
+            let guard = seen_enqueues.lock().map_err(|_| "poisoned")?;
+            assert_eq!(guard.len(), 2, "expected initial attempt + 1 retry");
+            assert_eq!(guard[0].0, expected_nid);
+            assert_eq!(guard[1].0, expected_nid, "retry must preserve exact saturated notice ID");
+            assert_eq!(guard[0].1, guard[1].1);
+        }
+
+        // Case 2: Attempt 1 loses reply, drain ACK clears `s.starvation` during
+        // backoff -> retry MUST cancel with zero second enqueue!
+        seen_enqueues.lock().map_err(|_| "poisoned")?.clear();
+        drop_first_reply.store(true, std::sync::atomic::Ordering::Release);
+        notify_on_drop.store(true, std::sync::atomic::Ordering::Release);
+        let ep_key2 = format!("queue_starvation:sat-retry:ep{}-s999-2", u64::MAX);
+        let nid2 = starvation_notice_id("sat-retry", u64::MAX, "s999-2");
+        set_state(&host, |s| {
+            s.starvation = Some(sanctuary_wire::QueueStarvationFinding {
+                episode_id: u64::MAX,
+                escalation_key: ep_key2.clone(),
+                escalation_notice_id: nid2.clone(),
+                escalation_payload: "QUEUE_STARVATION sat2".into(),
+                ..Default::default()
+            });
+        })?;
+        let gen2 = {
+            let mut inner = host.lock();
+            inner.hooks_inflight.insert(hook.id.clone());
+            inner.starvation_escalation_inflight = Some(ep_key2.clone());
+            inner.hook_gen.insert(hook.id.clone(), 2);
+            2
+        };
+        let host_c = host.clone();
+        let hook_c = hook.clone();
+        let key_c = ep_key2.clone();
+        let task = tokio::spawn(async move {
+            host_c
+                .deliver_hook(hook_c, gen2, "intervention_needed", &key_c, "QUEUE_STARVATION sat2")
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), first_attempt_done.notified())
+            .await
+            .map_err(|_| "first attempt did not run")?;
+        // Drain ACK clears finding during the 250ms backoff window.
+        set_state(&host, |s| s.starvation = None)?;
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .map_err(|_| "retry did not cancel promptly")??;
+        {
+            let guard = seen_enqueues.lock().map_err(|_| "poisoned")?;
+            assert_eq!(guard.len(), 1, "cleared episode must NOT issue a retry enqueue");
+            assert_eq!(guard[0].0, nid2);
+        }
+        assert!(host.lock().starvation_escalation_inflight.is_none());
+
+        // Case 3: Episode cleared WHILE async `status` lookup is in flight ->
+        // MUST cancel before sending `enqueue` at all (0 enqueues)!
+        seen_enqueues.lock().map_err(|_| "poisoned")?.clear();
+        clear_on_status.store(true, std::sync::atomic::Ordering::Release);
+        let ep_key3 = format!("queue_starvation:sat-retry:ep{}-s999-3", u64::MAX);
+        let nid3 = starvation_notice_id("sat-retry", u64::MAX, "s999-3");
+        set_state(&host, |s| {
+            s.starvation = Some(sanctuary_wire::QueueStarvationFinding {
+                episode_id: u64::MAX,
+                escalation_key: ep_key3.clone(),
+                escalation_notice_id: nid3,
+                escalation_payload: "QUEUE_STARVATION sat3".into(),
+                ..Default::default()
+            });
+        })?;
+        let gen3 = {
+            let mut inner = host.lock();
+            inner.hooks_inflight.insert(hook.id.clone());
+            inner.starvation_escalation_inflight = Some(ep_key3.clone());
+            inner.hook_gen.insert(hook.id.clone(), 3);
+            3
+        };
+        let host_c3 = host.clone();
+        let hook_c3 = hook.clone();
+        let key_c3 = ep_key3.clone();
+        let task3 = tokio::spawn(async move {
+            host_c3
+                .deliver_hook(hook_c3, gen3, "intervention_needed", &key_c3, "QUEUE_STARVATION sat3")
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), status_gate.notified())
+            .await
+            .map_err(|_| "status RPC did not start")?;
+        set_state(&host, |s| s.starvation = None)?;
+        status_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), task3)
+            .await
+            .map_err(|_| "in-flight status delivery did not cancel")??;
+        assert!(
+            seen_enqueues.lock().map_err(|_| "poisoned")?.is_empty(),
+            "episode cleared during async status lookup must send ZERO enqueues"
+        );
+        assert!(host.lock().starvation_escalation_inflight.is_none());
+
+        mock_target.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn host_new_rejects_oversized_or_corrupt_explicit_unstuck_config() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let oversized = dir.path().join("oversized.toml");
+        std::fs::write(&oversized, "a".repeat(300 * 1024))?;
+        let mut cfg = HostConfig::for_session(dir.path(), "bad-unstuck-size")?;
+        cfg.unstuck_config = Some(oversized);
+        let err = open_host_with_cfg(cfg)
+            .err()
+            .ok_or("Host::new must fail closed on oversized unstuck config")?;
+        assert_eq!(err.code(), "invalid_unstuck_config");
+
+        let corrupt = dir.path().join("corrupt.toml");
+        std::fs::write(&corrupt, "[[rules]\nbroken = [")?;
+        let mut cfg2 = HostConfig::for_session(dir.path(), "bad-unstuck-toml")?;
+        cfg2.unstuck_config = Some(corrupt);
+        let err2 = open_host_with_cfg(cfg2)
+            .err()
+            .ok_or("Host::new must fail closed on corrupt unstuck config")?;
+        assert_eq!(err2.code(), "invalid_unstuck_config");
+        Ok(())
+    }
+
+    #[test]
+    fn claim_token_and_item_rev_exhaustion_fail_closed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(dir.path(), "exhaust-test")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host = open_host_with_cfg(cfg)?;
+        let item = InteractiveQueueItem {
+            id: "iq-1".into(),
+            source: "peer".into(),
+            prompt: "hello".into(),
+            created_at: util::now_rfc3339(),
+            first_pending_at: util::now_rfc3339(),
+            rev: 1,
+            ..InteractiveQueueItem::default()
+        };
+        set_state(&host, |s| {
+            s.pending_interactive = vec![item.clone()].into();
+            s.item_rev_seq = u64::MAX;
+        })?;
+        {
+            let mut inner = host.lock();
+            inner.claim_token_next = u64::MAX;
+            inner.item_rev_next = u64::MAX;
+            inner.item_revs.insert(item.id.clone(), 1);
+        }
+        assert_eq!(host.claim_for_drain().err(), Some("sequence_exhausted"));
+        assert!(matches!(
+            host.claim_for_wait_with_burst(true),
+            WaitClaim::Exhausted
+        ));
+        let err = host
+            .enqueue_interactive("peer", "new", false)
+            .err()
+            .ok_or("expected item_rev exhaustion refusal")?;
+        assert_eq!(err.code(), "sequence_exhausted");
+        assert_eq!(host.snapshot().pending_interactive.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starvation_saturated_episodes_allocate_distinct_delivery_identities() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(dir.path(), "sat-starv")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host = open_host_with_cfg(cfg)?;
+        let item = InteractiveQueueItem {
+            id: "iq-sat".into(),
+            source: "peer".into(),
+            prompt: "held".into(),
+            created_at: util::now_rfc3339(),
+            first_pending_at: util::now_rfc3339(),
+            rev: 1,
+            ..InteractiveQueueItem::default()
+        };
+        set_state(&host, |s| {
+            s.starvation_episode_seq = u64::MAX;
+            s.pending_interactive = vec![item.clone()].into();
+        })?;
+        {
+            let mut inner = host.lock();
+            inner
+                .first_pending_origin
+                .insert(item.id.clone(), (Instant::now(), core::STARVATION_CRITICAL_MS + 1000));
+        }
+        host.evaluate_queue_starvation().await;
+        let first = host
+            .snapshot()
+            .starvation
+            .ok_or("missing first saturated finding")?;
+        assert_eq!(first.episode_id, u64::MAX);
+        assert!(first.escalation_notice_id.len() <= 128);
+        // Retry before recovery reuses the exact same key and notice ID.
+        host.evaluate_queue_starvation().await;
+        let retry = host
+            .snapshot()
+            .starvation
+            .ok_or("missing retried saturated finding")?;
+        assert_eq!(retry.escalation_key, first.escalation_key);
+        assert_eq!(retry.escalation_notice_id, first.escalation_notice_id);
+
+        // Recover then re-starve -> MUST allocate a fresh key and notice ID.
+        set_state(&host, |s| s.pending_interactive = Default::default())?;
+        host.lock().prune_tracking();
+        host.evaluate_queue_starvation().await;
+        assert!(host.snapshot().starvation.is_none());
+
+        set_state(&host, |s| s.pending_interactive = vec![item.clone()].into())?;
+        {
+            let mut inner = host.lock();
+            inner
+                .first_pending_origin
+                .insert(item.id.clone(), (Instant::now(), core::STARVATION_CRITICAL_MS + 2000));
+        }
+        host.evaluate_queue_starvation().await;
+        let second = host
+            .snapshot()
+            .starvation
+            .ok_or("missing second saturated finding")?;
+        assert_eq!(second.episode_id, u64::MAX);
+        assert_ne!(second.escalation_key, first.escalation_key);
+        assert_ne!(second.escalation_notice_id, first.escalation_notice_id);
+        assert!(second.escalation_notice_id.len() <= 128);
+        Ok(())
+    }
+
+    #[test]
+    fn host_new_preserves_legacy_tmux_session_name_on_restore() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(dir.path(), "tmux-legacy")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Tmux;
+        cfg.tmux_session = None;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host1 = open_host_with_cfg(cfg.clone())?;
+        assert_eq!(host1.snapshot().tmux_session, "sanctuary-tmux-legacy");
+        set_state(&host1, |s| {
+            s.tmux_session = "curator-tmux-legacy".into();
+        })?;
+        drop(host1);
+
+        let host2 = open_host_with_cfg(cfg.clone())?;
+        assert_eq!(
+            host2.snapshot().tmux_session,
+            "curator-tmux-legacy",
+            "restoration must preserve non-empty recorded legacy tmux session name"
+        );
+        drop(host2);
+
+        cfg.tmux_session = Some("explicit-tmux-override".into());
+        let host3 = open_host_with_cfg(cfg)?;
+        assert_eq!(host3.snapshot().tmux_session, "explicit-tmux-override");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_permissive_runtime_file_reports_chmod_0600_migration_and_recovers() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let rt = dir.path().join("runtime.json");
+        std::fs::write(
+            &rt,
+            r#"{"version":"seat-runtime/v1","seat":"s","last_conversation_id":"c1"}"#,
+        )?;
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o644))?;
+        let err = crate::seat_files::load_runtime(dir.path(), "s")
+            .err()
+            .ok_or("0644 runtime.json must fail closed")?;
+        assert!(
+            err.contains("0644") && err.contains("chmod 0600"),
+            "diagnostic should explain chmod 0600 migration, got: {err}"
+        );
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o600))?;
+        let loaded = crate::seat_files::load_runtime(dir.path(), "s")?
+            .ok_or("0600 runtime.json should load cleanly")?;
+        assert_eq!(loaded.last_conversation_id, "c1");
         Ok(())
     }
 }

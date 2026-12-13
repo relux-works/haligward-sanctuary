@@ -6,6 +6,31 @@ use crate::{
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::BTreeMap;
 
+/// A single execution path component, validated at the trust boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExecutionId(String);
+
+impl ExecutionId {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        Self::try_from(value.to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ExecutionId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !is_scalar(&value) || value.contains('/') || matches!(value.as_str(), "." | "..") {
+            return Err("invalid_execution");
+        }
+        Ok(Self(value))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Notice {
@@ -291,6 +316,56 @@ pub struct PendingPtySubmitItem {
     pub prompt_digest: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PendingSubmitPhase {
+    Pasted,
+    Submit,
+    /// Legacy persisted marker whose `"phase"` field was omitted (or empty).
+    /// Semantically identical to `Submit` (submit-uncertain), while re-serializing
+    /// with `"phase"` omitted so capacity-boundary legacy snapshots never expand.
+    #[default]
+    LegacyOmitted,
+}
+
+impl PendingSubmitPhase {
+    pub const fn is_legacy_omitted(&self) -> bool {
+        matches!(self, Self::LegacyOmitted)
+    }
+
+    pub const fn is_pasted(self) -> bool {
+        matches!(self, Self::Pasted)
+    }
+
+    pub const fn is_submit_uncertain(self) -> bool {
+        matches!(self, Self::Submit | Self::LegacyOmitted)
+    }
+}
+
+impl Serialize for PendingSubmitPhase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Pasted => serializer.serialize_str("pasted"),
+            Self::Submit => serializer.serialize_str("submit"),
+            Self::LegacyOmitted => serializer.serialize_str(""),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingSubmitPhase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "pasted" => Ok(Self::Pasted),
+            "submit" => Ok(Self::Submit),
+            "" => Ok(Self::LegacyOmitted),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["pasted", "submit"],
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PendingPtySubmit {
@@ -302,9 +377,10 @@ pub struct PendingPtySubmit {
     /// Fixed-width lifecycle phase: `"pasted"` (Phase-1 reservation persisted
     /// BEFORE paste; blocks blind Tier-2 re-paste across restart while keeping
     /// Tier-1 recovery open) or `"submit"` (Phase-2 Enter in-flight; blocks
-    /// BOTH tiers across restart). Legacy empty phase defaults to `"submit"`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub phase: String,
+    /// BOTH tiers across restart). Legacy omitted phase preserves omitted wire
+    /// representation with submit-uncertain semantics.
+    #[serde(default, skip_serializing_if = "PendingSubmitPhase::is_legacy_omitted")]
+    pub phase: PendingSubmitPhase,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -541,7 +617,7 @@ impl<'de> Deserialize<'de> for SeatAttachment {
             slot: String,
             #[serde(default)]
             required: bool,
-            #[serde(default, deserialize_with = "deserialize_attachment_params")]
+            #[serde(default, deserialize_with = "deserialize_unique_strings")]
             params: BTreeMap<String, String>,
         }
 
@@ -563,11 +639,11 @@ impl<'de> Deserialize<'de> for SeatAttachment {
     }
 }
 
-fn deserialize_attachment_params<'de, D: Deserializer<'de>>(
+fn deserialize_unique_strings<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, String>, D::Error> {
-    struct ParamsVisitor;
-    impl<'de> de::Visitor<'de> for ParamsVisitor {
+    struct UniqueStrings;
+    impl<'de> de::Visitor<'de> for UniqueStrings {
         type Value = BTreeMap<String, String>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -580,14 +656,14 @@ fn deserialize_attachment_params<'de, D: Deserializer<'de>>(
                 match params.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(value); }
                     std::collections::btree_map::Entry::Occupied(entry) => {
-                        return Err(de::Error::custom(format!("duplicate params key {:?}", entry.key())));
+                        return Err(de::Error::custom(format!("duplicate map key {:?}", entry.key())));
                     }
                 }
             }
             Ok(params)
         }
     }
-    deserializer.deserialize_map(ParamsVisitor)
+    deserializer.deserialize_map(UniqueStrings)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,7 +737,7 @@ pub struct ResolvedIngressEntry {
     pub executable: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_strings")]
     pub env: BTreeMap<String, String>,
 }
 
@@ -799,4 +875,47 @@ pub struct DriverUsage {
     pub cache_read_tokens: u64,
     pub native_session: String,
     pub native_turn: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingress_and_attachment_maps_require_unique_decoded_keys() -> serde_json::Result<()> {
+        let entry: ResolvedIngressEntry = serde_json::from_str(r#"{"env":{"A":"1","B":"2"}}"#)?;
+        assert_eq!(entry.env["B"], "2");
+        assert!(serde_json::from_str::<ResolvedIngressEntry>(
+            r#"{"env":{"A":"1","\u0041":"2"}}"#
+        ).is_err());
+        assert!(serde_json::from_str::<SeatAttachment>(
+            r#"{"slot":"chat","params":{"k":"1","k":"2"}}"#
+        ).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_submit_phase_preserves_legacy_and_rejects_unknown() -> serde_json::Result<()> {
+        for raw in [r#"{}"#, r#"{"phase":""}"#] {
+            let marker: PendingPtySubmit = serde_json::from_str(raw)?;
+            assert_eq!(marker.phase, PendingSubmitPhase::LegacyOmitted);
+            assert!(marker.phase.is_submit_uncertain());
+            assert!(!marker.phase.is_pasted());
+            assert!(serde_json::to_value(&marker)?.get("phase").is_none());
+        }
+        let submit: PendingPtySubmit = serde_json::from_str(r#"{"phase":"submit"}"#)?;
+        assert_eq!(submit.phase, PendingSubmitPhase::Submit);
+        assert!(submit.phase.is_submit_uncertain());
+        assert_eq!(serde_json::to_value(&submit)?["phase"], "submit");
+        let pasted: PendingPtySubmit = serde_json::from_str(r#"{"phase":"pasted"}"#)?;
+        assert_eq!(pasted.phase, PendingSubmitPhase::Pasted);
+        assert!(!pasted.phase.is_submit_uncertain());
+        assert_eq!(serde_json::to_value(&pasted)?["phase"], "pasted");
+        assert_eq!(
+            serde_json::to_string(&pasted)?.len(),
+            serde_json::to_string(&submit)?.len()
+        );
+        assert!(serde_json::from_str::<PendingPtySubmit>(r#"{"phase":"other"}"#).is_err());
+        Ok(())
+    }
 }

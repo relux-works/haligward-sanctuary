@@ -20,13 +20,25 @@ fn input_s() -> impl Strategy<Value = InputState> {
 }
 
 fn access_s() -> impl Strategy<Value = AccessMode> {
-    prop_oneof![Just(AccessMode::Locked), Just(AccessMode::Local), Just(AccessMode::Remote)]
+    prop_oneof![
+        Just(AccessMode::Locked),
+        Just(AccessMode::Local),
+        Just(AccessMode::Remote)
+    ]
 }
 
 fn guard_s() -> impl Strategy<Value = SessionGuardState> {
-    (fence_s(), fence_s(), input_s(), access_s(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-        |(fence, pre_freeze_fence, input_state, access_mode, frozen, stop_requested, security_stopped)| {
-            SessionGuardState {
+    (
+        fence_s(),
+        fence_s(),
+        input_s(),
+        access_s(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
                 fence,
                 pre_freeze_fence,
                 input_state,
@@ -34,9 +46,18 @@ fn guard_s() -> impl Strategy<Value = SessionGuardState> {
                 frozen,
                 stop_requested,
                 security_stopped,
-            }
-        },
-    )
+            )| {
+                SessionGuardState {
+                    fence,
+                    pre_freeze_fence,
+                    input_state,
+                    access_mode,
+                    frozen,
+                    stop_requested,
+                    security_stopped,
+                }
+            },
+        )
 }
 
 fn command_s() -> impl Strategy<Value = GuardCommand> {
@@ -47,9 +68,18 @@ fn command_s() -> impl Strategy<Value = GuardCommand> {
         Just(GuardCommand::TriggerSecurityStop),
         Just(GuardCommand::RequestStop),
         input_s().prop_map(GuardCommand::SetInputState),
-        (any::<bool>(), 0u32..3).prop_map(|(h, n)| GuardCommand::ReconcileInputState(h, n)),
-        (any::<bool>(), 0u32..3).prop_map(|(h, n)| GuardCommand::ReconcileFence(h, n)),
-        (access_s(), access_s()).prop_map(|(r, g)| GuardCommand::SetAccessMode(r, g)),
+        (any::<bool>(), 0u32..3).prop_map(|(h, n)| GuardCommand::ReconcileInputState {
+            runner_healthy: h,
+            in_flight_unknown: n
+        }),
+        (any::<bool>(), 0u32..3).prop_map(|(h, n)| GuardCommand::ReconcileFence {
+            runner_healthy: h,
+            in_flight_unknown: n
+        }),
+        (access_s(), access_s()).prop_map(|(r, g)| GuardCommand::SetAccessMode {
+            requested: r,
+            global_max: g
+        }),
         Just(GuardCommand::Freeze),
         Just(GuardCommand::Unfreeze),
     ]
@@ -109,7 +139,7 @@ proptest! {
                 if matches!(before.access_mode, AccessMode::Locked) {
                     prop_assert_eq!(next.access_mode, AccessMode::Locked);
                 }
-                if let GuardCommand::SetAccessMode(r, g) = cmd {
+                if let GuardCommand::SetAccessMode { requested: r, global_max: g } = cmd {
                     prop_assert!(rank(r) <= rank(g));
                 }
                 if before.stop_requested { prop_assert!(next.stop_requested); }
@@ -132,31 +162,29 @@ proptest! {
         prop_assert!(release_fence(unknown).is_err());
     }
 
-    // Claim: starting from any state that satisfies the reachable frozen-fence invariant
-    // (`frozen -> fence == pre_freeze_fence`), across random command traces an `Unknown` fence
-    // leaves `Unknown` only through `ReconcileFence` with a healthy runner and zero unknown
-    // in-flight records, and the invariant is preserved. Limit: inconsistent directly-built
-    // states are covered by the unit test `hold_fence_refuses_unknown_fence`, not here.
+    // Restored guards may have Held over a saved Open, or a latched Unknown input.
     #[test]
     fn unknown_fence_leaves_only_via_reconcile(
         start in guard_s(),
         cmds in proptest::collection::vec(command_s(), 1..40),
     ) {
-        let mut s = if start.frozen {
+        let mut s = if start.frozen && start.fence == Fence::Unknown {
             SessionGuardState { pre_freeze_fence: start.fence, ..start }
         } else {
             start
         };
+        s.security_stopped |= s.input_state == InputState::SecurityStop;
         for cmd in cmds {
             let before = s;
             if let Ok(next) = apply_guard_command(s, cmd) {
                 if matches!(before.fence, Fence::Unknown) && !matches!(next.fence, Fence::Unknown) {
-                    prop_assert!(matches!(cmd, GuardCommand::ReconcileFence(true, 0)), "{:?}", cmd);
+                    prop_assert!(matches!(cmd, GuardCommand::ReconcileFence { runner_healthy: true, in_flight_unknown: 0 }), "{:?}", cmd);
                     prop_assert!(!before.frozen && !before.security_stopped && !before.stop_requested);
                 }
-                if next.frozen {
-                    prop_assert_eq!(next.fence, next.pre_freeze_fence);
+                if next.frozen && next.fence == Fence::Unknown {
+                    prop_assert_eq!(next.pre_freeze_fence, Fence::Unknown);
                 }
+                prop_assert!(next.input_state != InputState::SecurityStop || next.security_stopped);
                 s = next;
             }
         }
@@ -177,7 +205,7 @@ proptest! {
     // admitted enqueue, the window never exceeds `max_records`, and non-applied records are never
     // evicted (they only leave via `mark_applied`); refusals leave the state untouched.
     #[test]
-    fn mailbox_model(max in 1u32..6, ops in proptest::collection::vec(mail_op_s(), 1..120)) {
+    fn mailbox_model(max in 0u32..6, ops in proptest::collection::vec(mail_op_s(), 1..120)) {
         let mut s = MailboxState { sequence: 0, record_count: 0, applied_count: 0, max_records: max, notification_active: false };
         let mut pending: u32 = 0;
         let mut next_seq: u64 = 0;
@@ -254,13 +282,14 @@ proptest! {
     }
 
     // Claim: goal chains terminate: any trace of quiescent nudges and advances reaches a terminal
-    // state within `step_count * max_nudges + step_count` admitted steps, nudges never exceed
+    // state within `step_count * max_nudges` admitted steps, nudges never exceed
     // `max_nudges`, and the index stays within `step_count`.
     #[test]
     fn goal_chain_terminates(steps in 1u32..5, max in 1u32..5, advance in proptest::collection::vec(any::<bool>(), 1..200)) {
         let probe = QuiescenceProbe { input_state: InputState::Idle, background_work: 0, frozen: false, elapsed_idle_ms: 1 };
         let Ok(mut g) = goal_set(steps, max, 1) else { return Err(TestCaseError::fail("goal_set refused")); };
         let mut admitted = 0u32;
+        let mut rank = steps * max;
         for adv in advance {
             let r = if adv { goal_advance(g, true) } else { goal_nudge(g, probe) };
             match r {
@@ -269,13 +298,23 @@ proptest! {
                     prop_assert!(o.state.nudges_sent <= o.state.max_nudges);
                     prop_assert!(o.state.current_index < o.state.step_count);
                     g = o.state;
+                    let next = if g.state == GoalState::Active {
+                        (steps - 1 - g.current_index) * max + (max - g.nudges_sent)
+                    } else {
+                        0
+                    };
+                    prop_assert!(next < rank);
+                    rank = next;
                 }
                 Err(e) => {
                     prop_assert_eq!(e, CoreError::GoalNotActive);
                     prop_assert!(matches!(g.state, GoalState::Satisfied | GoalState::Exhausted));
                 }
             }
-            prop_assert!(admitted <= steps * max + steps);
+            prop_assert!(admitted + rank <= steps * max);
+            if admitted == steps * max {
+                prop_assert!(matches!(g.state, GoalState::Satisfied | GoalState::Exhausted));
+            }
         }
     }
 
@@ -284,7 +323,7 @@ proptest! {
     #[test]
     fn wake_hook_settlement(mask in 1u32..=WAKE_ALL_MASK, once in any::<bool>(), fired in any::<u32>(),
                             last in any::<u64>(), has in any::<bool>(), key in any::<u64>()) {
-        let h = WakeHookState { event_mask: mask, once, fired_count: fired, last_trigger_key: last, has_fired: has };
+        let h = WakeHookState { event_mask: mask, once, fired_count: fired, last_trigger_key: has.then_some(last) };
         let f = settle_wake_hook(h, key, DeliveryOutcome::Failed);
         prop_assert_eq!(f, WakeSettleOutcome { state: h, remove: false });
         let d = settle_wake_hook(h, key, DeliveryOutcome::Delivered);
@@ -305,6 +344,224 @@ proptest! {
         }
         if once {
             prop_assert_eq!(settle_reminder(r, now, DeliveryOutcome::Delivered).map(|o| o.remove), Ok(true));
+        }
+    }
+}
+
+fn guard_error(g: SessionGuardState, heal: bool) -> Option<CoreError> {
+    use CoreError::*;
+    match () {
+        _ if g.security_stopped || g.input_state == InputState::SecurityStop => {
+            Some(SecurityStopped)
+        }
+        _ if heal && g.input_state != InputState::Busy => Some(InputIneligible),
+        _ if g.stop_requested => Some(SessionStopped),
+        _ if g.frozen => Some(SessionFrozen),
+        _ if g.fence == Fence::Unknown => Some(ReconciliationRequired),
+        _ if g.fence == Fence::Held => Some(FenceHeld),
+        _ if !heal && g.input_state != InputState::Idle => Some(InputIneligible),
+        _ => None,
+    }
+}
+
+fn age_s() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        0..200_000u64,
+        any::<u64>(),
+        59_999..=60_001u64,
+        179_999..=180_001u64
+    ]
+}
+
+fn health_model(age: Option<u64>) -> QueueHealth {
+    match age {
+        None | Some(0..=59_999) => QueueHealth::Clear,
+        Some(60_000..=179_999) => QueueHealth::Warning,
+        Some(_) => QueueHealth::Starved,
+    }
+}
+
+fn severity(health: QueueHealth) -> u8 {
+    match health {
+        QueueHealth::Clear => 0,
+        QueueHealth::Warning => 1,
+        QueueHealth::Starved => 2,
+    }
+}
+
+fn secs_s() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        Just(0),
+        1..10_000u64,
+        (MAX_REMINDER_SECS - 1)..=(MAX_REMINDER_SECS + 1),
+        any::<u64>()
+    ]
+}
+
+fn deadline(now: u64, secs: u64) -> Result<u64, CoreError> {
+    u64::try_from(u128::from(now) + u128::from(secs) * 1000)
+        .map_err(|_| CoreError::TimestampOverflow)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    #[test]
+    fn delivery_and_healing_precedence(g in guard_s()) {
+        prop_assert_eq!(admit_delivery(g), guard_error(g, false).map_or(Ok(()), Err));
+        let healed = SessionGuardState { input_state: InputState::Idle, ..g };
+        prop_assert_eq!(heal_busy_to_idle(g), guard_error(g, true).map_or(Ok(healed), Err));
+    }
+
+    #[test]
+    fn interactive_partition_and_age_monotonicity(
+        arbitrary in guard_s(), a in age_s(), b in age_s(),
+        mask in prop_oneof![Just(0u8), any::<u8>()],
+        child in prop_oneof![Just(ChildAuthority::AllowsIdle), Just(ChildAuthority::InhibitsInput),
+                             Just(ChildAuthority::AbsentOrExpired)],
+        prompt in prop_oneof![Just(PromptEvidence::StableReady), Just(PromptEvidence::CurrentReady),
+                              Just(PromptEvidence::Unavailable), Just(PromptEvidence::Ineligible)],
+    ) {
+        let open = SessionGuardState {
+            fence: Fence::Open, frozen: false, stop_requested: false, security_stopped: false,
+            input_state: InputState::Idle, ..arbitrary
+        };
+        let younger = Some(a.min(b));
+        let older = Some(a.max(b));
+        let lo = classify_queue_health(younger);
+        let hi = classify_queue_health(older);
+        prop_assert_eq!((lo, hi), (health_model(younger), health_model(older)));
+        prop_assert!(severity(lo) <= severity(hi));
+        for guard in [arbitrary, open, SessionGuardState { input_state: InputState::Busy, ..open }] {
+            let probe = InteractiveProbe {
+                guard, oldest_pending_age_ms: younger, wait_subscribers: u32::from(mask & 1),
+                delivery_policy: if mask & 2 == 0 { DeliveryPolicy::Auto } else { DeliveryPolicy::WaitOnly },
+                attach_input_cooling_down: mask & 4 != 0, host_available: mask & 8 == 0,
+                claim_available: mask & 16 == 0, eligible_batch_due: mask & 32 == 0,
+                child_authority: child, prompt,
+            };
+            let action = if mask & 63 != 0 {
+                PtyAction::Hold
+            } else if guard_error(guard, false).is_none() && child != ChildAuthority::InhibitsInput
+                && matches!(prompt, PromptEvidence::CurrentReady | PromptEvidence::StableReady) {
+                PtyAction::DeliverNow
+            } else if guard_error(guard, true).is_none() && child == ChildAuthority::AbsentOrExpired
+                && prompt == PromptEvidence::StableReady {
+                PtyAction::SelfHealIdleAndDeliver
+            } else {
+                PtyAction::Hold
+            };
+            for age in [None, younger, older, Some(u64::MAX)] {
+                let d = decide_interactive(InteractiveProbe { oldest_pending_age_ms: age, ..probe });
+                prop_assert_eq!(d.health, health_model(age));
+                prop_assert_eq!(d.action, if age.is_none() { PtyAction::Hold } else { action });
+            }
+        }
+    }
+
+    #[test]
+    fn episode_trace(
+        start in prop_oneof![any::<u64>(), (u64::MAX - 2)..=u64::MAX],
+        trace in proptest::collection::vec(prop_oneof![
+            2 => Just(QueueHealth::Starved), 1 => Just(QueueHealth::Clear), 1 => Just(QueueHealth::Warning)
+        ], 1..80),
+    ) {
+        use StarvationEpisode::{ActiveEscalated, ActiveUnescalated, Inactive};
+        for (mut active, mut sent) in [(false, false), (true, false), (true, true)] {
+            let mut id = start;
+            let mut state = if sent { ActiveEscalated { episode_id: id } }
+                else if active { ActiveUnescalated { episode_id: id } }
+                else { Inactive { last_episode_id: id } };
+            for &health in &trace {
+                let step = step_starvation_episode(state, health);
+                let starved = health == QueueHealth::Starved;
+                let expected = match (starved, active, sent) {
+                    (true, _, true) => StarvationStepAction::PersistFinding,
+                    (true, _, false) => StarvationStepAction::PersistAndEscalate,
+                    (false, true, _) => StarvationStepAction::ClearFinding,
+                    _ => StarvationStepAction::None,
+                };
+                if starved && !active { id = id.saturating_add(1); }
+                active = starved;
+                sent = starved;
+                state = if starved { ActiveEscalated { episode_id: id } }
+                    else { Inactive { last_episode_id: id } };
+                prop_assert_eq!(step.action, expected);
+                prop_assert_eq!(step.state, state);
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_arm_due_and_settlement(
+        after in secs_s(), every in secs_s(), now in prop_oneof![any::<u64>(), Just(u64::MAX)],
+        trigger in prop_oneof![Just(0u32), 1..=63u32, any::<u32>()], bit in any::<u32>(),
+        enabled in any::<bool>(), once in any::<bool>(), frozen in any::<bool>(), global in any::<bool>(),
+        next in any::<u64>(), fired in prop_oneof![any::<u32>(), Just(u32::MAX)],
+    ) {
+        let r = ReminderState {
+            enabled, once, after_secs: after, every_secs: every, trigger_event_bit: trigger,
+            next_fire_ms: next, fired_count: fired,
+        };
+        let timed = after != 0 || every != 0;
+        let valid = timed == (trigger == 0) && trigger & !63 == 0
+            && every <= u64::MAX / 1000 && after <= u64::MAX / 1000;
+        let validation = if valid { Ok(()) } else { Err(CoreError::InvalidReminderSchedule) };
+        prop_assert_eq!(validate_reminder_schedule(r), validation);
+        let armed = validation.and_then(|()| {
+            if !timed { return Ok(r); }
+            let delay = if after > 0 { after } else { every };
+            deadline(now, delay).map(|next_fire_ms| ReminderState { next_fire_ms, ..r })
+        });
+        prop_assert_eq!(arm_reminder(r, now), armed);
+        let decision = |due| if enabled && !frozen && global && due {
+            ReminderDecision::Fire
+        } else { ReminderDecision::Skip };
+        prop_assert_eq!(evaluate_reminder_time(r, now, frozen, global), decision(timed && now >= next));
+        prop_assert_eq!(evaluate_reminder_event(r, bit, frozen, global), decision(trigger & bit != 0));
+        let due = if once || every == 0 { Ok(next) } else { deadline(now, every) };
+        let delivered = due.map(|next_fire_ms| ReminderSettleOutcome {
+            state: ReminderState { next_fire_ms, fired_count: fired.saturating_add(1), ..r },
+            remove: once || (every == 0 && trigger == 0),
+        });
+        prop_assert_eq!(settle_reminder(r, now, DeliveryOutcome::Delivered), delivered);
+        prop_assert_eq!(settle_reminder(r, now, DeliveryOutcome::Failed),
+                        Ok(ReminderSettleOutcome { state: r, remove: false }));
+    }
+
+    #[test]
+    fn mailbox_invalid_and_boundary_windows(
+        sequence in prop_oneof![any::<u64>(), (u64::MAX - 2)..=u64::MAX],
+        record_count in prop_oneof![0..5u32, Just(u32::MAX)],
+        applied_count in prop_oneof![0..5u32, Just(u32::MAX)],
+        max_records in prop_oneof![0..5u32, Just(u32::MAX)], notification_active in any::<bool>(),
+    ) {
+        let s = MailboxState { sequence, record_count, applied_count, max_records, notification_active };
+        let invalid = applied_count > record_count || record_count > max_records;
+        let blocked = notification_active || applied_count == 0;
+        let expected = if sequence == u64::MAX { Some(CoreError::SequenceExhausted) }
+            else if invalid { Some(CoreError::InvalidCompaction) }
+            else if record_count == max_records && blocked { Some(CoreError::QueueCapacityExceeded) }
+            else { None };
+        let result = enqueue_record(s);
+        prop_assert_eq!(result.err(), expected);
+        if let Ok(o) = result {
+            let evicted = u32::from(record_count == max_records);
+            prop_assert_eq!(o.evicted_applied, evicted);
+            prop_assert_eq!(o.assigned_sequence, sequence + 1);
+            prop_assert_eq!(o.state, MailboxState {
+                sequence: sequence + 1, applied_count: applied_count - evicted,
+                record_count: record_count - evicted + 1, ..s
+            });
+        }
+        let one = if invalid { Err(CoreError::InvalidCompaction) }
+            else if blocked { Err(CoreError::QueueCapacityExceeded) }
+            else { Ok(MailboxState { record_count: record_count - 1, applied_count: applied_count - 1, ..s }) };
+        prop_assert_eq!(compact_one_applied(s), one);
+        prop_assert_eq!(compact_applied_batch(s, 1), one);
+        if let Some(drop) = applied_count.checked_add(1) {
+            let code = if invalid { CoreError::InvalidCompaction } else { CoreError::QueueCapacityExceeded };
+            prop_assert_eq!(compact_applied_batch(s, drop), Err(code));
         }
     }
 }

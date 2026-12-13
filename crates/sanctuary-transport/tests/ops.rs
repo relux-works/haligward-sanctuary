@@ -35,7 +35,15 @@ async fn doctor_findings() -> TestResult {
     let h = sanctuary_wire::WakeHook { id: "lost".to_owned(), events: sanctuary_wire::GoSlice::from(vec!["goal_stalled".to_owned()]), target_execution: "nobody".to_owned(), ..Default::default() };
     assert_eq!(call(&stale.cfg, "hook.add", |r| r.hook = Some(h)).await?.code, "ok");
     let stale_sock = stale.cfg.host_socket.clone();
+    let snapshot = stale.cfg.state_dir.join("state.json");
     stop(stale).await?;
+    let mut persisted: sanctuary_wire::State = serde_json::from_slice(&std::fs::read(&snapshot)?)?;
+    persisted.wake_hooks.make_mut().push(sanctuary_wire::WakeHook {
+        id: "bad-target".into(),
+        target_execution: "../escape".into(),
+        ..Default::default()
+    });
+    std::fs::write(snapshot, serde_json::to_vec(&persisted)?)?;
     drop(std::os::unix::net::UnixListener::bind(&stale_sock)?);
     let corrupt = home.path().join("sessions").join("corrupt");
     std::fs::create_dir_all(&corrupt)?;
@@ -54,6 +62,7 @@ async fn doctor_findings() -> TestResult {
     let codes: Vec<(&str, &str)> = report.findings.iter().map(|f| (f.code.as_str(), f.execution.as_str())).collect();
     assert!(codes.contains(&("stale_host_socket", "stale")), "{codes:?}");
     assert!(codes.contains(&("wakehook_missing_target", "stale")), "{codes:?}");
+    assert!(codes.contains(&("wakehook_invalid_target", "stale")), "{codes:?}");
     assert!(codes.contains(&("corrupt_state_json", "corrupt")), "{codes:?}");
     assert!(codes.contains(&("broken_symlink", "corrupt")), "{codes:?}");
     assert!(!report.healthy);
@@ -124,6 +133,7 @@ async fn startup_attachments_refresh_on_tick_and_status_and_feed_doctor_and_up()
         "quarantined_conversation_id":"previous-id", "quarantined_reason":"content_safety_poisoned",
     }).to_string();
     std::fs::write(offline.join("runtime.json"), &snapshot)?;
+    std::fs::set_permissions(offline.join("runtime.json"), std::fs::Permissions::from_mode(0o600))?;
     let mut options = up(home.path());
     options.seats.push("offline".into());
     options.fresh = true;
@@ -378,6 +388,7 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
         r#"{"version":"seat-runtime/v1","seat":"ok","last_conversation_id":"--exec"}"#,
     ] {
         std::fs::write(&rt, bad)?;
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o600))?;
         for (fresh, dry_run) in [(false, true), (true, true), (true, false)] {
             let r = run_up(UpOptions { fresh, dry_run, ..opts.clone() }).await?;
             assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("runtime.json")), "{bad}: {r:?}");
@@ -453,6 +464,53 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
         opts.seats = vec![case.to_owned()];
         let r = run_up(opts.clone()).await?;
         assert!(r.first().is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains("plan.json")), "{case}: {r:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_revalidates_seat_files_under_up_lock_before_stop() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for leaf in ["launch.json", "runtime.json", "plan.json"] {
+        let home = tmp_home()?;
+        let config = cfg(home.path(), "race")?;
+        let dir = &config.seat_dir;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("launch.json"), json!({
+            "version":"launch-spec/v1", "seat":"race", "harness":"codex", "mode":"headless"
+        }).to_string())?;
+        std::fs::write(dir.join("plan.json"), json!({
+            "binary":std::env::current_exe()?.canonicalize()?, "args":[]
+        }).to_string())?;
+        let listener = tokio::net::UnixListener::bind(&config.host_socket)?;
+        let serve = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut raw = String::new();
+            stream.read_line(&mut raw).await?;
+            assert_eq!(serde_json::from_str::<Value>(&raw)?["op"], "status");
+            assert!(dir.join("up.lock").is_file());
+            std::fs::write(dir.join(leaf), b"{")?;
+            std::fs::set_permissions(dir.join(leaf), std::fs::Permissions::from_mode(0o600))?;
+            let reply = json!({"code":"ok","state":{"execution":"race","epoch":1}});
+            stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let opts = UpOptions {
+            seats: vec!["race".into()],
+            restart: true,
+            dry_run: false,
+            ..up(home.path())
+        };
+        let (served, report) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, run_up(opts))
+        }).await?;
+        served?;
+        let report = report?;
+        assert!(report.first().is_some_and(|r| {
+            !r.ok && r.code == "invalid_seat_launch_spec" && r.message.contains(leaf)
+        }), "{leaf}: {report:?}");
     }
     Ok(())
 }

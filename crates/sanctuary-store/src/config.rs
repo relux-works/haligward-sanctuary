@@ -11,7 +11,7 @@ use sanctuary_wire::{
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -99,6 +99,10 @@ fn normalize_detach_key(value: &str) -> Result<String, StoreError> {
     Ok(format!("{} {}", parts[0], second))
 }
 
+fn owned_leaf(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.uid() == nix::unistd::geteuid().as_raw() && meta.nlink() == 1
+}
+
 fn read_home_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
     let Some(resolved) = resolve_home_dir(dir, false)? else {
         return Ok(None);
@@ -117,7 +121,7 @@ fn read_home_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, StoreError>
         Err(e) => return Err(StoreError::StateUnreadable(e)),
     };
     let info = file.metadata().map_err(StoreError::StateUnreadable)?;
-    if !info.is_file() {
+    if !owned_leaf(&info) {
         return Err(StoreError::StateNotPrivate);
     }
     let mut data = Vec::new();
@@ -132,7 +136,7 @@ fn read_home_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, StoreError>
 
 fn check_home_leaf(dir: &Path, name: &str) -> Result<(), StoreError> {
     match fs::symlink_metadata(dir.join(name)) {
-        Ok(info) if !info.is_file() => Err(StoreError::StateNotPrivate),
+        Ok(info) if !owned_leaf(&info) => Err(StoreError::StateNotPrivate),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(StoreError::StateWriteFailed(error)),
@@ -165,6 +169,7 @@ pub fn load_global_config(home_dir: impl AsRef<Path>) -> Result<GlobalConfig, St
     let Some(raw) = read_home_file(home_dir.as_ref(), "config.json")? else {
         return Ok(default_global_config());
     };
+    sanctuary_wire::reject_duplicate_json_keys(&raw).map_err(|_| StoreError::StateCorrupt)?;
     let mut supplied: serde_json::Value =
         serde_json::from_slice(&raw).map_err(|_| StoreError::StateCorrupt)?;
     for (key, fallback) in [("default_access", "local"), ("max_access", "remote")] {
@@ -269,7 +274,7 @@ pub fn remove_frozen_tmux(home_dir: impl AsRef<Path>) -> Result<(), StoreError> 
     };
     let path = resolved.join("frozen-tmux.json");
     match fs::symlink_metadata(&path) {
-        Ok(info) if !info.is_file() => return Err(StoreError::StateNotPrivate),
+        Ok(info) if !owned_leaf(&info) => return Err(StoreError::StateNotPrivate),
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(StoreError::StateWriteFailed(error)),

@@ -37,9 +37,11 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         f.get("socket").map(Path::new),
     )?;
     store::validate_socket_path(&paths.host_socket).map_err(|e| CliError::args(e.to_string()))?;
-    store::validate_socket_path(&paths.runner_socket).map_err(|e| CliError::args(e.to_string()))?;
     let global = store::load_global_config(&home)?;
     let mode = enum_flag::<WireMode>(f.value("mode", "headless"), "unsupported_mode")?;
+    if mode == WireMode::Headless {
+        store::validate_socket_path(&paths.runner_socket).map_err(|e| CliError::args(e.to_string()))?;
+    }
     let backend = if let Some(raw) = f.optional("interactive-backend") {
         enum_flag(&raw, "unsupported_interactive_backend")?
     } else if f.optional("tmux-session").is_some() {

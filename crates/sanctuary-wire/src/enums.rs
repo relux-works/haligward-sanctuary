@@ -73,42 +73,115 @@ wire_enum!(ControlOp, Status, {
     ModelStatus => "model.status", Freeze => "freeze", Unfreeze => "unfreeze"
 });
 
-macro_rules! core_conversion {
-    ($wire:ident, $core:ident, $($variant:ident),+ $(,)?) => {
-        impl From<types::$core> for $wire {
-            fn from(value: types::$core) -> Self {
-                match value { $(types::$core::$variant => Self::$variant),+ }
-            }
+impl From<types::Fence> for WireFence {
+    fn from(value: types::Fence) -> Self {
+        match value {
+            types::Fence::Open => Self::Open,
+            types::Fence::Held => Self::Held,
+            types::Fence::Unknown => Self::Unknown,
         }
-        impl From<$wire> for types::$core {
-            fn from(value: $wire) -> Self {
-                match value { $($wire::$variant => Self::$variant),+ }
-            }
-        }
-    };
+    }
 }
-core_conversion!(WireFence, Fence, Open, Held, Unknown);
-core_conversion!(
-    WireInputState,
-    InputState,
-    Idle,
-    Busy,
-    Draft,
-    Approval,
-    Unknown,
-    SecurityStop
-);
-core_conversion!(WireRecordState, RecordState, Queued, Unknown, Applied);
-core_conversion!(WireAccessMode, AccessMode, Locked, Local, Remote);
-core_conversion!(
-    WireGoalState,
-    GoalState,
-    Inactive,
-    Active,
-    Satisfied,
-    Completed,
-    Exhausted
-);
+
+impl From<WireFence> for types::Fence {
+    fn from(value: WireFence) -> Self {
+        match value {
+            WireFence::Open => Self::Open,
+            WireFence::Held => Self::Held,
+            WireFence::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<types::InputState> for WireInputState {
+    fn from(value: types::InputState) -> Self {
+        match value {
+            types::InputState::Idle => Self::Idle,
+            types::InputState::Busy => Self::Busy,
+            types::InputState::Draft => Self::Draft,
+            types::InputState::Approval => Self::Approval,
+            types::InputState::Unknown => Self::Unknown,
+            types::InputState::SecurityStop => Self::SecurityStop,
+        }
+    }
+}
+
+impl From<WireInputState> for types::InputState {
+    fn from(value: WireInputState) -> Self {
+        match value {
+            WireInputState::Idle => Self::Idle,
+            WireInputState::Busy => Self::Busy,
+            WireInputState::Draft => Self::Draft,
+            WireInputState::Approval => Self::Approval,
+            WireInputState::Unknown => Self::Unknown,
+            WireInputState::SecurityStop => Self::SecurityStop,
+        }
+    }
+}
+
+impl From<types::RecordState> for WireRecordState {
+    fn from(value: types::RecordState) -> Self {
+        match value {
+            types::RecordState::Queued => Self::Queued,
+            types::RecordState::Unknown => Self::Unknown,
+            types::RecordState::Applied => Self::Applied,
+        }
+    }
+}
+
+impl From<WireRecordState> for types::RecordState {
+    fn from(value: WireRecordState) -> Self {
+        match value {
+            WireRecordState::Queued => Self::Queued,
+            WireRecordState::Unknown => Self::Unknown,
+            WireRecordState::Applied => Self::Applied,
+        }
+    }
+}
+
+impl From<types::AccessMode> for WireAccessMode {
+    fn from(value: types::AccessMode) -> Self {
+        match value {
+            types::AccessMode::Locked => Self::Locked,
+            types::AccessMode::Local => Self::Local,
+            types::AccessMode::Remote => Self::Remote,
+        }
+    }
+}
+
+impl From<WireAccessMode> for types::AccessMode {
+    fn from(value: WireAccessMode) -> Self {
+        match value {
+            WireAccessMode::Locked => Self::Locked,
+            WireAccessMode::Local => Self::Local,
+            WireAccessMode::Remote => Self::Remote,
+        }
+    }
+}
+
+impl From<types::GoalState> for WireGoalState {
+    fn from(value: types::GoalState) -> Self {
+        match value {
+            types::GoalState::Inactive => Self::Inactive,
+            types::GoalState::Active => Self::Active,
+            types::GoalState::Satisfied => Self::Satisfied,
+            types::GoalState::Completed => Self::Completed,
+            types::GoalState::Exhausted => Self::Exhausted,
+        }
+    }
+}
+
+impl From<WireGoalState> for types::GoalState {
+    fn from(value: WireGoalState) -> Self {
+        match value {
+            WireGoalState::Inactive => Self::Inactive,
+            WireGoalState::Active => Self::Active,
+            WireGoalState::Satisfied => Self::Satisfied,
+            WireGoalState::Completed => Self::Completed,
+            WireGoalState::Exhausted => Self::Exhausted,
+        }
+    }
+}
 
 impl WakeEvent {
     pub fn parse(value: &str) -> Option<Self> {
@@ -155,6 +228,27 @@ impl RefusalCode {
 
 impl From<types::CoreError> for RefusalCode {
     fn from(error: types::CoreError) -> Self {
-        Self(error.as_code())
+        Self(match error {
+            types::CoreError::SequenceExhausted => "sequence_exhausted",
+            types::CoreError::QueueCapacityExceeded => "queue_capacity_exceeded",
+            types::CoreError::SecurityStopped => "security_stopped",
+            types::CoreError::SessionStopped => "session_stopped",
+            types::CoreError::SessionFrozen => "session_frozen",
+            types::CoreError::ReconciliationRequired => "reconciliation_required",
+            types::CoreError::FenceHeld => "fence_held",
+            types::CoreError::InputIneligible => "input_ineligible",
+            types::CoreError::LockedAccessImmutable => "locked_access_immutable",
+            types::CoreError::AccessExceedsGlobalCeiling => "access_exceeds_global_ceiling",
+            types::CoreError::InvalidGoalSpec => "invalid_goal_objective",
+            types::CoreError::GoalNotActive => "goal_not_active",
+            types::CoreError::GoalPredicateUnmet => "goal_predicate_unmet",
+            types::CoreError::NotQuiescent => "not_quiescent",
+            types::CoreError::AlreadyFrozen => "already_frozen",
+            types::CoreError::NotFrozen => "not_frozen",
+            types::CoreError::InvalidReminderSchedule => "invalid_reminder_schedule",
+            types::CoreError::TimestampOverflow => "timestamp_overflow",
+            types::CoreError::InvalidCompaction => "state_corrupt",
+            types::CoreError::RunnerUnhealthy => "runner_unavailable",
+        })
     }
 }

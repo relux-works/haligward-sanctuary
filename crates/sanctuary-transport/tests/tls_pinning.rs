@@ -7,7 +7,7 @@ use common::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sanctuary_transport::{
     ControlClient, HOST_KEY_FILE, HostConfig, KNOWN_HOSTS_FILE, ServerPinSource,
-    format_authorized_key, generate_identity_file, host_key_info, resolve_server_pins, run_host,
+    format_authorized_key, generate_identity_file, host_key_info, parse_server_key, resolve_server_pins, run_host,
 };
 use sanctuary_wire::{Request, WireAccessMode};
 use std::{
@@ -175,7 +175,7 @@ async fn pinned_client_admitted_and_status_reports_host_key() -> TestResult {
         local_status.tls_host_public_key.as_deref(),
         Some(info.public_key.as_str())
     );
-    let client = ControlClient::tls(&remote.addr, &remote.identity, vec![remote.pin], IO);
+    let client = ControlClient::tls(&remote.addr, &remote.identity, parse_server_key(&hex::encode(remote.pin))?, IO);
     let over_tls = client.request(&status_req()).await?;
     assert_eq!(over_tls.code, "ok");
     assert_eq!(
@@ -201,22 +201,19 @@ async fn pinned_client_admitted_and_status_reports_host_key() -> TestResult {
 async fn unpinned_and_wrong_pin_refused() -> TestResult {
     let home = private_home()?;
     let remote = start_remote(home.path(), "wrongpin").await?;
-    let unpinned = ControlClient::tls(&remote.addr, &remote.identity, Vec::new(), IO);
-    assert_eq!(
-        code(unpinned.request(&status_req()).await),
-        "server_key_required"
-    );
-    assert_eq!(
-        code(unpinned.wait("wrongpin", Duration::from_millis(100)).await),
-        "server_key_required"
-    );
+    let unpinned = ServerPinSource {
+        home: home.path().to_owned(),
+        server_key: None,
+        known_hosts: None,
+    };
+    assert_eq!(code(resolve_server_pins(&unpinned, &remote.addr)), "server_key_required");
     let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
-    let wrong = ControlClient::tls(&remote.addr, &remote.identity, vec![raw_key(&other)?], IO);
+    let wrong = ControlClient::tls(&remote.addr, &remote.identity, parse_server_key(&hex::encode(raw_key(&other)?))?, IO);
     assert_eq!(
         code(wrong.request(&status_req()).await),
         "server_key_mismatch"
     );
-    let right = ControlClient::tls(&remote.addr, &remote.identity, vec![remote.pin], IO);
+    let right = ControlClient::tls(&remote.addr, &remote.identity, parse_server_key(&hex::encode(remote.pin))?, IO);
     assert_eq!(right.request(&status_req()).await?.code, "ok");
     stop(remote.running).await?;
     Ok(())
@@ -240,7 +237,7 @@ async fn rogue_mitm_server_refused_before_request() -> TestResult {
     )?;
     let rogue = rogue_server(cert, &rogue_key).await?;
 
-    let victim = ControlClient::tls(&rogue.addr, &remote.identity, vec![remote.pin], IO);
+    let victim = ControlClient::tls(&rogue.addr, &remote.identity, parse_server_key(&hex::encode(remote.pin))?, IO);
     assert_eq!(
         code(victim.request(&status_req()).await),
         "server_key_mismatch"
@@ -254,7 +251,7 @@ async fn rogue_mitm_server_refused_before_request() -> TestResult {
     let control = ControlClient::tls(
         &rogue.addr,
         &remote.identity,
-        vec![raw_key(&rogue_key)?],
+        parse_server_key(&hex::encode(raw_key(&rogue_key)?))?,
         IO,
     );
     assert_eq!(control.request(&status_req()).await?.code, "rogue_answer");
@@ -274,7 +271,7 @@ async fn expired_or_forged_server_cert_refused() -> TestResult {
     let home = private_home()?;
     let identity = authorize(home.path())?;
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
-    let pin = vec![raw_key(&key)?];
+    let pin = parse_server_key(&hex::encode(raw_key(&key)?))?;
     let now = time::OffsetDateTime::now_utc();
 
     let expired = ed25519_cert(
@@ -387,7 +384,7 @@ async fn host_key_survives_restart() -> TestResult {
     let second = start_remote(home.path(), "restart").await?;
     assert_eq!(second.pin, pin);
     assert_eq!(status(&second.running.cfg).await?.tls_host_public_key, line);
-    let c = ControlClient::tls(&second.addr, &second.identity, vec![pin], IO);
+    let c = ControlClient::tls(&second.addr, &second.identity, parse_server_key(&hex::encode(pin))?, IO);
     assert_eq!(c.request(&status_req()).await?.code, "ok");
     stop(second.running).await?;
     Ok(())

@@ -1332,7 +1332,7 @@ async fn attach(args: &[String]) -> Result<u8> {
             return Err(CliError::args("tmux_remote_attach_unsupported"));
         }
         let session = if s.tmux_session.is_empty() {
-            format!("curator-{}", s.execution)
+            format!("sanctuary-{}", s.execution)
         } else {
             s.tmux_session.clone()
         };

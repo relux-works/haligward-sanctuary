@@ -237,3 +237,11 @@ pub fn validate_ingress_event(event: &IngressEvent) -> Result<(), AttachmentIngr
     }
     Ok(())
 }
+
+#[test]
+fn ingress_rejects_current_legacy_and_loader_prefixes() {
+    for prefix in ["ARCHON_", "CURATOR_", "HALIGWARD_", "LD_", "DYLD_"] {
+        assert!(is_forbidden_ingress_env_name(&format!("{prefix}EXAMPLE")), "{prefix}");
+    }
+    assert!(!is_forbidden_ingress_env_name("EXAMPLE"));
+}

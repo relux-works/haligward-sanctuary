@@ -1,4 +1,4 @@
-//! `WakeHook` firing, trigger-key deduplication, and one-shot settlement (`HS-VCORE-009`).
+//! `WakeHook` firing, trigger-key deduplication, and one-shot settlement (`FSPEC-001`: `HS-FCORE-028`, `-029`).
 
 use crate::types::{DeliveryOutcome, MAX_U32, WakeDecision};
 
@@ -11,9 +11,8 @@ pub struct WakeHookState {
     /// One-shot hook: retired after its first confirmed delivery.
     pub once: bool,
     pub fired_count: u32,
-    /// Trigger key of the last confirmed delivery (meaningful only when `has_fired`).
-    pub last_trigger_key: u64,
-    pub has_fired: bool,
+    /// Trigger key of the last confirmed delivery (`None` before first confirmed delivery).
+    pub last_trigger_key: Option<u64>,
 }
 
 /// Hook state after settlement plus the retirement verdict.
@@ -26,7 +25,10 @@ pub struct WakeSettleOutcome {
 
 /// `true` when the hook already delivered for `trigger_key`.
 pub fn is_duplicate_trigger(hook: WakeHookState, trigger_key: u64) -> bool {
-    hook.has_fired && hook.last_trigger_key == trigger_key
+    match hook.last_trigger_key {
+        Some(last_key) => last_key == trigger_key,
+        None => false,
+    }
 }
 
 /// Decides whether the hook fires for `event_bit` / `trigger_key`.
@@ -65,7 +67,7 @@ pub fn saturating_increment(value: u32) -> u32 {
 ///
 /// ```
 /// use sanctuary_core::*;
-/// let h = WakeHookState { event_mask: WAKE_QUIESCENT, once: true, fired_count: 0, last_trigger_key: 0, has_fired: false };
+/// let h = WakeHookState { event_mask: WAKE_QUIESCENT, once: true, fired_count: 0, last_trigger_key: None };
 /// assert!(!settle_wake_hook(h, 42, DeliveryOutcome::Failed).remove);
 /// assert!(settle_wake_hook(h, 42, DeliveryOutcome::Delivered).remove);
 /// ```
@@ -84,8 +86,7 @@ pub fn settle_wake_hook(
                 event_mask: hook.event_mask,
                 once: hook.once,
                 fired_count: saturating_increment(hook.fired_count),
-                last_trigger_key: trigger_key,
-                has_fired: true,
+                last_trigger_key: Some(trigger_key),
             },
             remove: hook.once,
         },

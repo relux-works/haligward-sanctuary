@@ -187,7 +187,8 @@ impl RunnerServer {
                 return Err(coded("invalid_runner_plan"));
             }
         // Bind before workload creation: an occupied endpoint has no spawn effect.
-        let (listener, _) = ipc::bind_socket(&cfg.socket, &crate::SocketAcl::default(), None).await?;
+        let path = sanctuary_store::SocketPath::parse(&cfg.socket)?;
+        let listener = ipc::bind_socket(&path, ipc::ListenAcl::Private, None).await?;
         let instance = crate::util::random_hex(16);
         let (exited_tx, _) = watch::channel(false);
         let internal = cfg.plan.is_none();
@@ -826,7 +827,8 @@ pub(crate) struct RunnerClient {
 
 impl RunnerClient {
     pub(crate) async fn dial(socket: &Path, timeout: Duration) -> Result<Self, TransportError> {
-        let stream = tokio::time::timeout(timeout, UnixStream::connect(socket))
+        let path = sanctuary_store::SocketPath::parse(socket)?;
+        let stream = tokio::time::timeout(timeout, UnixStream::connect(path.as_path()))
             .await
             .map_err(|_| coded("runner_unavailable"))?
             .map_err(|_| coded("runner_unavailable"))?;

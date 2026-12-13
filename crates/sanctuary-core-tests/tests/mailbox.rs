@@ -77,7 +77,7 @@ fn inconsistent_window_is_state_corrupt() {
     assert_eq!(enqueue_record(mb(1, 33, 1, false)), Err(CoreError::InvalidCompaction));
     assert_eq!(compact_one_applied(mb(1, 0, 1, false)), Err(CoreError::InvalidCompaction));
     assert_eq!(mark_applied(mb(1, 0, 1, false)), Err(CoreError::InvalidCompaction));
-    assert_eq!(CoreError::InvalidCompaction.as_code(), "state_corrupt");
+    assert_eq!(sanctuary_wire::RefusalCode::from(CoreError::InvalidCompaction).as_code(), "state_corrupt");
 }
 
 // Claim: compaction removes one applied record and keeps the sequence and non-applied count.
@@ -115,4 +115,38 @@ fn mark_applied_bounds() {
 fn zero_window_refuses() {
     let s = MailboxState { max_records: 0, ..mb(0, 0, 0, false) };
     assert_eq!(enqueue_record(s), Err(CoreError::QueueCapacityExceeded));
+}
+
+// A pending reference pins an applied record. Only the unpinned leading run is evictable.
+#[test]
+fn compaction_preserves_pinned_and_out_of_order_records() -> Result<(), CoreError> {
+    use RecordState::{Applied, Queued, Unknown};
+    let mut records = [Applied, Unknown, Queued, Applied, Applied];
+    let mut pending = [false, false, false, true, false];
+
+    // Reconcile the third record first. The gap at the second record still ends the prefix.
+    for (index, prefix) in [(2, 1), (1, 3), (3, 5)] {
+        records[index] = Applied;
+        pending[index] = false;
+        let projected = records.iter().zip(pending)
+            .take_while(|(state, pinned)| **state == Applied && !*pinned)
+            .count();
+        assert_eq!(projected, prefix);
+        let state = mb(17, 5, projected as u32, false);
+        for drop in 0..=records.len() {
+            let batch = compact_applied_batch(state, drop as u32);
+            let singles = (0..drop).try_fold(state, |s, _| compact_one_applied(s));
+            assert_eq!(batch, singles);
+            if drop <= prefix {
+                let remaining = batch?;
+                assert_eq!(remaining.record_count as usize, records[drop..].len());
+                assert_eq!(remaining.applied_count as usize, prefix - drop);
+                assert!(records[..drop].iter().all(|r| *r == Applied));
+                assert!(!pending[..drop].contains(&true));
+            } else {
+                assert_eq!(batch, Err(CoreError::QueueCapacityExceeded));
+            }
+        }
+    }
+    Ok(())
 }

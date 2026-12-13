@@ -1,5 +1,5 @@
 use crate::StoreError;
-use sanctuary_wire::{MAX_SOCKET_PATH_BYTES, is_scalar};
+use sanctuary_wire::{ExecutionId, MAX_SOCKET_PATH_BYTES};
 use std::{
     ffi::OsString,
     os::unix::ffi::OsStrExt,
@@ -64,26 +64,31 @@ pub struct SessionPaths {
     pub output_log: PathBuf,
 }
 
-fn execution_component(execution: &str) -> Result<&str, StoreError> {
-    let execution = if execution.is_empty() {
-        "default"
-    } else {
-        execution
-    };
-    if !is_scalar(execution) || execution.contains('/') || matches!(execution, "." | "..") {
-        return Err(StoreError::InvalidExecution);
+fn execution_component(execution: &str) -> Result<ExecutionId, StoreError> {
+    ExecutionId::parse(if execution.is_empty() { "default" } else { execution })
+        .map_err(|_| StoreError::InvalidExecution)
+}
+
+/// Only refine a socket when it will actually be used.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SocketPath(PathBuf);
+
+impl SocketPath {
+    pub fn parse(path: &Path) -> Result<Self, StoreError> {
+        let bytes = path.as_os_str().as_bytes();
+        if !path.is_absolute() || bytes.len() > MAX_SOCKET_PATH_BYTES || bytes.contains(&0) {
+            return Err(StoreError::InvalidSocketPath);
+        }
+        Ok(Self(path.to_owned()))
     }
-    Ok(execution)
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
 }
 
 pub fn validate_socket_path(path: &Path) -> Result<(), StoreError> {
-    if !path.is_absolute()
-        || path.as_os_str().as_bytes().len() > MAX_SOCKET_PATH_BYTES
-        || path.as_os_str().as_bytes().contains(&0)
-    {
-        return Err(StoreError::InvalidSocketPath);
-    }
-    Ok(())
+    SocketPath::parse(path).map(|_| ())
 }
 
 /// Empty/None overrides use <home>/sessions/<execution>. A state directory
@@ -100,7 +105,7 @@ pub fn resolve_session_paths(
         .map_or_else(default_home_dir, Path::to_owned);
     let session_dir = home_dir
         .join("sessions")
-        .join(execution_component(execution)?);
+        .join(execution_component(execution)?.as_str());
     let state_dir = state_dir
         .filter(|path| !path.as_os_str().is_empty())
         .map_or_else(|| session_dir.clone(), Path::to_owned);
@@ -126,7 +131,7 @@ pub fn shared_run_socket_path(execution: &str) -> Result<Option<PathBuf>, StoreE
     }
     Ok(Some(
         Path::new(DEFAULT_SHARED_RUN_DIR)
-            .join(execution_component(execution)?)
+            .join(execution_component(execution)?.as_str())
             .join("host.sock"),
     ))
 }
@@ -150,7 +155,7 @@ pub fn resolve_existing_host_socket_in(
         return Ok(local);
     }
     let shared = shared_root
-        .join(execution_component(execution)?)
+        .join(execution_component(execution)?.as_str())
         .join("host.sock");
     Ok(if shared.exists() { shared } else { local })
 }

@@ -186,10 +186,16 @@ for line in sys.stdin:
 
     // 3. `intervention_needed` WakeHook MUST have fired for `fence -> unknown`.
     let hook_deadline = Instant::now() + Duration::from_secs(5);
-    while !hook_log.exists() && Instant::now() < hook_deadline {
+    let mut hook_text = String::new();
+    while Instant::now() < hook_deadline {
+        if let Ok(text) = std::fs::read_to_string(&hook_log)
+            && !text.is_empty()
+        {
+            hook_text = text;
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let hook_text = std::fs::read_to_string(&hook_log)?;
     assert!(
         hook_text.contains("intervention_needed")
             && hook_text.contains("fence transitioned to unknown")

@@ -177,6 +177,7 @@ impl Sandbox {
         std::fs::write(seat.join("launch.json"), spec.to_string())?;
         if let Some(rt) = runtime {
             std::fs::write(seat.join("runtime.json"), rt.to_string())?;
+            std::fs::set_permissions(seat.join("runtime.json"), std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
@@ -835,6 +836,7 @@ fn up_rejects_invalid_specs_and_bins() -> Res<()> {
                 .to_string(),
         )?;
         std::fs::write(seat.join("runtime.json"), runtime)?;
+        std::fs::set_permissions(seat.join("runtime.json"), std::fs::Permissions::from_mode(0o600))?;
     }
     let fifo = sb.seat_dir("fifo")?.join("launch.json");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)?;
@@ -1123,6 +1125,7 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
                     "quarantined_reason":"content_safety_poisoned", "quarantined_at":"2026-01-01T00:00:00Z",
                 });
                 std::fs::write(dir.join("runtime.json"), runtime.to_string())?;
+                std::fs::set_permissions(dir.join("runtime.json"), std::fs::Permissions::from_mode(0o600))?;
                 std::fs::remove_file(&socket)?;
             }
             writeln!(stream, "{}", json!({"code":"ok","state":{"execution":seat,"epoch":1}}))?;

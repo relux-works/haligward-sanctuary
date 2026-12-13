@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::ops::{Deref, DerefMut};
@@ -283,4 +285,62 @@ pub fn to_go_json_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, ser
         previous = Some(ch);
     }
     Ok(pretty)
+}
+
+/// Check keys before any intermediate JSON object can discard duplicates.
+/// Each map has its own set of decoded keys, including maps inside arrays.
+pub fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+
+    struct Checked;
+    impl<'de> Deserialize<'de> for Checked {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Checked)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Checked {
+        type Value = Checked;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON with unique object keys")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Checked, M::Error> {
+            let mut keys = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(M::Error::custom("duplicate JSON key"));
+                }
+                map.next_value::<Checked>()?;
+            }
+            Ok(Checked)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Checked, A::Error> {
+            while seq.next_element::<Checked>()?.is_some() {}
+            Ok(Checked)
+        }
+
+        fn visit_unit<E>(self) -> Result<Checked, E> {
+            Ok(self)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
+            Ok(self)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+            Ok(self)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
+            Ok(self)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
+            Ok(self)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
+            Ok(self)
+        }
+    }
+
+    serde_json::from_slice::<Checked>(bytes).map(|_| ())
 }

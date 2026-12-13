@@ -124,7 +124,7 @@ fn outcome_of(input: &Value, key: &str) -> Result<DeliveryOutcome, String> {
 }
 
 fn refusal(e: CoreError) -> Value {
-    json!({ "ok": false, "code": e.as_code() })
+    json!({ "ok": false, "code": sanctuary_wire::RefusalCode::from(e).as_code() })
 }
 
 fn guard_state(input: &Value) -> Result<SessionGuardState, String> {
@@ -215,7 +215,11 @@ pub fn observe(op: &str, input: &Value) -> Result<Value, String> {
                 security_stopped: bool_of(input, "security_stopped")?,
             };
             Ok(
-                match reconcile_input_state(s, bool_of(input, "runner_healthy")?, 0) {
+                match apply_guard_command(s, GuardCommand::ReconcileInputState {
+                    runner_healthy: bool_of(input, "runner_healthy")?,
+                    in_flight_unknown: input.get("in_flight_unknown")
+                        .map(|_| u32_of(input, "in_flight_unknown")).transpose()?.unwrap_or(0),
+                }) {
                     Ok(n) => json!({ "ok": true, "input_state": input_state_code(n.input_state) }),
                     Err(e) => refusal(e),
                 },
@@ -232,7 +236,10 @@ pub fn observe(op: &str, input: &Value) -> Result<Value, String> {
                 security_stopped: false,
             };
             Ok(
-                match set_access_mode(s, access_of(input, "requested")?, access_of(input, "global_max")?) {
+                match apply_guard_command(s, GuardCommand::SetAccessMode {
+                    requested: access_of(input, "requested")?,
+                    global_max: access_of(input, "global_max")?,
+                }) {
                     Ok(_) => json!({ "ok": true }),
                     Err(e) => refusal(e),
                 },
@@ -267,11 +274,15 @@ pub fn observe(op: &str, input: &Value) -> Result<Value, String> {
                 event_mask: WAKE_ALL_MASK,
                 once: bool_of(input, "once")?,
                 fired_count,
-                last_trigger_key: u64_of(input, "last_trigger_key")?,
-                has_fired: fired_count > 0,
+                last_trigger_key: match &input["last_trigger_key"] {
+                    Value::Null => None,
+                    Value::String(key) if key.is_empty() => None,
+                    Value::String(key) => Some(key.parse().map_err(|_| "invalid trigger key")?),
+                    _ => Some(u64_of(input, "last_trigger_key")?),
+                },
             };
             let o = settle_wake_hook(hook, u64_of(input, "trigger_key")?, outcome_of(input, "outcome")?);
-            Ok(json!({ "remove": o.remove, "fired_count": o.state.fired_count }))
+            Ok(json!({ "remove": o.remove, "fired_count": o.state.fired_count, "last_trigger_key": o.state.last_trigger_key }))
         }
         "reminder_settle" => {
             let r = ReminderState {
@@ -352,6 +363,18 @@ fn vectors(suite: &Value) -> Result<&Vec<Value>, String> {
         .get("vectors")
         .and_then(Value::as_array)
         .ok_or_else(|| "`vectors` missing".to_string())
+}
+
+#[test]
+fn failed_wake_settlement_preserves_key_presence() -> Result<(), String> {
+    let mut input = json!({"once":true, "fired_count":7, "trigger_key":0, "outcome":"failed"});
+    assert_eq!(observe("wakehook_settle", &input)?["last_trigger_key"], Value::Null);
+    input["last_trigger_key"] = json!("");
+    assert_eq!(observe("wakehook_settle", &input)?["last_trigger_key"], Value::Null);
+    input["fired_count"] = json!(0);
+    input["last_trigger_key"] = json!(0);
+    assert_eq!(observe("wakehook_settle", &input)?["last_trigger_key"], json!(0));
+    Ok(())
 }
 
 // Claim: all CONF-006 vectors execute against sanctuary-core and every

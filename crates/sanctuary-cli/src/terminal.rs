@@ -304,9 +304,13 @@ pub(crate) struct AttachInputGuard {
 }
 
 impl AttachInputGuard {
-    pub(crate) fn new(config_path: Option<&std::path::Path>, harness: impl Into<String>) -> Self {
-        Self {
-            engine: sanctuary_transport::InputGuardEngine::new(config_path),
+    pub(crate) fn try_new(
+        config_path: Option<&std::path::Path>,
+        harness: impl Into<String>,
+    ) -> Result<Self> {
+        let engine = sanctuary_transport::InputGuardEngine::try_new(config_path)?;
+        Ok(Self {
+            engine,
             harness: harness.into(),
             state: GuardState::Ground,
             esc_buf: Vec::new(),
@@ -316,7 +320,11 @@ impl AttachInputGuard {
             paste_last_byte: None,
             shadow: Vec::new(),
             held: None,
-        }
+        })
+    }
+
+    pub(crate) fn set_harness(&mut self, harness: impl Into<String>) {
+        self.harness = harness.into();
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
@@ -1296,13 +1304,14 @@ pub async fn attach(
     unstuck_config: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut detach = DetachFilter::new(chord)?;
+    let mut input_guard = AttachInputGuard::try_new(unstuck_config, "")?;
     let (rows, cols) = size();
     let mut last_size = (rows, cols);
     let (response, stream) = client.attach_stream(execution, rows, cols).await?;
     if response.code != "ok" {
         return Err(CliError::runtime(response.code));
     }
-    let mut input_guard = AttachInputGuard::new(unstuck_config, attach_harness(&response.state));
+    input_guard.set_harness(attach_harness(&response.state));
     let mut winch = signal(SignalKind::window_change())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
@@ -1909,8 +1918,10 @@ mod tests {
     }
 
     #[test]
-    fn unterminated_paste_flushes_after_idle_or_max_duration() {
-        let mut guard = AttachInputGuard::new(None, "shell");
+    fn unterminated_paste_flushes_after_idle_or_max_duration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.toml");
+        let mut guard = AttachInputGuard::try_new(Some(&absent), "shell")?;
         let start = Instant::now();
         let paste = b"\x1b[200~hello";
         assert!(guard.filter(paste, start).forward.is_empty());
@@ -1931,11 +1942,14 @@ mod tests {
         assert_eq!(guard.tick(end), b"\x1b[200~aaaa");
         assert_eq!(guard.next_deadline(), None);
         assert_eq!(guard.filter(b"y", end).forward, b"y");
+        Ok(())
     }
 
     #[test]
     fn timed_out_large_paste_fits_input_frames() -> Result<()> {
-        let mut guard = AttachInputGuard::new(None, "shell");
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.toml");
+        let mut guard = AttachInputGuard::try_new(Some(&absent), "shell")?;
         let now = Instant::now();
         let mut paste = PASTE_START.to_vec();
         paste.resize(2 * MAX_ATTACH_INPUT_FRAME_BYTES + 1, b'x');
@@ -1951,8 +1965,10 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_and_detach_flush_pending_paste_immediately() {
-        let mut guard = AttachInputGuard::new(None, "shell");
+    fn ctrl_c_and_detach_flush_pending_paste_immediately() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.toml");
+        let mut guard = AttachInputGuard::try_new(Some(&absent), "shell")?;
         let now = Instant::now();
         let paste = b"\x1b[200~hello";
         assert!(guard.filter(paste, now).forward.is_empty());
@@ -1962,6 +1978,7 @@ mod tests {
         assert_eq!(guard.flush_pending(), paste);
         assert!(guard.flush_pending().is_empty());
         assert_eq!(guard.next_deadline(), None);
+        Ok(())
     }
 
     #[test]
@@ -1981,7 +1998,7 @@ action = "block"
 message = "blocked secret"
 "#,
         )?;
-        let mut guard = AttachInputGuard::new(Some(&cfg), "shell");
+        let mut guard = AttachInputGuard::try_new(Some(&cfg), "shell")?;
         let now = Instant::now();
         assert!(guard.filter(b"\x1b[200~FORBIDDEN_SECRET", now).forward.is_empty());
         let timed = guard.tick_guarded(now + PASTE_IDLE_TIMEOUT);
@@ -2021,7 +2038,7 @@ action = "warn"
 message = "Verify wording."
 "#,
         )?;
-        let mut guard = AttachInputGuard::new(Some(&cfg), "codex");
+        let mut guard = AttachInputGuard::try_new(Some(&cfg), "codex")?;
         let t0 = Instant::now();
 
         // 1. Blocked bracketed paste split byte-by-byte is dropped completely.
@@ -2093,7 +2110,8 @@ message = "Verify wording."
     }
 
     #[test]
-    fn bracketed_paste_preserved_in_scroll_filter_restored_on_detach_and_forwarded_atomically() {
+    fn bracketed_paste_preserved_in_scroll_filter_restored_on_detach_and_forwarded_atomically()
+    -> Result<()> {
         // 1. ScrollModeFilter preserves ?2004h/l standalone and inside combined
         //    private-mode CSIs in both native and passthrough modes.
         let mut native = ScrollModeFilter::new(WireScrollMode::Native);
@@ -2117,9 +2135,9 @@ message = "Verify wording."
 
         // 3. AttachInputGuard buffers split bracketed paste chunks and emits
         //    the entire paste atomically in one single forward chunk (fits in 1 AttachFrame).
-        let dir = tempfile::tempdir().ok();
-        let absent = dir.as_ref().map(|d| d.path().join("absent.toml"));
-        let mut guard = AttachInputGuard::new(absent.as_deref(), "agy");
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.toml");
+        let mut guard = AttachInputGuard::try_new(Some(&absent), "agy")?;
         let t0 = Instant::now();
         let part1 = b"\x1b[200~line one\n";
         let part2 = b"line two\nline three";
@@ -2130,6 +2148,29 @@ message = "Verify wording."
         let expected = b"\x1b[200~line one\nline two\nline three\x1b[201~";
         assert_eq!(final_out.forward, expected);
         assert_eq!(final_out.forward.chunks(MAX_ATTACH_INPUT_FRAME_BYTES).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn attach_input_guard_fails_closed_on_malformed_or_oversized_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.toml");
+        assert!(AttachInputGuard::try_new(Some(&absent), "agy").is_ok());
+
+        let corrupt = dir.path().join("corrupt.toml");
+        std::fs::write(&corrupt, "[[input_guard.rules]\nbroken = [")?;
+        let err = AttachInputGuard::try_new(Some(&corrupt), "agy")
+            .err()
+            .ok_or_else(|| CliError::runtime("corrupt config must fail closed"))?;
+        assert!(err.to_string().contains("invalid_unstuck_config"), "got: {err}");
+
+        let oversized = dir.path().join("oversized.toml");
+        std::fs::write(&oversized, "a".repeat(300 * 1024))?;
+        let err2 = AttachInputGuard::try_new(Some(&oversized), "agy")
+            .err()
+            .ok_or_else(|| CliError::runtime("oversized config must fail closed"))?;
+        assert!(err2.to_string().contains("invalid_unstuck_config"), "got: {err2}");
+        Ok(())
     }
 
     #[test]
