@@ -1,41 +1,479 @@
 {
   "conformance_tests": {
-    "sanctuary-cli": [
-      "binary_args_config_and_env_are_isolated",
-      "hs_rshell_010_staged_release_artifact_signing_digest_and_isolation"
+    "discovered_count": 22,
+    "executed": true,
+    "executed_tests": [
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "binary_args_config_and_env_are_isolated",
+          "package": "sanctuary-cli",
+          "target_kind": "test",
+          "target_name": "cli"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "hs_rshell_010_staged_release_artifact_signing_digest_and_isolation",
+          "package": "sanctuary-cli",
+          "target_kind": "test",
+          "target_name": "cli"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed",
+          "package": "sanctuary-conformance",
+          "target_kind": "test",
+          "target_name": "live_gate"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "conf_006_lean_theorems_are_gated",
+          "package": "sanctuary-core-tests",
+          "target_kind": "test",
+          "target_name": "conformance"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "queue_health_exact_boundaries_and_orthogonality",
+          "package": "sanctuary-core-tests",
+          "target_kind": "test",
+          "target_name": "interactive"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "pending_marker_is_fail_closed_even_if_dangling",
+          "package": "sanctuary-store",
+          "target_kind": "test",
+          "target_name": "persistence"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::heuristic_tick_preserves_draft_and_approval",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::interrupt_admits_before_esc_and_enforces_hard_guards",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::queue_starvation_persists_dedups_and_surfaces_in_doctor",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::self_heal_busy_to_idle_requires_stable_ready_and_expired_authority",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::tier1_waiter_cannot_double_claim_during_tier2_paste",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "host::tests::tier2_paste_aborts_before_enter_on_attach_input_and_freeze",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "burst_coalescing_pairs_notices_and_interrupt_bypasses",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "nonblocking_drain_and_persistent_wait_stream_armed",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "seam_apply_guard_command_matches_host_guard_ops",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "seam_compact_one_applied_matches_host_mailbox_eviction",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "detach_leaks_no_fds",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "detach"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "crash_restart_preserves_survivors",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "reclaim"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "tls_admits_authorized_and_rejects_unknown",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "tls"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "two_phase_ack_removes_items",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "wait"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "core_error_refusal_codes_exhaustive_literals",
+          "package": "sanctuary-wire",
+          "target_kind": "test",
+          "target_name": "contracts"
+        }
+      },
+      {
+        "status": "passed",
+        "test": {
+          "full_path": "go_computed_sha256_vectors",
+          "package": "sanctuary-wire",
+          "target_kind": "test",
+          "target_name": "digests"
+        }
+      }
     ],
-    "sanctuary-conformance": [
-      "hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed"
+    "passed_count": 22,
+    "required_count": 24,
+    "rule_edges": [
+      {
+        "kind": "model_only",
+        "rule_id": "HS-FCORE-002",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "seam_compact_one_applied_matches_host_mailbox_eviction",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-005",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "core_error_refusal_codes_exhaustive_literals",
+          "package": "sanctuary-wire",
+          "target_kind": "test",
+          "target_name": "contracts"
+        }
+      },
+      {
+        "kind": "model_only",
+        "rule_id": "HS-FCORE-016",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "seam_apply_guard_command_matches_host_guard_ops",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-036",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "burst_coalescing_pairs_notices_and_interrupt_bypasses",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-036",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "host::tests::self_heal_busy_to_idle_requires_stable_ready_and_expired_authority",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-037",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "host::tests::heuristic_tick_preserves_draft_and_approval",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-038",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "queue_health_exact_boundaries_and_orthogonality",
+          "package": "sanctuary-core-tests",
+          "target_kind": "test",
+          "target_name": "interactive"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-038",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "host::tests::queue_starvation_persists_dedups_and_surfaces_in_doctor",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "companion",
+        "rule_id": "HS-FCORE-039",
+        "spec_key": "FSPEC-001",
+        "test": {
+          "full_path": "host::tests::queue_starvation_persists_dedups_and_surfaces_in_doctor",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-001",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "conf_006_lean_theorems_are_gated",
+          "package": "sanctuary-core-tests",
+          "target_kind": "test",
+          "target_name": "conformance"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-002",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "go_computed_sha256_vectors",
+          "package": "sanctuary-wire",
+          "target_kind": "test",
+          "target_name": "digests"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-003",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "pending_marker_is_fail_closed_even_if_dangling",
+          "package": "sanctuary-store",
+          "target_kind": "test",
+          "target_name": "persistence"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-004",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "tls_admits_authorized_and_rejects_unknown",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "tls"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-005",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "detach_leaks_no_fds",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "detach"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-006",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "crash_restart_preserves_survivors",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "reclaim"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-007",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "two_phase_ack_removes_items",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "wait"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-008",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "binary_args_config_and_env_are_isolated",
+          "package": "sanctuary-cli",
+          "target_kind": "test",
+          "target_name": "cli"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-009",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed",
+          "package": "sanctuary-conformance",
+          "target_kind": "test",
+          "target_name": "live_gate"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-010",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "hs_rshell_010_staged_release_artifact_signing_digest_and_isolation",
+          "package": "sanctuary-cli",
+          "target_kind": "test",
+          "target_name": "cli"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-011",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "host::tests::tier2_paste_aborts_before_enter_on_attach_input_and_freeze",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-012",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "host::tests::tier1_waiter_cannot_double_claim_during_tier2_paste",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-013",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "host::tests::interrupt_admits_before_esc_and_enforces_hard_guards",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-014",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "host::tests::queue_starvation_persists_dedups_and_surfaces_in_doctor",
+          "package": "sanctuary-transport",
+          "target_kind": "lib",
+          "target_name": "sanctuary_transport"
+        }
+      },
+      {
+        "kind": "conformance_only",
+        "rule_id": "HS-RSHELL-015",
+        "spec_key": "SPEC-011",
+        "test": {
+          "full_path": "nonblocking_drain_and_persistent_wait_stream_armed",
+          "package": "sanctuary-transport",
+          "target_kind": "test",
+          "target_name": "delivery_liveness"
+        }
+      }
     ],
-    "sanctuary-core-tests": [
-      "conf_006_lean_theorems_are_gated",
-      "queue_health_exact_boundaries_and_orthogonality"
-    ],
-    "sanctuary-store": [
-      "pending_marker_is_fail_closed_even_if_dangling"
-    ],
-    "sanctuary-transport": [
-      "burst_coalescing_pairs_notices_and_interrupt_bypasses",
-      "crash_restart_preserves_survivors",
-      "detach_leaks_no_fds",
-      "heuristic_tick_preserves_draft_and_approval",
-      "interrupt_admits_before_esc_and_enforces_hard_guards",
-      "nonblocking_drain_and_persistent_wait_stream_armed",
-      "queue_starvation_persists_dedups_and_surfaces_in_doctor",
-      "seam_apply_guard_command_matches_host_guard_ops",
-      "seam_compact_one_applied_matches_host_mailbox_eviction",
-      "self_heal_busy_to_idle_requires_stable_ready_and_expired_authority",
-      "tier1_waiter_cannot_double_claim_during_tier2_paste",
-      "tier2_paste_aborts_before_enter_on_attach_input_and_freeze",
-      "tls_admits_authorized_and_rejects_unknown",
-      "two_phase_ack_removes_items"
-    ],
-    "sanctuary-wire": [
-      "go_computed_sha256_vectors"
-    ]
+    "skipped_count": 0
   },
-  "conformance_tests_count": 21,
   "conformance_tests_executed": true,
+  "controller_sha256": "fac3b1540b4358ec53bf70e05c3ce2c7fdc482a16c185afe51ac7963dcd4d6d7",
   "counts": {
     "conformance_only": 15,
     "gap": 0,
@@ -44,45 +482,960 @@
     "specs": 2,
     "theorems_check_axioms_gated": 20
   },
+  "dirty": false,
+  "extraction_tool_versions": {
+    "aeneas": "aeneas nightly-2026.11.30-b434e6e",
+    "charon": "0.1.329 (d8d7ce8db0d39b017f79d139ecf838134e22c14e)",
+    "rustc": "rustc 1.102.0-nightly (739adecd4 2026-11-24)",
+    "toolchain": "nightly-2026-11-25"
+  },
   "freshness_mode": "live",
   "leaves": {
-    "aeneas_lean_sha256": "1ec273d7ea1c746b186b8aa66f157fb713cd7d2f751859908cdeed99e93f8905",
-    "check_axioms_sha256": "4c832c03724f7fff0d16880b7d31d8dd628e2016b4f6ba6cc079a959f25396bf",
-    "conformance_tests_count": 21,
-    "conformance_tests_executed": true,
-    "freshness_mode": "live",
-    "manifest_rules_sha256": "fcfdb0adbb82b9d4054dd16a22ead67e9d73bb66925d6fd7ef2eb273596651b4",
-    "proofs_lean_sha256": "2a78a1c59e2090c1b71e583eb8768ba851da6b433d62c77bedac9a21c7c71961",
-    "rust_core_files_sha256": "3cb34b79f4cca9a6967ff893bcff58f693aa4f8e6b645a2d7b46e0edf278773a",
-    "shell_crates_sha256": "690c0bf2371de89db02102c5fe8eafef04075d11049d7373cd602dbd8ca31d9d",
-    "spec_revs": {
-      "FSPEC-001": "rev_rl4anataipfwoblwriijl77hne",
-      "SPEC-011": "rev_roiqcvpea6uhgsm6uk7tu5wrdu"
-    },
-    "spec_revs_sha256": "c5a3ebf4aa9a85238e4f9befedca6c1d823e95a3a735c85958fb8510b84c38f2",
-    "strict_fspec": true,
-    "strict_shell_seam": true,
-    "test_crates_sha256": "5259325223e3a2d3e7930aa131cb41ae8a05e6767631ac75101dbb6a2fbb38f0",
-    "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
+    "aeneas_lean_sha256": "993bd6032a29380c3b33de0c5dba8c4ab800c5d99134cd9f07f9a28c46a83920",
+    "check_axioms_sha256": "c0d61d7b65e28c80586c0946f481e854be77f426ace238c22820294b4851a310",
+    "inputs_sha256": "04df53fdb34ec3fd2bb232ef14dad55e9ccc277fb8e9b8bcb9e1add407ae4888",
+    "manifest_rules_sha256": "364c255900bf8caa0b290cf55dc207ea6b6ac8dc92de73aeb96ad0701a8ed816",
+    "proofs_lean_sha256": "ce6da0d0ea76e594acdcfb2063e2a74919c2fa85e121d4d6088c417ed3aa6beb",
+    "rust_core_files_sha256": "5fe5131c1700b19f5287d76d02b7ce78f143d4a7839facc13b364948f8ed726a",
+    "shell_crates_sha256": "fcbbefa1ed7b99ecba89dcfefa0ae5de97f2a3ae05592eb0fc3154635f5f6201",
+    "spec_revs_sha256": "bcbc35ad97679149710e49361cb3e7a24c91c6e7a11651ba80fda23e77f9ed06",
+    "test_crates_sha256": "cc55ca6f4896ce658021c27794e2ec319a62d004b6da9f680d319a87292c24b9"
   },
   "project": "haligward-sanctuary",
-  "proof_tree_sha256": "e30cc7c2cbde35e91ce52aa50119fa85953392b0497129be3290e2771a6ffb29",
-  "schema_version": 2,
+  "proof_tree_sha256": "0671b6dddac21aed7320e1c30a72539b238102966173785cc4b15e9bf392edd2",
+  "schema_version": 3,
   "shell_seam_audit": {
-    "binding_counts": {
-      "direct_call": 37,
-      "model_only": 2,
-      "unclassified": 0
-    },
-    "shell_crates_audited": [
-      "sanctuary-cli",
-      "sanctuary-store",
-      "sanctuary-transport",
-      "sanctuary-wire"
+    "audited_targets": [
+      {
+        "package": "sanctuary-cli",
+        "src_path": "crates/sanctuary-cli/src/lib.rs",
+        "target_kind": "lib",
+        "target_name": "sanctuary_cli"
+      },
+      {
+        "package": "sanctuary-cli",
+        "src_path": "crates/sanctuary-cli/src/main.rs",
+        "target_kind": "bin",
+        "target_name": "haligward-sanctuary"
+      },
+      {
+        "package": "sanctuary-store",
+        "src_path": "crates/sanctuary-store/src/lib.rs",
+        "target_kind": "lib",
+        "target_name": "sanctuary_store"
+      },
+      {
+        "package": "sanctuary-transport",
+        "src_path": "crates/sanctuary-transport/src/lib.rs",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "package": "sanctuary-transport",
+        "src_path": "crates/sanctuary-transport/fixtures/sanctuary-transport-fixture.rs",
+        "target_kind": "bin",
+        "target_name": "sanctuary-transport-fixture"
+      },
+      {
+        "package": "sanctuary-wire",
+        "src_path": "crates/sanctuary-wire/src/lib.rs",
+        "target_kind": "lib",
+        "target_name": "sanctuary_wire"
+      }
+    ],
+    "direct_call_count": 37,
+    "model_only_count": 2,
+    "resolved_calls": [
+      {
+        "col": 8,
+        "core_symbol": "sanctuary_core::types::access_rank",
+        "file": "crates/sanctuary-cli/src/host.rs",
+        "line": 137,
+        "package": "sanctuary-cli",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_cli"
+      },
+      {
+        "col": 11,
+        "core_symbol": "sanctuary_core::types::access_rank",
+        "file": "crates/sanctuary-cli/src/host.rs",
+        "line": 138,
+        "package": "sanctuary-cli",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_cli"
+      },
+      {
+        "col": 8,
+        "core_symbol": "sanctuary_core::types::access_rank",
+        "file": "crates/sanctuary-store/src/config.rs",
+        "line": 67,
+        "package": "sanctuary-store",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_store"
+      },
+      {
+        "col": 11,
+        "core_symbol": "sanctuary_core::types::access_rank",
+        "file": "crates/sanctuary-store/src/config.rs",
+        "line": 68,
+        "package": "sanctuary-store",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_store"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::mailbox::mark_applied",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 860,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::fence::reconcile_fence",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 876,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 8,
+        "core_symbol": "sanctuary_core::mailbox::compact_applied_batch",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 950,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 47,
+        "core_symbol": "sanctuary_core::fence::admit_delivery",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1594,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::admit_delivery",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1596,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::fence::set_access_mode",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1701,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 25,
+        "core_symbol": "sanctuary_core::fence::mark_fence_unknown",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1965,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 42,
+        "core_symbol": "sanctuary_core::fence::reconcile_fence",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1966,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 35,
+        "core_symbol": "sanctuary_core::fence::reconcile_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1969,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::trigger_security_stop",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1974,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::set_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 1976,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 13,
+        "core_symbol": "sanctuary_core::fence::check_not_stop_requested",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2259,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 13,
+        "core_symbol": "sanctuary_core::fence::check_not_security_stopped",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2260,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 27,
+        "core_symbol": "sanctuary_core::mailbox::enqueue_record",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2261,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::admit_delivery",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2292,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::admit_delivery",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2313,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 32,
+        "core_symbol": "sanctuary_core::mailbox::mark_applied",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2336,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 33,
+        "core_symbol": "sanctuary_core::fence::mark_fence_unknown",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 2365,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 9,
+        "core_symbol": "sanctuary_core::fence::check_not_security_stopped",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3099,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::check_not_stop_requested",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3100,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::check_not_frozen",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3101,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::check_fence_open",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3102,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::fence::check_not_security_stopped",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3408,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::fence::check_not_stop_requested",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3409,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::fence::check_not_frozen",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3410,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::fence::check_fence_open",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3411,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::interactive::decide_interactive",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3482,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::interactive::decide_interactive",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3514,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 30,
+        "core_symbol": "sanctuary_core::interactive::heal_busy_to_idle",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3517,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 24,
+        "core_symbol": "sanctuary_core::interactive::decide_interactive",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3579,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::fence::admit_delivery",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3810,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 25,
+        "core_symbol": "sanctuary_core::fence::set_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 3950,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::reconcile_fence",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4181,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::fence::release_fence",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4196,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::fence::hold_fence",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4198,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 28,
+        "core_symbol": "sanctuary_core::fence::request_stop",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4288,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 13,
+        "core_symbol": "sanctuary_core::goal::check_goal_active",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4363,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::goal::goal_advance",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4387,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 9,
+        "core_symbol": "sanctuary_core::reminders::validate_reminder_schedule",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4613,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 12,
+        "core_symbol": "sanctuary_core::reminders::is_timed_reminder",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4614,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 25,
+        "core_symbol": "sanctuary_core::reminders::arm_reminder",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4615,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 9,
+        "core_symbol": "sanctuary_core::fence::freeze_session",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4699,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 21,
+        "core_symbol": "sanctuary_core::fence::freeze_session",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4717,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 21,
+        "core_symbol": "sanctuary_core::fence::unfreeze_session",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4732,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 20,
+        "core_symbol": "sanctuary_core::hooks::evaluate_wake_hook",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4791,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::reminders::evaluate_reminder_event",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4808,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 27,
+        "core_symbol": "sanctuary_core::hooks::settle_wake_hook",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 4961,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::reminders::settle_reminder",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5144,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::reminders::is_timed_reminder",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5154,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 13,
+        "core_symbol": "sanctuary_core::fence::check_not_stop_requested",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5197,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 13,
+        "core_symbol": "sanctuary_core::fence::check_not_security_stopped",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5198,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 25,
+        "core_symbol": "sanctuary_core::fence::reconcile_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5314,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 25,
+        "core_symbol": "sanctuary_core::fence::set_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5316,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 12,
+        "core_symbol": "sanctuary_core::fence::check_not_security_stopped",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5446,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 12,
+        "core_symbol": "sanctuary_core::fence::check_not_stop_requested",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5449,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 12,
+        "core_symbol": "sanctuary_core::fence::check_not_frozen",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5452,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 27,
+        "core_symbol": "sanctuary_core::fence::check_fence_open",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5455,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 26,
+        "core_symbol": "sanctuary_core::interactive::classify_queue_health",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5524,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 27,
+        "core_symbol": "sanctuary_core::interactive::step_starvation_episode",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5561,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::reconcile_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5779,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::set_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5781,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::reconcile_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5849,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 33,
+        "core_symbol": "sanctuary_core::interactive::heal_busy_to_idle",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5857,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 29,
+        "core_symbol": "sanctuary_core::fence::set_input_state",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5867,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 16,
+        "core_symbol": "sanctuary_core::reminders::evaluate_reminder_time",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 5982,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::goal::is_truly_quiescent",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 6018,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 23,
+        "core_symbol": "sanctuary_core::goal::goal_nudge",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 6102,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      },
+      {
+        "col": 17,
+        "core_symbol": "sanctuary_core::goal::goal_set",
+        "file": "crates/sanctuary-transport/src/host.rs",
+        "line": 6730,
+        "package": "sanctuary-transport",
+        "resolution_kind": "qualified",
+        "target_kind": "lib",
+        "target_name": "sanctuary_transport"
+      }
     ],
     "unaudited_dependent_crates": [],
-    "unproven_called_core_fns": []
+    "uncalled_direct_proofs": [],
+    "unclassified_count": 0,
+    "unproven_called_core_fns": [],
+    "unresolved_possible_calls": [],
+    "waived_unresolved_calls": []
   },
+  "snapshot_sha256": "5012666d663bef1b70c7939e9b0e759c4930b0358884ea5dfbf1012bb0866b87",
+  "source_rev": "98b700008724b2d586d93eec07a81ceb4de8367f",
+  "strict_fspec": true,
+  "strict_shell_seam": true,
+  "theorem_bindings": [
+    [
+      "SanctuaryCore.Proofs.access_rank_total_order_soundness",
+      "types.access_rank"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_delivery_safety",
+      "fence.admit_delivery"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.check_fence_open"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.check_not_frozen"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.check_not_security_stopped"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.check_not_stop_requested"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.hold_fence"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.mark_fence_unknown"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.release_fence"
+    ],
+    [
+      "SanctuaryCore.Proofs.fence_guard_predicates_and_transitions_soundness",
+      "fence.request_stop"
+    ],
+    [
+      "SanctuaryCore.Proofs.freeze_unfreeze_fence_roundtrip",
+      "fence.freeze_session"
+    ],
+    [
+      "SanctuaryCore.Proofs.freeze_unfreeze_fence_roundtrip",
+      "fence.unfreeze_session"
+    ],
+    [
+      "SanctuaryCore.Proofs.goal_active_guard_soundness",
+      "goal.check_goal_active"
+    ],
+    [
+      "SanctuaryCore.Proofs.goal_chain_progress_and_termination",
+      "goal.goal_advance"
+    ],
+    [
+      "SanctuaryCore.Proofs.goal_chain_progress_and_termination",
+      "goal.goal_nudge"
+    ],
+    [
+      "SanctuaryCore.Proofs.goal_chain_progress_and_termination",
+      "goal.goal_set"
+    ],
+    [
+      "SanctuaryCore.Proofs.input_state_reconcile_soundness",
+      "fence.reconcile_fence"
+    ],
+    [
+      "SanctuaryCore.Proofs.input_state_reconcile_soundness",
+      "fence.reconcile_input_state"
+    ],
+    [
+      "SanctuaryCore.Proofs.input_state_reconcile_soundness",
+      "fence.set_input_state"
+    ],
+    [
+      "SanctuaryCore.Proofs.interactive_decision_totality_and_exact_admission",
+      "interactive.decide_interactive"
+    ],
+    [
+      "SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety",
+      "interactive.heal_busy_to_idle"
+    ],
+    [
+      "SanctuaryCore.Proofs.mailbox_batch_compaction_zero_loss",
+      "mailbox.compact_applied_batch"
+    ],
+    [
+      "SanctuaryCore.Proofs.mailbox_compaction_zero_loss",
+      "mailbox.compact_one_applied"
+    ],
+    [
+      "SanctuaryCore.Proofs.mailbox_mark_applied_and_enqueue_progress",
+      "mailbox.mark_applied"
+    ],
+    [
+      "SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic",
+      "mailbox.enqueue_record"
+    ],
+    [
+      "SanctuaryCore.Proofs.queue_health_exact_thresholds_and_starvation_orthogonality",
+      "interactive.classify_queue_health"
+    ],
+    [
+      "SanctuaryCore.Proofs.quiescence_guard_soundness",
+      "goal.is_truly_quiescent"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_due_and_retention_soundness",
+      "reminders.evaluate_reminder_event"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_due_and_retention_soundness",
+      "reminders.evaluate_reminder_time"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_due_and_retention_soundness",
+      "reminders.settle_reminder"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness",
+      "reminders.arm_reminder"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness",
+      "reminders.is_timed_reminder"
+    ],
+    [
+      "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness",
+      "reminders.validate_reminder_schedule"
+    ],
+    [
+      "SanctuaryCore.Proofs.security_stop_and_locked_irreversible",
+      "fence.apply_guard_command"
+    ],
+    [
+      "SanctuaryCore.Proofs.security_stop_and_locked_irreversible",
+      "fence.set_access_mode"
+    ],
+    [
+      "SanctuaryCore.Proofs.security_stop_and_locked_irreversible",
+      "fence.trigger_security_stop"
+    ],
+    [
+      "SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility",
+      "interactive.step_starvation_episode"
+    ],
+    [
+      "SanctuaryCore.Proofs.wakehook_dedup_and_once_safety",
+      "hooks.evaluate_wake_hook"
+    ],
+    [
+      "SanctuaryCore.Proofs.wakehook_dedup_and_once_safety",
+      "hooks.settle_wake_hook"
+    ]
+  ],
   "theorems": [
     "SanctuaryCore.Proofs.access_rank_total_order_soundness",
     "SanctuaryCore.Proofs.fence_delivery_safety",
@@ -105,6 +1458,72 @@
     "SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility",
     "SanctuaryCore.Proofs.wakehook_dedup_and_once_safety"
   ],
-  "verification_mode": "online",
-  "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
+  "verified_specs": {
+    "FSPEC-001": {
+      "head_revision_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
+      "rule_ids": [
+        "HS-FCORE-001",
+        "HS-FCORE-002",
+        "HS-FCORE-003",
+        "HS-FCORE-004",
+        "HS-FCORE-005",
+        "HS-FCORE-006",
+        "HS-FCORE-007",
+        "HS-FCORE-008",
+        "HS-FCORE-009",
+        "HS-FCORE-010",
+        "HS-FCORE-011",
+        "HS-FCORE-012",
+        "HS-FCORE-013",
+        "HS-FCORE-014",
+        "HS-FCORE-015",
+        "HS-FCORE-016",
+        "HS-FCORE-017",
+        "HS-FCORE-018",
+        "HS-FCORE-019",
+        "HS-FCORE-020",
+        "HS-FCORE-021",
+        "HS-FCORE-022",
+        "HS-FCORE-023",
+        "HS-FCORE-024",
+        "HS-FCORE-025",
+        "HS-FCORE-026",
+        "HS-FCORE-027",
+        "HS-FCORE-028",
+        "HS-FCORE-029",
+        "HS-FCORE-030",
+        "HS-FCORE-031",
+        "HS-FCORE-032",
+        "HS-FCORE-033",
+        "HS-FCORE-034",
+        "HS-FCORE-035",
+        "HS-FCORE-036",
+        "HS-FCORE-037",
+        "HS-FCORE-038",
+        "HS-FCORE-039"
+      ]
+    },
+    "SPEC-011": {
+      "head_revision_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
+      "rule_ids": [
+        "HS-RSHELL-001",
+        "HS-RSHELL-002",
+        "HS-RSHELL-003",
+        "HS-RSHELL-004",
+        "HS-RSHELL-005",
+        "HS-RSHELL-006",
+        "HS-RSHELL-007",
+        "HS-RSHELL-008",
+        "HS-RSHELL-009",
+        "HS-RSHELL-010",
+        "HS-RSHELL-011",
+        "HS-RSHELL-012",
+        "HS-RSHELL-013",
+        "HS-RSHELL-014",
+        "HS-RSHELL-015"
+      ]
+    }
+  },
+  "verifier_sha256": "fac3b1540b4358ec53bf70e05c3ce2c7fdc482a16c185afe51ac7963dcd4d6d7",
+  "wire_boundary_methods": []
 }
