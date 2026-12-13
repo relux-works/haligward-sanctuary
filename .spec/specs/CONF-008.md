@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-008 type=conformance state=accepted rev_no=1 rev_id=rev_7mf4klkpqk4smme6x2nzx6ruuu -->
+<!-- axiloom-spec-sync: key=CONF-008 type=conformance state=accepted rev_no=3 rev_id=rev_om5xq5k532dpxip7sqwpfsm77u -->
 
-> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_7mf4klkpqk4smme6x2nzx6ruuu`)
+> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_om5xq5k532dpxip7sqwpfsm77u`)
 > **Grounded On:** [SPEC-012](./SPEC-012.md)
 
 # CONF-008: Bidirectional OSC 7501 Program Status Protocol Conformance Vector Suite (SPEC-012)
@@ -18,4 +18,4 @@ Executable conformance suite verifying `SPEC-012` (`HS-OSC7501-001`..`HS-OSC7501
 - `OSC-V08` (`crates/sanctuary-transport/tests/osc7501.rs`): Detached native PTY replies to `OSC 7501 ; ?` with canonical `CAPABILITY_REPLY`; attached native PTY suppresses host duplicate reply.
 - `OSC-V09` (`crates/sanctuary-cli/tests/cli.rs`): `--osc7501=auto` on piped stdout emits zero OSC 7501 escapes; `--osc7501=off` on PTY suppresses all OSC 7501 escapes; invalid `--osc7501=bogus` fails closed with exit code `2` (`invalid_osc7501_mode`).
 - `OSC-V10` (`crates/sanctuary-cli/tests/cli.rs`): Live `attach --osc7501=on` emits deduplicated `OSC 7501` sequences (`app=sanctuary`, `id=<execution>`) reflecting state changes and ALWAYS emits `ESC ] 7501 ; state=clear ESC \` on detach and child exit.
-- `OSC-V11` (`rust-test --remote work-mac`): Full workspace `lint` (`clippy -D warnings`, 0 `unsafe`/`unwrap`/`expect`/`panic`), `test`, `security` (`cargo audit`/`deny` 0/0), and `proof` (Lean 4.36.0 10/10 theorems, `0 sorry`).
+- `OSC-V11` (`rust-test --remote work-mac`): Full workspace `lint` (`clippy -D warnings`, 0 `unsafe`/`unwrap`/`expect`/`panic`), `test`, `security` (`cargo audit`/`deny` 0/0), and `proof` (Lean 4.36.0 20/20 theorems, `0 sorry`).

@@ -1,8 +1,8 @@
-<!-- axiloom-spec-sync: key=SPEC-008 type=spec state=accepted rev_no=1 rev_id=rev_re7dvnd7t7n2o3fqjt5cdlymcu -->
+<!-- axiloom-spec-sync: key=SPEC-008 type=spec state=accepted rev_no=2 rev_id=rev_xmu2hicwoger34lnidgxh3ycrq -->
 
-> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_re7dvnd7t7n2o3fqjt5cdlymcu`)
-> **Grounded On:** [SPEC-001](./SPEC-001.md)
-> **Supports:** [CONF-004](./CONF-004.md), [REG-001](./REG-001.md)
+> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_xmu2hicwoger34lnidgxh3ycrq`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [SPEC-001](./SPEC-001.md)
+> **Supports:** [CONF-004](./CONF-004.md)
 
 # SPEC-008: Cross-UID 0660 Group Socket ACL, Kernel LOCAL_PEERCRED Verification & MaxRecords Applied-Record Compaction
 

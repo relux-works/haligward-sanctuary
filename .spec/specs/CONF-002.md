@@ -1,8 +1,8 @@
 # CONF-002: SPEC-006 InteractiveBackend, Native PTY Multiplexer, Streaming Attach & Feature Toggle Conformance Suite
 
-<!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=4 rev_id=rev_57fjs4rxzum574kbjgteekj3sq -->
+<!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=5 rev_id=rev_djoklvm4m6etseylx2slnloju4 -->
 
-> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_57fjs4rxzum574kbjgteekj3sq`)
+> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_djoklvm4m6etseylx2slnloju4`)
 > **Grounded On:** [SPEC-006](./SPEC-006.md)
 
 Executable Conformance Vector Suite for SPEC-006 (InteractiveBackend Abstraction, Native PTY Multiplexer, Streaming Attach/Resize/Detach, and interactive_backend Feature Toggle).

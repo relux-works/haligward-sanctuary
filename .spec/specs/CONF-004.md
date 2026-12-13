@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=2 rev_id=rev_umdhbqwjn6uwrbh65s2pugp3xa -->
+<!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=4 rev_id=rev_tprw3i3dgmjyvndqwfmeizw3bq -->
 
-> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_umdhbqwjn6uwrbh65s2pugp3xa`)
+> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_tprw3i3dgmjyvndqwfmeizw3bq`)
 > **Grounded On:** [SPEC-008](./SPEC-008.md)
 
 # CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008)

@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-012 type=spec state=accepted rev_no=1 rev_id=rev_lbqbbgkgzeph4jymz7obt4lwhy -->
+<!-- axiloom-spec-sync: key=SPEC-012 type=spec state=accepted rev_no=2 rev_id=rev_tvith45aqmfpbexmd3syasa4cy -->
 
-> **Key:** `SPEC-012` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_lbqbbgkgzeph4jymz7obt4lwhy`)
+> **Key:** `SPEC-012` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_tvith45aqmfpbexmd3syasa4cy`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-008](./CONF-008.md)
 
@@ -29,7 +29,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 - **`HS-OSC7501-004` (state: decided) — Closed Field Limits & Strict Base64/UTF-8 Validation:**
   - `kind`: valid ONLY when `state=blocked`; recognized values `permission`, `question`, `auth` (unknown ASCII identifier kinds ignored -> `None`; when `state != blocked`, `kind` MUST be `None`).
   - `progress`: valid ONLY when `state=working` or `state=blocked`; ASCII unsigned decimal integer `0..=100` (`1..=3` ASCII digits, no sign/whitespace). Values `> 100` or non-digits MUST discard the entire sequence.
-  - `app`: `1..=32` bytes (`MAX_APP_BYTES = 32`), printable non-whitespace ASCII (`0x21..=0x7E`) excluding `:` and `=`.
+  - `app`: `1..=32` bytes (`MAX_APP_BYTES = 32`), printable non-whitespace ASCII (`ASCII `[A-Za-z0-9_.+-/,]` (subset of `0x21..=0x7E`)`) excluding `:` and `=`.
   - `id`: `1..=128` bytes total (`MAX_ID_BYTES = 128`), `1..=8` `/`-separated segments (`MAX_ID_SEGMENTS = 8`), each segment `1..=32` bytes (`MAX_ID_SEGMENT_BYTES = 32`) matching `[A-Za-z0-9_.+-]` (no empty segments, no leading/trailing `/`).
   - `title`: Standard Base64 (RFC 4648, `=` padding optional) decoding to valid UTF-8 of `<= 192` bytes (`MAX_TITLE_BYTES = 192`) with ZERO control characters (no C0 `U+0000..=U+001F`, DEL `U+007F`, or C1 `U+0080..=U+009F`).
   - `msg`: Standard Base64 (RFC 4648, `=` padding optional) decoding to valid UTF-8 of `<= 2048` bytes (`MAX_MSG_BYTES = 2048`) with ZERO control characters (no C0, DEL, or C1).

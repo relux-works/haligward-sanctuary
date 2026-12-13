@@ -1,8 +1,8 @@
 # SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Atomic Tmux Paste-Buffer), Urgent Preemption, and Large-Payload Framing
 
-<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=2 rev_id=rev_wmy3ao2wbhi47gfpyjm6xo2t7e -->
+<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=3 rev_id=rev_s5ubnqrbfmabk3kqvp4i2hpjoi -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_wmy3ao2wbhi47gfpyjm6xo2t7e`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_s5ubnqrbfmabk3kqvp4i2hpjoi`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-001](./CONF-001.md)
 
@@ -45,7 +45,7 @@ This specification defines the Two-Tier Interactive Notice Delivery architecture
   - V1: Tier 1 `wait` blocks, wakes immediately on enqueue/WakeHook, prints JSON/text, ACKs, atomically dequeues, 0 tmux calls.
   - V2: Tier 1 `wait` disconnect without ACK retains items and allows Tier 2 fallback.
   - V3: Tier 1 `wait` timeout exits cleanly (`timeout`) without mutating queue; wait does not starve concurrent `status`/`enqueue` RPCs.
-  - V4: Tier 2 Empty-Input Draft Guard defers on `>`, `❯`, `›` user drafts, multiline drafts, right-sidebar panes, generating spinners, and modals; flushes atomically via `load-buffer`/`paste-buffer` when empty.
+  - V4: Tier 2 Empty-Input Draft Guard defers on `>`, `❯`, `›` user drafts, multiline drafts, right-sidebar panes, generating spinners, and modals; flushes atomically on mediated native PTY backends and holds unmediated `tmux` Tier-2 fail-closed (`tmux_unmediated_ownership`, `SPEC-011` `HS-RSHELL-011`) while keeping Tier-1 `wait`/`drain` active.
   - V5: `--urgent` preempts normal backlog in both `PendingInteractive` and headless `Records` while maintaining monotonic `Sequence` and runner write sequence invariants.
   - V6: `--interrupt` terminates runaway headless descendant process without killing runner loop, delivers urgent notice immediately, and respects `AccessLocked` & `Frozen`.
   - V7: 16 KiB+ (e.g. 20 KiB) single-line JSON notice writes cleanly through runner and fixture, applies with `fence: open`, and reconciles across >4 KiB chunks.

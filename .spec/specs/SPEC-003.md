@@ -2,7 +2,6 @@
 
 > **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r13` (`rev_eoqqrggnmy2yu2wps5bogepwem`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
-> **Supports:** [CONF-003](./CONF-003.md), [REG-001](./REG-001.md), [SPEC-009](./SPEC-009.md)
 
 # SPEC-003: Quiescence-Aware GoalChains, Hot-Reloadable Auto-Unstuck, Reminders, Dual-Mode Switch, Freeze/Unfreeze & 3-Mode Access Control
 

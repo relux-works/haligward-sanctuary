@@ -1,10 +1,15 @@
 {
-  "board_seq": 688,
+  "board_seq": 863,
   "edges": [
     {
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "FSPEC-001"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "REG-001"
     },
     {
       "kind": "supports",
@@ -39,12 +44,17 @@
     {
       "kind": "supports",
       "source": "AXIOM-001",
-      "target": "SPEC-010"
+      "target": "SPEC-008"
     },
     {
       "kind": "supports",
       "source": "AXIOM-001",
-      "target": "SPEC-011"
+      "target": "SPEC-009"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-010"
     },
     {
       "kind": "supports",
@@ -64,47 +74,12 @@
     {
       "kind": "supports",
       "source": "SPEC-001",
-      "target": "CONF-003"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-001",
-      "target": "REG-001"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-001",
       "target": "SPEC-008"
     },
     {
       "kind": "supports",
-      "source": "SPEC-001",
-      "target": "SPEC-009"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-003",
-      "target": "CONF-003"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-003",
-      "target": "REG-001"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-003",
-      "target": "SPEC-009"
-    },
-    {
-      "kind": "supports",
       "source": "SPEC-004",
       "target": "CONF-003"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-004",
-      "target": "REG-001"
     },
     {
       "kind": "supports",
@@ -123,18 +98,8 @@
     },
     {
       "kind": "supports",
-      "source": "SPEC-008",
-      "target": "REG-001"
-    },
-    {
-      "kind": "supports",
       "source": "SPEC-009",
       "target": "CONF-005"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-009",
-      "target": "REG-001"
     },
     {
       "kind": "supports",
@@ -170,8 +135,8 @@
       "entity_id": "ent_j3d6jedxub444mb7txa2skbk7e",
       "file": "specs/SPEC-001.md",
       "key": "SPEC-001",
-      "rev_id": "rev_5hkfbx2m3jwgrq7dfhwoivdzhy",
-      "rev_no": 3,
+      "rev_id": "rev_oijopxomk5jlckxpeynyzwqyqq",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-001: Independent Host-Runner Core, Crash-Durable State Journal & Debug-Attach Contract",
@@ -194,8 +159,8 @@
       "entity_id": "ent_opjgfag75bkpvbwf6eyhit6pry",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_ozb24jlamlzf7334yjlec2vrma",
-      "rev_no": 8,
+      "rev_id": "rev_nzf5yqnitr6kyhuifsxz4jhwrm",
+      "rev_no": 9,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe",
@@ -206,8 +171,8 @@
       "entity_id": "ent_zyk3sfnssjc3q3hqkxzszc2ipm",
       "file": "specs/SPEC-005.md",
       "key": "SPEC-005",
-      "rev_id": "rev_wmy3ao2wbhi47gfpyjm6xo2t7e",
-      "rev_no": 2,
+      "rev_id": "rev_s5ubnqrbfmabk3kqvp4i2hpjoi",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Atomic Tmux Paste-Buffer), Urgent Preemption, and Large-Payload Framing",
@@ -218,8 +183,8 @@
       "entity_id": "ent_mt2ybgrha67sbsqt3p2wypktfa",
       "file": "specs/SPEC-006.md",
       "key": "SPEC-006",
-      "rev_id": "rev_bqolyaw3epjsrpubzyghsaqb5q",
-      "rev_no": 3,
+      "rev_id": "rev_lnt2y6h24sqkbtprwx5tcepdmu",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-006: Interactive Terminal Backend Abstraction (Native PTY Multiplexer vs Tmux), Streaming Attach/Resize/Detach, and Feature Toggle",
@@ -242,20 +207,20 @@
       "entity_id": "ent_dhqa5nydqqrhfyd2ht32ronk5q",
       "file": "specs/SPEC-008.md",
       "key": "SPEC-008",
-      "rev_id": "rev_re7dvnd7t7n2o3fqjt5cdlymcu",
-      "rev_no": 1,
+      "rev_id": "rev_xmu2hicwoger34lnidgxh3ycrq",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-008: Cross-UID 0660 Group Socket ACL, Kernel LOCAL_PEERCRED Verification & MaxRecords Applied-Record Compaction",
       "type": "spec"
     },
     {
-      "depth": 2,
+      "depth": 1,
       "entity_id": "ent_jiosg4upvyleb5wmsqb7tebcf4",
       "file": "specs/SPEC-009.md",
       "key": "SPEC-009",
-      "rev_id": "rev_2rn675gr5ywgbwerwkma45ufoy",
-      "rev_no": 6,
+      "rev_id": "rev_dlcl5p5py3vememmikea44zhdi",
+      "rev_no": 7,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-009: SessionHost CLI & UDS Wire Contract and Abstract RuntimeProvider Consumer Boundary",
@@ -266,8 +231,8 @@
       "entity_id": "ent_oq3mjqhvvnswi2vbc456nqwxme",
       "file": "specs/SPEC-010.md",
       "key": "SPEC-010",
-      "rev_id": "rev_k3oldqhs6yg4dxf7vggh7wmpn4",
-      "rev_no": 2,
+      "rev_id": "rev_7bo2wu6dzdf7pglsfiawlvlkhi",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 `#![no_std]` + Lean 4.36.0 Formal Proofs)",
@@ -278,11 +243,11 @@
       "entity_id": "ent_e3lvv3o6vfq5bhbsv347j56xmu",
       "file": "specs/SPEC-011.md",
       "key": "SPEC-011",
-      "rev_id": "rev_roiqcvpea6uhgsm6uk7tu5wrdu",
-      "rev_no": 4,
+      "rev_id": "rev_4quxvuasgyh6vfwzhe6ut42o5u",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-011: Thin Rust Shell (sanctuary-{wire,store,transport,cli,conformance}), Wire Parity, Zero FD-Leak --detach & Delivery-Liveness Safety",
+      "title": "SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Delivery-Liveness Safety",
       "type": "spec"
     },
     {
@@ -290,20 +255,20 @@
       "entity_id": "ent_ohwhvdz2lx3nh2b5rm5ag3tn2i",
       "file": "specs/SPEC-012.md",
       "key": "SPEC-012",
-      "rev_id": "rev_lbqbbgkgzeph4jymz7obt4lwhy",
-      "rev_no": 1,
+      "rev_id": "rev_tvith45aqmfpbexmd3syasa4cy",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-012: Bidirectional OSC 7501 Program Status Protocol (Parser, Streaming FSM, Inbound PTY Ingestion & Outbound Attach Badges)",
       "type": "spec"
     },
     {
-      "depth": 3,
+      "depth": 1,
       "entity_id": "ent_z2hwknqsw2tns6fl53onzs5lii",
       "file": "specs/REG-001.md",
       "key": "REG-001",
-      "rev_id": "rev_7zn3rf4gn7gt34zqh44rzcv6pi",
-      "rev_no": 5,
+      "rev_id": "rev_eisd6d6ujzxgprxj7tarhlsryi",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
@@ -314,8 +279,8 @@
       "entity_id": "ent_rmwrtmnvgiijgwylaxj2oruuvm",
       "file": "specs/CONF-001.md",
       "key": "CONF-001",
-      "rev_id": "rev_igayzdm2j25h6nzzfwxz5h5v7m",
-      "rev_no": 3,
+      "rev_id": "rev_2oegcqq33d6bgkmjpeg37a23sm",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite",
@@ -326,8 +291,8 @@
       "entity_id": "ent_sixpfdivqszbewglkwdem6bsuq",
       "file": "specs/CONF-002.md",
       "key": "CONF-002",
-      "rev_id": "rev_57fjs4rxzum574kbjgteekj3sq",
-      "rev_no": 4,
+      "rev_id": "rev_djoklvm4m6etseylx2slnloju4",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-002: SPEC-006 InteractiveBackend, Native PTY Multiplexer, Streaming Attach & Feature Toggle Conformance Suite",
@@ -338,8 +303,8 @@
       "entity_id": "ent_4m5dwwrnc7w2nxrrfeepitjsbi",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_eibcnk6rdpf6sbficmbd6k5era",
-      "rev_no": 5,
+      "rev_id": "rev_ffifpwatdb7j3sxvf3wyws27ni",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)",
@@ -350,20 +315,20 @@
       "entity_id": "ent_oxlwfh35b3sxubh3ipjyv5knve",
       "file": "specs/CONF-004.md",
       "key": "CONF-004",
-      "rev_id": "rev_umdhbqwjn6uwrbh65s2pugp3xa",
-      "rev_no": 2,
+      "rev_id": "rev_tprw3i3dgmjyvndqwfmeizw3bq",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008)",
       "type": "conformance"
     },
     {
-      "depth": 3,
+      "depth": 2,
       "entity_id": "ent_e2b3up6bea33hdzajpessbegdm",
       "file": "specs/CONF-005.md",
       "key": "CONF-005",
-      "rev_id": "rev_fnwxt4nnqkkmz6ybnrptgvdczu",
-      "rev_no": 4,
+      "rev_id": "rev_lns53qkrcra3mieztblwdgjlsa",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-005: SessionHost CLI/UDS Wire Contract & Abstract RuntimeProvider Replaceability Suite (SPEC-009)",
@@ -374,8 +339,8 @@
       "entity_id": "ent_hlxxtsynuh4hkacek4joqxvuze",
       "file": "specs/CONF-006.md",
       "key": "CONF-006",
-      "rev_id": "rev_a422epyhfltd5sm3jd7nj6yifq",
-      "rev_no": 2,
+      "rev_id": "rev_mne5ndwcm3ynuilo7vonsfb674",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)",
@@ -386,8 +351,8 @@
       "entity_id": "ent_ygman4mmes3e36h3jarqo4uoti",
       "file": "specs/CONF-007.md",
       "key": "CONF-007",
-      "rev_id": "rev_wxnkpxi43ypimacb344g7ujnwm",
-      "rev_no": 3,
+      "rev_id": "rev_vkhtq2sgs62ehv34ee7ojy7ige",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
@@ -398,8 +363,8 @@
       "entity_id": "ent_ruoa67oxlzio3pt7aa4rgvq5n4",
       "file": "specs/CONF-008.md",
       "key": "CONF-008",
-      "rev_id": "rev_7mf4klkpqk4smme6x2nzx6ruuu",
-      "rev_no": 1,
+      "rev_id": "rev_om5xq5k532dpxip7sqwpfsm77u",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-008: Bidirectional OSC 7501 Program Status Protocol Conformance Vector Suite (SPEC-012)",
@@ -410,8 +375,8 @@
       "entity_id": "ent_2m2gbshtvys4yqhc2cuuqi44na",
       "file": "specs/FSPEC-001.md",
       "key": "FSPEC-001",
-      "rev_id": "rev_rl4anataipfwoblwriijl77hne",
-      "rev_no": 2,
+      "rev_id": "rev_ozamb5esbxpbnj4r6wgy7vlrte",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "FSPEC-001: Formally Verified Sanctuary Pure Protocol Core (crates/sanctuary-core)",
@@ -422,11 +387,11 @@
       "entity_id": "ent_jg63k3k345yfphv4g4k5hq33a4",
       "file": "specs/PROOF-001.md",
       "key": "PROOF-001",
-      "rev_id": "rev_j7dozregaqc3tr2n2i7wenpg64",
-      "rev_no": 2,
+      "rev_id": "rev_vg4jyihd7ixuicqghoti5dadua",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
-      "title": "PROOF-001: Lean 4.36.0 Formal Proof Suite for sanctuary-core (FSPEC-001)",
+      "title": "PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)",
       "type": "proof"
     }
   ],
@@ -446,7 +411,7 @@
       "registry": 1,
       "spec": 11
     },
-    "support_edges": 30,
+    "support_edges": 23,
     "total_nodes": 23
   }
 }

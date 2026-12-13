@@ -1,7 +1,7 @@
-<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=5 rev_id=rev_eibcnk6rdpf6sbficmbd6k5era -->
+<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=6 rev_id=rev_ffifpwatdb7j3sxvf3wyws27ni -->
 
-> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_eibcnk6rdpf6sbficmbd6k5era`)
-> **Grounded On:** [SPEC-001](./SPEC-001.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
+> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_ffifpwatdb7j3sxvf3wyws27ni`)
+> **Grounded On:** [SPEC-004](./SPEC-004.md)
 
 # CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004)
 

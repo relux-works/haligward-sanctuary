@@ -1,8 +1,8 @@
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=3 rev_id=rev_5hkfbx2m3jwgrq7dfhwoivdzhy -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=4 rev_id=rev_oijopxomk5jlckxpeynyzwqyqq -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_5hkfbx2m3jwgrq7dfhwoivdzhy`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_oijopxomk5jlckxpeynyzwqyqq`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
-> **Supports:** [CONF-003](./CONF-003.md), [REG-001](./REG-001.md), [SPEC-008](./SPEC-008.md), [SPEC-009](./SPEC-009.md)
+> **Supports:** [SPEC-008](./SPEC-008.md)
 
 # SPEC-001: Independent Host-Runner Core, Crash-Durable State Journal & Debug-Attach Contract
 
@@ -29,7 +29,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 ### Core FSMs
 - **`State.Fence`:** `open <-> held`; unacknowledged runner I/O -> `unknown` (blocks delivery until reconciliation).
 - **`Record.State`:** `queued -> unknown -> applied` (or `unknown -> queued` + `Fence=held` on freeze).
-- **`InputState`:** `{idle, busy, draft, approval, unknown, security_stop}` (`security_stop` REQUIRES `SecurityStopped == true`).
+- **`InputState`:** `{idle, busy, draft, approval, unknown, security_stop}` (`security-stop` REQUIRES `SecurityStopped == true`).
 - **`Debug.WriterState`:** `{automatic, claimed, held, stopped}`.
 
 ### Three-Valued Verdict Semantics
