@@ -129,4 +129,5 @@ pub enum CoreError {
     TimestampOverflow,
     InvalidCompaction,
     RunnerUnhealthy,
+    RecordNotQueued,
 }

@@ -150,3 +150,46 @@ fn compaction_preserves_pinned_and_out_of_order_records() -> Result<(), CoreErro
     }
     Ok(())
 }
+
+// Claim (`HS-FCORE-040`): `replace_queued_record` preserves every mailbox counter
+// iff valid, `!notification_active`, `CandidateState::Queued`, and `applied < records`,
+// enforcing precedence `InvalidCompaction > QueueCapacityExceeded > RecordNotQueued > InvalidCompaction`.
+#[test]
+fn replace_queued_record_precedence_and_counter_preservation() {
+    let valid = mb(77, 5, 3, false);
+    assert_eq!(replace_queued_record(valid, CandidateState::Queued), Ok(valid));
+    // Non-queued candidates fail closed with `RecordNotQueued` (`record_not_queued`).
+    assert_eq!(
+        replace_queued_record(valid, CandidateState::Unknown),
+        Err(CoreError::RecordNotQueued)
+    );
+    assert_eq!(
+        replace_queued_record(valid, CandidateState::Applied),
+        Err(CoreError::RecordNotQueued)
+    );
+    assert_eq!(
+        sanctuary_wire::RefusalCode::from(CoreError::RecordNotQueued).as_code(),
+        "record_not_queued"
+    );
+    // Precedence: inconsistent window > notification_active > candidate != Queued > applied == records.
+    assert_eq!(
+        replace_queued_record(mb(77, 2, 3, true), CandidateState::Unknown),
+        Err(CoreError::InvalidCompaction)
+    );
+    assert_eq!(
+        replace_queued_record(mb(77, 33, 0, true), CandidateState::Applied),
+        Err(CoreError::InvalidCompaction)
+    );
+    assert_eq!(
+        replace_queued_record(mb(77, 3, 3, true), CandidateState::Applied),
+        Err(CoreError::QueueCapacityExceeded)
+    );
+    assert_eq!(
+        replace_queued_record(mb(77, 3, 3, false), CandidateState::Unknown),
+        Err(CoreError::RecordNotQueued)
+    );
+    assert_eq!(
+        replace_queued_record(mb(77, 3, 3, false), CandidateState::Queued),
+        Err(CoreError::InvalidCompaction)
+    );
+}

@@ -90,6 +90,7 @@ fn go_computed_sha256_vectors() {
             prompt: prompt.into(),
             urgent,
             interrupt,
+            ..Notice::default()
         };
         assert_eq!(
             digest_notice_mode(mode, &notice, &selection),
@@ -97,4 +98,48 @@ fn go_computed_sha256_vectors() {
             "{id}"
         );
     }
+
+    // Keyed & verbatim golden digest vectors (`HS-RSHELL-016`): independently
+    // verified via SHA-256 over the exact canonical JSON envelope; changing
+    // `coalesced_count` does NOT alter the original request digest!
+    let keyed = Notice {
+        id: "ck-1".into(),
+        reference: String::new(),
+        prompt: "  hello  ".into(),
+        urgent: false,
+        interrupt: true,
+        coalesce_key: "cam:bench-1".into(),
+        coalesced_count: 0,
+        preserve_prompt: true,
+    };
+    let keyed_canonical = concat!(
+        r#"{"Notice":{"id":"ck-1","reference":"","prompt":"  hello  ","interrupt":true,"coalesce_key":"cam:bench-1","preserve_prompt":true},"#,
+        r#""Selection":{"vendor":"fixture","model":"tiny","reasoning":"low"}}"#
+    );
+    let expected_keyed = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(keyed_canonical.as_bytes()))
+    };
+    assert_eq!(digest_notice_mode("", &keyed, &selection), expected_keyed);
+
+    let mut keyed_coalesced = keyed.clone();
+    keyed_coalesced.coalesced_count = 7;
+    assert_eq!(
+        digest_notice_mode("", &keyed_coalesced, &selection),
+        expected_keyed,
+        "coalesced_count must not perturb original request digest"
+    );
+
+    let work_canonical = concat!(
+        r#"{"Mode":"work-reference","Notice":{"id":"ck-1","reference":"","prompt":"  hello  ","interrupt":true,"coalesce_key":"cam:bench-1","preserve_prompt":true},"#,
+        r#""Selection":{"vendor":"fixture","model":"tiny","reasoning":"low"}}"#
+    );
+    let expected_work = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(work_canonical.as_bytes()))
+    };
+    assert_eq!(
+        digest_notice_mode("work-reference", &keyed, &selection),
+        expected_work
+    );
 }

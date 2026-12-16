@@ -3,7 +3,7 @@
   "suite_id": "CONF-007",
   "governing_spec": "SPEC-011",
   "runner_tool": "TOOL-005",
-  "description": "Thin Rust shell, Go-compat state.json/digest parity, 26-op UDS & TLS 1.3 transport, zero FD-leak --detach, soak (>200 seq), and bidirectional Go<->Rust interop vectors.",
+  "description": "Thin Rust shell, Go-compat state.json/digest parity, 31-op UDS & TLS 1.3 transport, keyed coalesce-to-latest + ExclusiveConsumer, zero FD-leak --detach, soak (>200 seq), and bidirectional Go<->Rust interop vectors.",
   "vectors": [
     {
       "id": "SHELL-V01",
@@ -74,6 +74,13 @@
       "kind": "positive",
       "category": "bidirectional_go_rust_interop",
       "description": "Live /tmp isolated cross-process interop: Go daemon <-> Rust CLI, Rust daemon <-> Go CLI, and bidirectional state.json handoff/reopen with strict decoding."
+    },
+    {
+      "id": "SHELL-V11",
+      "rule": "HS-RSHELL-016",
+      "kind": "positive",
+      "category": "keyed_coalesce_and_exclusive_consumer",
+      "description": "31-op live binary contract: keyed coalesce-to-latest preserving headless sequence, negative keyed ingress refusals, wait_max_items=1, and same-UID consumer.{acquire,reconcile,complete,release}."
     }
   ]
 }

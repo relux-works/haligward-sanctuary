@@ -139,6 +139,8 @@ struct ActiveDeliveryClaim {
     token: u64,
     kind: ClaimKind,
     items: Vec<(String, u64)>,
+    consumer_id: Option<String>,
+    delivery_id: Option<String>,
     workload_epoch: u64,
     attach_input_seq: u64,
     program_status_seq: u64,
@@ -583,6 +585,13 @@ impl Inner {
     /// findings without an identifiable `oldest_item_id` never transfer their
     /// age floor onto unrelated surviving items (recovering instead from each
     /// item's own timestamp).
+    ///
+    /// Legacy `rev == 0` items are matched against BOTH `pending_pty_submit`
+    /// and `pending_pty_submits` BEFORE assigning nonzero revisions so submit
+    /// protection is migrated atomically alongside the item revision and high-
+    /// water mark (`HS-RSHELL-017`). Unprotected duplicate entries sharing a
+    /// `coalesce_key` are collapsed into the newest revision with exact count
+    /// and age-floor preservation.
     fn seed_pending_tracking(&mut self, now_mono: Instant, now_wall_ms: u64) -> Result<(), TransportError> {
         self.item_rev_next = self.item_rev_next.max(self.state.item_rev_seq);
         let max_persisted_token = self
@@ -594,6 +603,144 @@ impl Inner {
             .max()
             .unwrap_or(0);
         self.claim_token_next = self.claim_token_next.max(max_persisted_token);
+        for sub in self
+            .state
+            .pending_pty_submit
+            .iter()
+            .chain(self.state.pending_pty_submits.iter())
+        {
+            for entry in &sub.items {
+                self.item_rev_next = self.item_rev_next.max(entry.rev);
+            }
+        }
+        for item in self.state.pending_interactive.iter() {
+            self.item_rev_next = self.item_rev_next.max(item.rev);
+        }
+        self.state.item_rev_seq = self.state.item_rev_seq.max(self.item_rev_next);
+
+        // Migrate any legacy `rev == 0` pending items BEFORE evaluating markers
+        // so persisted submit markers never lose identity match across upgrade.
+        // Reconcile ALL matching markers across both legacy `pending_pty_submit`
+        // and `pending_pty_submits`: strongest protection (`Submit` > `Pasted`,
+        // then highest rev) wins, all matching entries normalize atomically, and
+        // contradictory marker revisions fail closed into `submit_uncertain_items`.
+        let pending_len = self.state.pending_interactive.len();
+        for idx in 0..pending_len {
+            let live = self.state.pending_interactive[idx].clone();
+            if live.rev > 0 {
+                continue;
+            }
+            let mut nonzero_revs = std::collections::BTreeSet::new();
+            let mut max_submit_rev: Option<u64> = None;
+            let mut max_any_rev: Option<u64> = None;
+            let mut has_submit = false;
+            for sub in self
+                .state
+                .pending_pty_submit
+                .iter()
+                .chain(self.state.pending_pty_submits.iter())
+            {
+                let sub_uncertain = !sub.phase.is_pasted();
+                for entry in &sub.items {
+                    if pending_submit_item_matches(entry, &live) {
+                        if sub_uncertain {
+                            has_submit = true;
+                        }
+                        if entry.rev > 0 {
+                            nonzero_revs.insert(entry.rev);
+                            max_any_rev = Some(max_any_rev.map_or(entry.rev, |m| m.max(entry.rev)));
+                            if sub_uncertain {
+                                max_submit_rev =
+                                    Some(max_submit_rev.map_or(entry.rev, |m| m.max(entry.rev)));
+                            }
+                        }
+                    }
+                }
+            }
+            let assigned = match max_submit_rev.or(max_any_rev) {
+                Some(rev) => rev,
+                None => self.next_item_rev()?,
+            };
+            self.item_rev_next = self.item_rev_next.max(assigned);
+            self.state.item_rev_seq = self.state.item_rev_seq.max(assigned);
+            let contradictory = nonzero_revs.len() > 1;
+            let needs_submit = has_submit || contradictory;
+            let mut extracted_submit: Option<PendingPtySubmit> = None;
+            let mut migrate = |sub: &mut PendingPtySubmit| {
+                let matches_any = sub
+                    .items
+                    .iter()
+                    .any(|entry| pending_submit_item_matches(entry, &live));
+                if !matches_any {
+                    return;
+                }
+                if needs_submit && sub.phase.is_pasted() {
+                    // Normalize protection PER ITEM: extract only `live` from a
+                    // mixed `Pasted` marker so unrelated items (e.g. `B:r9`) keep
+                    // their `Pasted` phase and remain eligible for Tier-1 recovery!
+                    let mut kept = Vec::with_capacity(sub.items.len());
+                    for mut entry in std::mem::take(&mut sub.items) {
+                        if pending_submit_item_matches(&entry, &live) {
+                            entry.rev = assigned;
+                            if extracted_submit.is_none() {
+                                extracted_submit = Some(PendingPtySubmit {
+                                    token: sub.token,
+                                    created_at: sub.created_at.clone(),
+                                    phase: sanctuary_wire::PendingSubmitPhase::Submit,
+                                    items: vec![entry],
+                                });
+                            }
+                        } else {
+                            kept.push(entry);
+                        }
+                    }
+                    sub.items = kept;
+                } else {
+                    for entry in &mut sub.items {
+                        if pending_submit_item_matches(entry, &live) {
+                            entry.rev = assigned;
+                        }
+                    }
+                }
+            };
+            if let Some(legacy) = self.state.pending_pty_submit.as_mut() {
+                migrate(legacy);
+            }
+            if self
+                .state
+                .pending_pty_submit
+                .as_ref()
+                .is_some_and(|p| p.items.is_empty())
+            {
+                self.state.pending_pty_submit = None;
+            }
+            for sub in &mut self.state.pending_pty_submits {
+                migrate(sub);
+            }
+            self.state.pending_pty_submits.retain(|p| !p.items.is_empty());
+            if let Some(promoted) = extracted_submit {
+                let already_covered = self
+                    .state
+                    .pending_pty_submit
+                    .iter()
+                    .chain(self.state.pending_pty_submits.iter())
+                    .any(|sub| {
+                        !sub.phase.is_pasted()
+                            && sub.items.iter().any(|e| {
+                                e.rev == assigned && pending_submit_item_matches(e, &live)
+                            })
+                    });
+                if !already_covered {
+                    self.state.pending_pty_submits.push(promoted);
+                }
+            }
+            if contradictory {
+                self.uncertain_items.insert(live.id.clone());
+                self.submit_uncertain_items.insert(live.id.clone());
+            }
+            self.state.pending_interactive.make_mut()[idx].rev = assigned;
+        }
+
         let floor = self
             .state
             .starvation
@@ -613,13 +760,7 @@ impl Inner {
                 )
             })
             .collect();
-        for (id, persisted_rev, first_at, created_at) in items {
-            let rev = if persisted_rev > 0 {
-                self.item_rev_next = self.item_rev_next.max(persisted_rev);
-                persisted_rev
-            } else {
-                self.next_item_rev()?
-            };
+        for (id, rev, first_at, created_at) in items {
             self.item_revs.insert(id.clone(), rev);
             let mut prior_ms = util::ms_from_rfc3339(&first_at)
                 .or_else(|| util::ms_from_rfc3339(&created_at))
@@ -635,11 +776,6 @@ impl Inner {
         // match strictly on restart-stable identity (`id`, persisted `rev`,
         // `created_at`, `prompt_digest`) so earlier ambiguous items remain
         // protected while newly replaced items are never poisoned.
-        // - `phase == "pasted"` means Phase 1 paste capacity was reserved (or
-        //   Enter was definitively unsent): block blind Tier-2 re-paste while
-        //   keeping explicit Tier-1 `wait`/`drain` recovery open.
-        // - `phase == "submit"` (or legacy omitted) means Enter may have reached
-        //   the PTY: block BOTH Tier-1 and Tier-2 blind replay.
         let mut unresolved = Vec::new();
         if let Some(legacy) = self.state.pending_pty_submit.as_ref() {
             unresolved.push(legacy);
@@ -662,6 +798,16 @@ impl Inner {
                     }
                 }
             }
+        }
+        let mut merged = Vec::new();
+        if reconcile_keyed_duplicates_in_state(
+            &mut self.state,
+            None,
+            &self.uncertain_items,
+            &self.submit_uncertain_items,
+            &mut merged,
+        ) {
+            apply_reconciled_tracking(self, &merged, now_mono);
         }
         Ok(())
     }
@@ -769,6 +915,8 @@ pub(crate) struct Host {
     /// `ssh-ed25519 <b64>` of the persistent host key once the remote TLS
     /// listener is active; reported by `status` so clients can pin it.
     tls_host_public_key: std::sync::OnceLock<String>,
+    /// Monotonic suffix counter for host-generated keyed notice IDs.
+    keyed_id_seq: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1008,6 +1156,198 @@ fn retain_without_claimed_submit(s: &mut State, token: u64, claimed_revs: &[(Str
     }
 }
 
+/// Returns `true` iff `item` is currently protected against keyed coalescing
+/// replacement (covered by an active delivery claim of any `ClaimKind`, legacy
+/// or current `PendingPtySubmit`, or in-memory uncertain/submit-uncertain set).
+fn is_interactive_item_protected(
+    s: &State,
+    item: &InteractiveQueueItem,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+) -> bool {
+    if uncertain.contains(&item.id) || submit_uncertain.contains(&item.id) {
+        return true;
+    }
+    if let Some(claim) = active_claim
+        && claim
+            .items
+            .iter()
+            .any(|(id, rev)| id == &item.id && (*rev == 0 || *rev == item.rev))
+    {
+        return true;
+    }
+    s.pending_pty_submit
+        .iter()
+        .chain(s.pending_pty_submits.iter())
+        .flat_map(|sub| sub.items.iter())
+        .any(|entry| pending_submit_item_matches(entry, item))
+}
+
+struct MergedKeyRecord {
+    winner_id: String,
+    winner_rev: u64,
+    merged_ids: Vec<String>,
+}
+
+/// Atomically reconciles any unprotected duplicate entries sharing a non-empty
+/// `coalesce_key` in `s.pending_interactive` (e.g. after claim release or
+/// startup restore). Keeps the newest revision's payload, OR-merges
+/// `urgent`/`interrupt`, persists `sum(counts) + (m - 1)` and increments
+/// `s.coalesced_total` by `m - 1`, preserves earliest `first_pending_at`, and
+/// transfers `s.starvation.oldest_item_id` atomically (`HS-RSHELL-017`).
+fn reconcile_keyed_duplicates_in_state(
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+    out_merged: &mut Vec<MergedKeyRecord>,
+) -> bool {
+    let mut unprotected_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, item) in s.pending_interactive.iter().enumerate() {
+        if item.coalesce_key.is_empty() {
+            continue;
+        }
+        if !is_interactive_item_protected(s, item, active_claim, uncertain, submit_uncertain) {
+            unprotected_by_key
+                .entry(item.coalesce_key.clone())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let dup_keys: Vec<String> = unprotected_by_key
+        .iter()
+        .filter(|(_, idxs)| idxs.len() >= 2)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if dup_keys.is_empty() {
+        return false;
+    }
+    let dup_set: HashSet<&str> = dup_keys.iter().map(String::as_str).collect();
+    let old = std::mem::take(s.pending_interactive.make_mut());
+    let mut grouped: HashMap<String, Vec<(usize, InteractiveQueueItem)>> = HashMap::new();
+    let mut kept: Vec<(usize, InteractiveQueueItem)> = Vec::with_capacity(old.len());
+    for (idx, item) in old.into_iter().enumerate() {
+        if !item.coalesce_key.is_empty()
+            && dup_set.contains(item.coalesce_key.as_str())
+            && !is_interactive_item_protected(s, &item, active_claim, uncertain, submit_uncertain)
+        {
+            grouped
+                .entry(item.coalesce_key.clone())
+                .or_default()
+                .push((idx, item));
+        } else {
+            kept.push((idx, item));
+        }
+    }
+    let mut winners: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    for (_key, entries) in grouped {
+        let m = entries.len();
+        if m < 2 {
+            winners.extend(entries);
+            continue;
+        }
+        let earliest_pos = entries.iter().map(|(pos, _)| *pos).min().unwrap_or(0);
+        let winner_idx = entries
+            .iter()
+            .enumerate()
+            .max_by_key(|(ord, (_, e))| (e.rev, *ord))
+            .map(|(ord, _)| ord)
+            .unwrap_or(0);
+        let mut urgent = false;
+        let mut interrupt = false;
+        let mut sum_counts: u64 = 0;
+        let mut earliest_first_at: Option<(u64, String)> = None;
+        let mut merged_ids = Vec::with_capacity(m);
+        for (_, e) in &entries {
+            urgent |= e.urgent;
+            interrupt |= e.interrupt;
+            sum_counts = sum_counts.saturating_add(e.coalesced_count);
+            merged_ids.push(e.id.clone());
+            let ts_str = if !e.first_pending_at.is_empty() {
+                &e.first_pending_at
+            } else {
+                &e.created_at
+            };
+            if let Some(ms) = util::ms_from_rfc3339(ts_str) {
+                if earliest_first_at.as_ref().is_none_or(|(best, _)| ms < *best) {
+                    earliest_first_at = Some((ms, ts_str.to_owned()));
+                }
+            } else if earliest_first_at.is_none() && !ts_str.is_empty() {
+                earliest_first_at = Some((u64::MAX, ts_str.to_owned()));
+            }
+        }
+        let mut winner = entries[winner_idx].1.clone();
+        let added = u64::try_from(m - 1).unwrap_or(u64::MAX);
+        winner.urgent = urgent || interrupt;
+        winner.interrupt = interrupt;
+        winner.coalesced_count = sum_counts.saturating_add(added);
+        if let Some((_, ts)) = earliest_first_at {
+            winner.first_pending_at = ts;
+        }
+        s.coalesced_total = s.coalesced_total.saturating_add(added);
+        if let Some(finding) = s.starvation.as_mut()
+            && merged_ids.iter().any(|id| id == &finding.oldest_item_id)
+        {
+            finding.oldest_item_id = winner.id.clone();
+        }
+        out_merged.push(MergedKeyRecord {
+            winner_id: winner.id.clone(),
+            winner_rev: winner.rev,
+            merged_ids,
+        });
+        winners.push((earliest_pos, winner));
+    }
+    let mut normal: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    let mut urgent_list: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    for entry in kept.into_iter().chain(winners) {
+        if entry.1.urgent {
+            urgent_list.push(entry);
+        } else {
+            normal.push(entry);
+        }
+    }
+    urgent_list.sort_by_key(|(pos, _)| *pos);
+    normal.sort_by_key(|(pos, _)| *pos);
+    let q = s.pending_interactive.make_mut();
+    for (_, item) in urgent_list.into_iter().chain(normal) {
+        q.push(item);
+    }
+    true
+}
+
+/// Picks the strictly older `(anchor, prior_ms)` origin using full `Duration`
+/// precision without re-anchoring or truncating sub-millisecond elapsed time.
+fn oldest_origin(a: (Instant, u64), b: (Instant, u64), now_mono: Instant) -> (Instant, u64) {
+    let total = |(anchor, prior_ms): (Instant, u64)| {
+        Duration::from_millis(prior_ms).saturating_add(now_mono.saturating_duration_since(anchor))
+    };
+    if total(a) >= total(b) { a } else { b }
+}
+
+fn apply_reconciled_tracking(inner: &mut Inner, merged: &[MergedKeyRecord], now_mono: Instant) {
+    for rec in merged {
+        let mut best_origin: Option<(Instant, u64)> = None;
+        for id in &rec.merged_ids {
+            if let Some(origin) = inner.first_pending_origin.remove(id) {
+                best_origin = Some(match best_origin {
+                    Some(prev) => oldest_origin(prev, origin, now_mono),
+                    None => origin,
+                });
+            }
+            if id != &rec.winner_id {
+                inner.item_revs.remove(id);
+            }
+        }
+        inner.item_revs.insert(rec.winner_id.clone(), rec.winner_rev);
+        inner.first_pending_origin.insert(
+            rec.winner_id.clone(),
+            best_origin.unwrap_or((now_mono, 0)),
+        );
+    }
+    inner.prune_tracking();
+}
+
 fn prune_stale_pending_submits(s: &mut State) {
     let markers = std::mem::take(&mut s.pending_pty_submits);
     for marker in markers.into_iter().chain(s.pending_pty_submit.take()) {
@@ -1154,12 +1494,21 @@ pub(crate) struct WaitOffer {
 }
 
 /// Outcome of a Tier-1 `wait` claim attempt respecting the shared monotonic
-/// burst-coalescing window.
+/// burst-coalescing window and opt-in `ExclusiveConsumer` ownership.
 pub(crate) enum WaitClaim {
     Offer(WaitOffer),
     CoalescingUntil(Instant),
     Exhausted,
+    Refused(&'static str),
     None,
+}
+
+/// Caller identity for exclusive `exec-loop` consumer operations (`HS-RSHELL-018`).
+#[derive(Clone, Debug)]
+pub(crate) struct ConsumerAuth {
+    pub consumer_id: String,
+    pub peer_pid: i64,
+    pub expected_session_id: String,
 }
 
 /// Compact `State` envelope for pre-ACK Tier-1 `wait` offers.
@@ -1189,6 +1538,8 @@ pub(crate) fn compact_wait_offer_state(s: &State, waiters: usize, background: i6
         frozen: s.frozen,
         background_work: background,
         wait_subscribers: i64::try_from(waiters).unwrap_or(i64::MAX),
+        session_id: s.session_id.clone(),
+        coalesced_total: s.coalesced_total,
         ..State::default()
     }
 }
@@ -1294,17 +1645,61 @@ pub(crate) fn encode_adapter(
     notice: &Notice,
     selection: &Selection,
 ) -> Result<Vec<u8>, TransportError> {
+    encode_adapter_inner(adapter, notice, selection, false, false)
+}
+
+/// Adapter input envelope for a full headless `Record`, projecting merged
+/// `effective_urgent`/`effective_interrupt` and coalesce telemetry for keyed
+/// notices while keeping unkeyed records 100% byte-identical (`HS-RSHELL-016`).
+pub(crate) fn encode_adapter_record(
+    adapter: &str,
+    record: &Record,
+    selection: &Selection,
+) -> Result<Vec<u8>, TransportError> {
+    if record.notice.coalesce_key.is_empty() {
+        return encode_adapter(adapter, &record.notice, selection);
+    }
+    encode_adapter_inner(
+        adapter,
+        &record.notice,
+        selection,
+        record.effective_urgent || record.notice.urgent || record.notice.interrupt,
+        record.effective_interrupt || record.notice.interrupt,
+    )
+}
+
+fn encode_adapter_inner(
+    adapter: &str,
+    notice: &Notice,
+    selection: &Selection,
+    effective_urgent: bool,
+    effective_interrupt: bool,
+) -> Result<Vec<u8>, TransportError> {
     let reference = effective_reference(notice);
     let mut data = match adapter {
-        "json-fixture" => serde_json::to_vec(&serde_json::json!({
-            "kind": "notice",
-            "notice": {"id": notice.id, "reference": reference},
-            "selection": {
-                "vendor": selection.vendor,
-                "model": selection.model,
-                "reasoning": selection.reasoning,
-            },
-        }))?,
+        "json-fixture" => {
+            let notice_obj = if notice.coalesce_key.is_empty() {
+                serde_json::json!({"id": notice.id, "reference": reference})
+            } else {
+                serde_json::json!({
+                    "id": notice.id,
+                    "reference": reference,
+                    "urgent": effective_urgent,
+                    "interrupt": effective_interrupt,
+                    "coalesce_key": notice.coalesce_key,
+                    "coalesced_count": notice.coalesced_count,
+                })
+            };
+            serde_json::to_vec(&serde_json::json!({
+                "kind": "notice",
+                "notice": notice_obj,
+                "selection": {
+                    "vendor": selection.vendor,
+                    "model": selection.model,
+                    "reasoning": selection.reasoning,
+                },
+            }))?
+        }
         "line-fixture" => {
             let fields = [
                 notice.id.as_str(),
@@ -1620,6 +2015,7 @@ impl Host {
                     Err(
                         e @ (StoreError::StateWriteFailed(_)
                         | StoreError::StateSyncUnknown(_)
+                        | StoreError::StateUnreadable(_)
                         | StoreError::StateUpdateUnknown),
                     ) => {
                         inner.poisoned = true;
@@ -1795,6 +2191,7 @@ impl Host {
             quarantine_io: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
+            keyed_id_seq: std::sync::atomic::AtomicU64::new(0),
             cfg,
         }))
     }
@@ -2242,11 +2639,81 @@ impl Host {
         Ok(())
     }
 
-    /// Appends a record via the core mailbox verdict (`enqueue_record`).
+    /// Appends or in-place replaces a headless record via verified core
+    /// verdicts (`enqueue_record` / `replace_queued_record`).
     fn enqueue_record(&self, notice: Notice) -> Result<Record, TransportError> {
-        validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
+        validate_notice(&notice).map_err(|e| match e {
+            sanctuary_wire::NoticeError::InvalidCoalesceKey => coded("invalid_coalesce_key"),
+            _ => coded("invalid_notice"),
+        })?;
         let adapter = self.cfg.adapter.clone();
         self.commit_admission(|_, s| {
+            let g = guard_of(s);
+            core::check_not_stop_requested(g).map_err(core_err)?;
+            core::check_not_security_stopped(g).map_err(core_err)?;
+            if !notice.coalesce_key.is_empty() {
+                if let Some(idx) = s.records.iter().position(|r| {
+                    r.notice.coalesce_key == notice.coalesce_key
+                        && r.state == WireRecordState::Queued
+                }) {
+                    let candidate = sanctuary_core::CandidateState::from(s.records[idx].state);
+                    let _ = core::replace_queued_record(mailbox_applied_total_of(s), candidate)
+                        .map_err(core_err)?;
+                    let prior = &s.records[idx];
+                    let effective_interrupt =
+                        prior.effective_interrupt || prior.notice.interrupt || notice.interrupt;
+                    let effective_urgent = prior.effective_urgent
+                        || prior.notice.urgent
+                        || notice.urgent
+                        || notice.interrupt
+                        || effective_interrupt;
+                    let mut rep_notice = notice.clone();
+                    rep_notice.coalesced_count = prior.notice.coalesced_count.saturating_add(1);
+                    let digest = digest_notice_mode(&s.notice_mode, &rep_notice, &s.selection);
+                    let candidate_record = Record {
+                        notice: rep_notice,
+                        digest,
+                        sequence: prior.sequence,
+                        state: WireRecordState::Queued,
+                        effective_urgent,
+                        effective_interrupt,
+                        ..Record::default()
+                    };
+                    encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
+                    s.records.make_mut()[idx] = candidate_record.clone();
+                    s.coalesced_total = s.coalesced_total.saturating_add(1);
+                    return Ok(candidate_record);
+                }
+                let effective_interrupt = notice.interrupt;
+                let effective_urgent = notice.urgent || notice.interrupt;
+                let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
+                let mut candidate_record = Record {
+                    notice: notice.clone(),
+                    digest,
+                    sequence: 0,
+                    state: WireRecordState::Queued,
+                    effective_urgent,
+                    effective_interrupt,
+                    ..Record::default()
+                };
+                // Preflight the full enriched keyed adapter envelope on append
+                // too so near-limit keyed notices never lodge un-deliverable at
+                // the head of the queue (`HS-RSHELL-016`).
+                encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
+                let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
+                let records = s.records.make_mut();
+                for _ in 0..outcome.evicted_applied {
+                    if records.first().map(|r| r.state) == Some(WireRecordState::Applied) {
+                        records.remove(0);
+                    } else {
+                        return Err(coded("queue_capacity_exceeded"));
+                    }
+                }
+                candidate_record.sequence = outcome.assigned_sequence;
+                records.push(candidate_record.clone());
+                s.sequence = outcome.state.sequence;
+                return Ok(candidate_record);
+            }
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
             if let Some(existing) = s.records.iter().find(|r| r.notice.id == notice.id) {
@@ -2255,9 +2722,6 @@ impl Host {
                 }
                 return Ok(existing.clone());
             }
-            let g = guard_of(s);
-            core::check_not_stop_requested(g).map_err(core_err)?;
-            core::check_not_security_stopped(g).map_err(core_err)?;
             let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
             let records = s.records.make_mut();
             for _ in 0..outcome.evicted_applied {
@@ -2309,6 +2773,7 @@ impl Host {
         let Some(link) = link_guard.as_mut() else {
             return Ok(false);
         };
+        let adapter = self.cfg.adapter.clone();
         let picked = self.commit(|_, s| {
             if core::admit_delivery(guard_of(s)).is_err() || unknown_in_flight(s) > 0 {
                 return Ok(None);
@@ -2320,16 +2785,19 @@ impl Host {
             else {
                 return Ok(None);
             };
+            // Encode the final delivery projection BEFORE committing `Unknown`
+            // so an encoding refusal never fences an unwritten record.
+            let encoded = encode_adapter_record(&adapter, &s.records[idx], &s.selection)?;
             let records = s.records.make_mut();
             records[idx].state = WireRecordState::Unknown;
-            Ok(Some((records[idx].clone(), s.selection.clone())))
+            Ok(Some((records[idx].clone(), encoded)))
         })?;
-        let Some((record, selection)) = picked else {
+        let Some((record, encoded)) = picked else {
             return Ok(false);
         };
         let id = record.notice.id.clone();
         let seq = record.sequence;
-        let result = self.drive_runner(link, &record, &selection).await;
+        let result = self.drive_runner(link, &record, encoded).await;
         match result {
             Ok(()) => {
                 self.commit(|_, s| {
@@ -2522,9 +2990,8 @@ impl Host {
         &self,
         link: &mut RunnerLink,
         record: &Record,
-        selection: &Selection,
+        data: Vec<u8>,
     ) -> Result<(), TransportError> {
-        let data = encode_adapter(&self.cfg.adapter, &record.notice, selection)?;
         let mut req = runner_req("write", &self.cfg.execution, link.epoch);
         req.sequence = record.sequence;
         req.digest = hex::encode(Sha256::digest(&data));
@@ -2739,9 +3206,44 @@ impl Host {
         interrupt: bool,
         reserve_preempt: bool,
     ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
-        let prompt = prompt.trim();
-        if prompt.is_empty() {
-            return Err(coded("empty_prompt"));
+        self.enqueue_interactive_ex(
+            explicit_id,
+            source,
+            prompt,
+            urgent,
+            interrupt,
+            reserve_preempt,
+            "",
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_interactive_ex(
+        &self,
+        explicit_id: Option<&str>,
+        source: &str,
+        prompt: &str,
+        urgent: bool,
+        interrupt: bool,
+        reserve_preempt: bool,
+        coalesce_key: &str,
+        preserve_prompt: bool,
+    ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
+        let prompt = if preserve_prompt || !coalesce_key.is_empty() {
+            if prompt.trim().is_empty() {
+                return Err(coded("empty_prompt"));
+            }
+            prompt
+        } else {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() {
+                return Err(coded("empty_prompt"));
+            }
+            trimmed
+        };
+        if !coalesce_key.is_empty() {
+            sanctuary_wire::CoalesceKey::parse(coalesce_key).map_err(coded)?;
         }
         let now_rfc3339 = util::now_rfc3339();
         let now_mono = Instant::now();
@@ -2757,129 +3259,236 @@ impl Host {
             interrupt,
             first_pending_at: now_rfc3339,
             rev: 0,
+            coalesce_key: coalesce_key.to_owned(),
+            coalesced_count: 0,
         };
         let mut revoked_claim = false;
         let mut preempt_reservation: Option<(DeliveryClaimToken, Interactive, Option<u64>)> = None;
         self.commit_admission_then(
             |inner, s| {
-                let is_reminder = source.starts_with("reminder:");
-                let is_ingress = source.starts_with("ingress:");
-                let existing = s.pending_interactive.iter().position(|e| {
-                    e.id == item.id
-                        || (is_reminder && e.source == source)
-                        || (e.prompt == prompt && (!is_ingress || e.source == source))
-                });
-                let mut item = item;
-                let mut normal_index = s.pending_interactive.len();
-                let mut prior_id: Option<String> = None;
-                let mut prior_rev: u64 = 0;
-                let mut deduped_same_item = false;
-                let mut exact_noop = false;
-                if let Some(idx) = existing {
-                    let prior = s.pending_interactive.make_mut().remove(idx);
-                    normal_index = idx;
-                    prior_id = Some(prior.id.clone());
-                    prior_rev = prior.rev;
-                    let preserved_first = if !prior.first_pending_at.is_empty() {
-                        prior.first_pending_at.clone()
-                    } else if !prior.created_at.is_empty() {
-                        prior.created_at.clone()
-                    } else {
-                        item.first_pending_at.clone()
-                    };
-                    let prior_urgent = prior.urgent;
-                    let prior_interrupt = prior.interrupt;
-                    item.urgent |= prior.urgent;
-                    item.interrupt |= prior.interrupt;
-                    item.first_pending_at = preserved_first.clone();
-                    if !is_reminder || prior.source != source {
-                        // Identical prompt: keep the queued copy (dedupe) while
-                        // preserving earliest arrival and escalating flags.
-                        deduped_same_item = true;
-                        exact_noop = prior.prompt == item.prompt
-                            && prior_urgent == item.urgent
-                            && prior_interrupt == item.interrupt;
-                        item = InteractiveQueueItem {
-                            urgent: item.urgent,
-                            interrupt: item.interrupt,
-                            first_pending_at: preserved_first,
-                            ..prior
-                        };
+                let mut item = item.clone();
+                if coalesce_key.is_empty() {
+                    if s.pending_interactive
+                        .iter()
+                        .any(|e| e.id == item.id && !e.coalesce_key.is_empty())
+                    {
+                        return Err(coded("request_conflict"));
                     }
+                    let is_reminder = source.starts_with("reminder:");
+                    let is_ingress = source.starts_with("ingress:");
+                    let existing = s.pending_interactive.iter().position(|e| {
+                        e.coalesce_key.is_empty()
+                            && (e.id == item.id
+                                || (is_reminder && e.source == source)
+                                || (e.prompt == prompt && (!is_ingress || e.source == source)))
+                    });
+                    let mut normal_index = s.pending_interactive.len();
+                    let mut prior_ids: Vec<String> = Vec::new();
+                    let mut prior_rev: u64 = 0;
+                    let mut deduped_same_item = false;
+                    let mut exact_noop = false;
+                    if let Some(idx) = existing {
+                        let prior = s.pending_interactive.make_mut().remove(idx);
+                        normal_index = idx;
+                        prior_ids.push(prior.id.clone());
+                        prior_rev = prior.rev;
+                        let preserved_first = if !prior.first_pending_at.is_empty() {
+                            prior.first_pending_at.clone()
+                        } else if !prior.created_at.is_empty() {
+                            prior.created_at.clone()
+                        } else {
+                            item.first_pending_at.clone()
+                        };
+                        let prior_urgent = prior.urgent;
+                        let prior_interrupt = prior.interrupt;
+                        item.urgent |= prior.urgent;
+                        item.interrupt |= prior.interrupt;
+                        item.first_pending_at = preserved_first.clone();
+                        if !is_reminder || prior.source != source {
+                            deduped_same_item = true;
+                            exact_noop = prior.prompt == item.prompt
+                                && prior_urgent == item.urgent
+                                && prior_interrupt == item.interrupt;
+                            item = InteractiveQueueItem {
+                                urgent: item.urgent,
+                                interrupt: item.interrupt,
+                                first_pending_at: preserved_first,
+                                ..prior
+                            };
+                        }
+                    }
+                    let final_rev = if exact_noop && item.rev > 0 {
+                        item.rev
+                    } else {
+                        let next = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
+                        s.item_rev_seq = next;
+                        item.rev = next;
+                        next
+                    };
+                    let final_id = item.id.clone();
+                    if let Some(finding) = s.starvation.as_mut()
+                        && prior_ids.iter().any(|pid| pid == &finding.oldest_item_id)
+                    {
+                        finding.oldest_item_id = final_id.clone();
+                    }
+                    let q = s.pending_interactive.make_mut();
+                    let index = if item.urgent {
+                        q.iter().take_while(|e| e.urgent).count()
+                    } else {
+                        normal_index
+                    };
+                    q.insert(index, item);
+                    let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                    if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                        return Err(coded("queue_capacity_exceeded"));
+                    }
+                    if deduped_same_item && !exact_noop && prior_rev != final_rev {
+                        let carry = |sub: &mut PendingPtySubmit| {
+                            for entry in &mut sub.items {
+                                if entry.id == final_id && (entry.rev == prior_rev || entry.rev == 0) {
+                                    entry.rev = final_rev;
+                                }
+                            }
+                        };
+                        if let Some(legacy) = s.pending_pty_submit.as_mut() {
+                            carry(legacy);
+                        }
+                        for sub in &mut s.pending_pty_submits {
+                            carry(sub);
+                        }
+                    }
+                    prune_stale_pending_submits(s);
+                    return Ok((prior_ids, final_id, final_rev, deduped_same_item, exact_noop));
                 }
-                let final_rev = if exact_noop && item.rev > 0 {
-                    item.rev
-                } else {
-                    let next = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
-                    s.item_rev_seq = next;
-                    item.rev = next;
-                    next
-                };
+
+                // Keyed interactive coalesce-to-latest (`HS-RSHELL-017`).
+                // Guarantee fresh unique ID globally across pending_interactive.
+                while s.pending_interactive.iter().any(|e| e.id == item.id) {
+                    let seq = self
+                        .keyed_id_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    item.id = format!("ck-{}-{seq}", util::now_nanos());
+                }
+                let replaceable_indices: Vec<usize> = s
+                    .pending_interactive
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.coalesce_key == coalesce_key
+                            && !is_interactive_item_protected(
+                                s,
+                                e,
+                                inner.active_claim.as_ref(),
+                                &inner.uncertain_items,
+                                &inner.submit_uncertain_items,
+                            )
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let mut normal_index = s.pending_interactive.len();
+                let mut prior_ids: Vec<String> = Vec::with_capacity(replaceable_indices.len());
+                if !replaceable_indices.is_empty() {
+                    normal_index = replaceable_indices[0];
+                    let q = s.pending_interactive.make_mut();
+                    let mut merged_urgent = item.urgent;
+                    let mut merged_interrupt = item.interrupt;
+                    let mut sum_prior_counts: u64 = 0;
+                    let mut earliest_first: Option<(u64, String)> = None;
+                    for &idx in replaceable_indices.iter().rev() {
+                        let prior = q.remove(idx);
+                        merged_urgent |= prior.urgent;
+                        merged_interrupt |= prior.interrupt;
+                        sum_prior_counts = sum_prior_counts.saturating_add(prior.coalesced_count);
+                        prior_ids.push(prior.id.clone());
+                        let ts_str = if !prior.first_pending_at.is_empty() {
+                            prior.first_pending_at
+                        } else {
+                            prior.created_at
+                        };
+                        if let Some(ms) = util::ms_from_rfc3339(&ts_str) {
+                            if earliest_first.as_ref().is_none_or(|(best, _)| ms < *best) {
+                                earliest_first = Some((ms, ts_str));
+                            }
+                        } else if earliest_first.is_none() && !ts_str.is_empty() {
+                            earliest_first = Some((u64::MAX, ts_str));
+                        }
+                    }
+                    let replaced_count = u64::try_from(replaceable_indices.len()).unwrap_or(u64::MAX);
+                    item.urgent = merged_urgent || merged_interrupt;
+                    item.interrupt = merged_interrupt;
+                    item.coalesced_count = sum_prior_counts.saturating_add(replaced_count);
+                    if let Some((_, ts)) = earliest_first {
+                        item.first_pending_at = ts;
+                    }
+                    s.coalesced_total = s.coalesced_total.saturating_add(replaced_count);
+                }
+                let final_rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
+                s.item_rev_seq = final_rev;
+                item.rev = final_rev;
                 let final_id = item.id.clone();
+                if let Some(finding) = s.starvation.as_mut()
+                    && prior_ids.iter().any(|pid| pid == &finding.oldest_item_id)
+                {
+                    finding.oldest_item_id = final_id.clone();
+                }
                 let q = s.pending_interactive.make_mut();
                 let index = if item.urgent {
                     q.iter().take_while(|e| e.urgent).count()
                 } else {
-                    normal_index
+                    normal_index.min(q.len())
                 };
                 q.insert(index, item);
                 let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
                 if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                     return Err(coded("queue_capacity_exceeded"));
                 }
-                // Priority-only re-enqueue (same ID & prompt, escalating
-                // `urgent`/`interrupt`) carries any unresolved durable PTY
-                // submit marker forward to the new revision so restart recovery
-                // cannot drop protection for the already-submitted item.
-                if deduped_same_item && !exact_noop && prior_rev != final_rev {
-                    let carry = |sub: &mut PendingPtySubmit| {
-                        for entry in &mut sub.items {
-                            if entry.id == final_id && (entry.rev == prior_rev || entry.rev == 0) {
-                                entry.rev = final_rev;
-                            }
-                        }
-                    };
-                    if let Some(legacy) = s.pending_pty_submit.as_mut() {
-                        carry(legacy);
-                    }
-                    for sub in &mut s.pending_pty_submits {
-                        carry(sub);
-                    }
-                }
                 prune_stale_pending_submits(s);
-                Ok((prior_id, final_id, final_rev, deduped_same_item, exact_noop))
+                Ok((prior_ids, final_id, final_rev, false, false))
             },
-            |inner, (prior_id, final_id, final_rev, deduped_same_item, exact_noop)| {
+            |inner, (prior_ids, final_id, final_rev, deduped_same_item, exact_noop)| {
                 let final_rev = *final_rev;
                 inner.item_rev_next = inner.item_rev_next.max(final_rev);
                 if !*exact_noop || !inner.item_revs.contains_key(final_id) {
                     inner.item_revs.insert(final_id.clone(), final_rev);
-                    // Revoke any active PTY OR Preempt claim covering a replaced
-                    // item so superseded text/Esc is never dispatched against a
-                    // stale revision.
                     if let Some(claim) = inner.active_claim.as_ref()
                         && matches!(claim.kind, ClaimKind::Pty | ClaimKind::Preempt)
                         && claim.items.iter().any(|(id, _)| {
-                            id == final_id || prior_id.as_deref() == Some(id.as_str())
+                            id == final_id || prior_ids.iter().any(|pid| pid == id)
                         })
                     {
                         inner.revoke_all_claims();
                         revoked_claim = true;
                     }
                 }
-                let preserved_origin = prior_id
-                    .as_deref()
-                    .and_then(|pid| inner.first_pending_origin.remove(pid))
-                    .or_else(|| inner.first_pending_origin.get(final_id).copied())
-                    .unwrap_or((now_mono, 0));
+                let mut best_origin: Option<(Instant, u64)> = None;
+                for pid in prior_ids {
+                    if let Some(origin) = inner.first_pending_origin.remove(pid) {
+                        best_origin = Some(match best_origin {
+                            Some(prev) => oldest_origin(prev, origin, now_mono),
+                            None => origin,
+                        });
+                    }
+                    if pid != final_id {
+                        inner.item_revs.remove(pid);
+                    }
+                }
+                let preserved_origin = match best_origin {
+                    Some(origin) => origin,
+                    None => inner
+                        .first_pending_origin
+                        .get(final_id)
+                        .copied()
+                        .unwrap_or((now_mono, 0)),
+                };
                 inner
                     .first_pending_origin
                     .insert(final_id.clone(), preserved_origin);
-                if !deduped_same_item
-                    && let Some(pid) = prior_id.as_deref()
-                {
-                    inner.uncertain_items.remove(pid);
-                    inner.submit_uncertain_items.remove(pid);
+                if !deduped_same_item {
+                    for pid in prior_ids {
+                        inner.uncertain_items.remove(pid);
+                        inner.submit_uncertain_items.remove(pid);
+                    }
                 }
                 if inner.burst_first_at.is_none() {
                     inner.burst_first_at = Some(now_mono);
@@ -2903,6 +3512,8 @@ impl Host {
                         token: token.0,
                         kind: ClaimKind::Preempt,
                         items: vec![(final_id.clone(), final_rev)],
+                        consumer_id: None,
+                        delivery_id: None,
                         workload_epoch: inner.workload_epoch,
                         attach_input_seq: inner.attach_input_seq,
                         program_status_seq: inner.program_status_seq,
@@ -2949,6 +3560,7 @@ impl Host {
             interrupt: false,
             first_pending_at: now_rfc3339,
             rev: 0,
+            ..InteractiveQueueItem::default()
         };
         self.commit_admission_then(
             |inner, s| {
@@ -3063,12 +3675,25 @@ impl Host {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register_waiter(&self) -> Result<(u64, Arc<Notify>), TransportError> {
+        self.register_waiter_ex(0, None)
+    }
+
+    pub(crate) fn register_waiter_ex(
+        &self,
+        expected_epoch: u64,
+        consumer: Option<&ConsumerAuth>,
+    ) -> Result<(u64, Arc<Notify>), TransportError> {
         let out = {
             let mut inner = self.lock();
             if self.is_shutting_down() || inner.poisoned {
                 return Err(coded("host_unavailable"));
             }
+            if expected_epoch != 0 && expected_epoch != inner.state.epoch {
+                return Err(coded("stale_session"));
+            }
+            Self::check_consumer_wait_access(&inner.state, consumer).map_err(coded)?;
             if inner.waiters.len() >= sanctuary_wire::MAX_WAIT_SUBSCRIBERS {
                 return Err(coded("wait_capacity_exceeded"));
             }
@@ -3094,12 +3719,17 @@ impl Host {
     /// stopped, stop-requested, or with a fence that is not `Open` (`Held`
     /// or `Unknown`). Input state is not consulted: the waiter itself is the
     /// agent asking for its next prompt.
-    pub(crate) fn wait_delivery_admitted(s: &State) -> bool {
+    fn check_wait_delivery_admitted(s: &State) -> Result<(), TransportError> {
         let g = guard_of(s);
-        core::check_not_security_stopped(g).is_ok()
-            && core::check_not_stop_requested(g).is_ok()
-            && core::check_not_frozen(g).is_ok()
-            && core::check_fence_open(g.fence).is_ok()
+        core::check_not_security_stopped(g).map_err(core_err)?;
+        core::check_not_stop_requested(g).map_err(core_err)?;
+        core::check_not_frozen(g).map_err(core_err)?;
+        core::check_fence_open(g.fence).map_err(core_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn wait_delivery_admitted(s: &State) -> bool {
+        Self::check_wait_delivery_admitted(s).is_ok()
     }
 
     /// Shared monotonic burst-coalescing deadline:
@@ -3138,18 +3768,81 @@ impl Host {
             .map(|d| d.saturating_duration_since(now))
     }
 
-    fn claim_for_wait_ex(&self, kind: ClaimKind, bypass_burst: bool) -> WaitClaim {
+    fn check_consumer_wait_access(
+        s: &State,
+        consumer: Option<&ConsumerAuth>,
+    ) -> Result<(), &'static str> {
+        match (s.exclusive_consumer.as_ref(), consumer) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err("claim_not_owned"),
+            (Some(_), None) => Err("exclusive_consumer_active"),
+            (Some(cur), Some(auth)) => {
+                if !auth.expected_session_id.is_empty() && s.session_id != auth.expected_session_id
+                {
+                    return Err("exec_loop_session_mismatch");
+                }
+                if cur.consumer_id != auth.consumer_id {
+                    return Err("exclusive_consumer_active");
+                }
+                if cur.pid != auth.peer_pid {
+                    return Err("exec_loop_already_active");
+                }
+                if cur.active_turn_rev != 0 {
+                    return Err("consumer_turn_in_progress");
+                }
+                if !Self::is_exec_loop_session(s) {
+                    return Err("invalid_exec_loop_session");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn is_exec_loop_session(s: &State) -> bool {
+        s.mode == Some(WireMode::Interactive)
+            && s.interactive_backend == Some(WireInteractiveBackend::Native)
+            && s.interactive_delivery == Some(WireInteractiveDelivery::WaitOnly)
+    }
+
+    fn claim_for_wait_ex(
+        &self,
+        kind: ClaimKind,
+        bypass_burst: bool,
+        max_items: Option<u32>,
+        expected_epoch: u64,
+        consumer: Option<&ConsumerAuth>,
+    ) -> WaitClaim {
+        if max_items == Some(0) {
+            return WaitClaim::Refused("invalid_request");
+        }
+        if consumer.is_some() && max_items != Some(1) {
+            return WaitClaim::Refused("invalid_request");
+        }
         let now = Instant::now();
         let mut inner = self.lock();
-        if self.is_shutting_down()
-            || inner.poisoned
-            || !Self::wait_delivery_admitted(&inner.state)
+        if self.is_shutting_down() {
+            return if kind == ClaimKind::Wait {
+                WaitClaim::None
+            } else {
+                WaitClaim::Refused("host_unavailable")
+            };
+        }
+        if inner.poisoned {
+            return WaitClaim::Refused("host_unavailable");
+        }
+        if expected_epoch != 0 && expected_epoch != inner.state.epoch {
+            return WaitClaim::Refused("stale_session");
+        }
+        if let Err(code) = Self::check_consumer_wait_access(&inner.state, consumer) {
+            return WaitClaim::Refused(code);
+        }
+        if !Self::wait_delivery_admitted(&inner.state)
             || inner.state.pending_interactive.is_empty()
             || inner.active_claim.is_some()
         {
             return WaitClaim::None;
         }
-        let items: Vec<_> = inner
+        let mut items: Vec<_> = inner
             .state
             .pending_interactive
             .iter()
@@ -3167,13 +3860,22 @@ impl Host {
         {
             return WaitClaim::CoalescingUntil(deadline);
         }
+        if let Some(limit) = max_items {
+            items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+        if items.iter().any(|i| i.rev == 0) {
+            return WaitClaim::Refused("state_corrupt");
+        }
         let next_seq = inner.wait_seq + 1;
         let delivery_id = format!("wd-{}-{}", util::now_nanos(), next_seq);
         let offer_state =
             compact_wait_offer_state(&inner.state, inner.waiters.len(), inner.background);
-        let Some(offer) = build_bounded_wait_offer(offer_state, delivery_id, &items) else {
+        let Some(offer) = build_bounded_wait_offer(offer_state, delivery_id.clone(), &items) else {
             return WaitClaim::None;
         };
+        if consumer.is_some() && offer.delivery.items.len() != 1 {
+            return WaitClaim::Refused("host_unsupported_single_item_offer");
+        }
         let Some(token) = inner.next_claim_token() else {
             return WaitClaim::Exhausted;
         };
@@ -3181,12 +3883,14 @@ impl Host {
             .delivery
             .items
             .iter()
-            .map(|i| (i.id.clone(), inner.item_revs.get(&i.id).copied().unwrap_or(0)))
+            .map(|i| (i.id.clone(), i.rev))
             .collect();
         inner.active_claim = Some(ActiveDeliveryClaim {
             token: token.0,
             kind,
             items: claimed_revs,
+            consumer_id: consumer.map(|c| c.consumer_id.clone()),
+            delivery_id: Some(delivery_id),
             workload_epoch: inner.workload_epoch,
             attach_input_seq: inner.attach_input_seq,
             program_status_seq: inner.program_status_seq,
@@ -3200,46 +3904,141 @@ impl Host {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn claim_for_wait_with_burst(&self, bypass_burst: bool) -> WaitClaim {
-        self.claim_for_wait_ex(ClaimKind::Wait, bypass_burst)
+        self.claim_for_wait_ex(ClaimKind::Wait, bypass_burst, None, 0, None)
     }
 
+    pub(crate) fn claim_for_wait_with_options(
+        &self,
+        bypass_burst: bool,
+        max_items: Option<u32>,
+        expected_epoch: u64,
+        consumer: Option<&ConsumerAuth>,
+    ) -> WaitClaim {
+        self.claim_for_wait_ex(ClaimKind::Wait, bypass_burst, max_items, expected_epoch, consumer)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn claim_for_drain(&self) -> Result<Option<WaitOffer>, &'static str> {
-        match self.claim_for_wait_ex(ClaimKind::Drain, true) {
+        self.claim_for_drain_with_options(None, 0, None)
+    }
+
+    pub(crate) fn claim_for_drain_with_options(
+        &self,
+        max_items: Option<u32>,
+        expected_epoch: u64,
+        consumer: Option<&ConsumerAuth>,
+    ) -> Result<Option<WaitOffer>, &'static str> {
+        match self.claim_for_wait_ex(ClaimKind::Drain, true, max_items, expected_epoch, consumer) {
             WaitClaim::Offer(offer) => Ok(Some(offer)),
             WaitClaim::Exhausted => Err("sequence_exhausted"),
+            WaitClaim::Refused(code) => Err(code),
             WaitClaim::CoalescingUntil(_) | WaitClaim::None => Ok(None),
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn claim_for_wait(&self) -> Option<WaitOffer> {
-        match self.claim_for_wait_ex(ClaimKind::Wait, true) {
+        match self.claim_for_wait_ex(ClaimKind::Wait, true, None, 0, None) {
             WaitClaim::Offer(offer) => Some(offer),
-            WaitClaim::CoalescingUntil(_) | WaitClaim::Exhausted | WaitClaim::None => None,
+            WaitClaim::CoalescingUntil(_)
+            | WaitClaim::Exhausted
+            | WaitClaim::Refused(_)
+            | WaitClaim::None => None,
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ack_wait(
         &self,
-        DeliveryClaimToken(token): DeliveryClaimToken,
+        token: DeliveryClaimToken,
         items: &[InteractiveQueueItem],
+    ) -> Result<(), TransportError> {
+        self.ack_wait_ex(token, "", items, 0, None, None)
+    }
+
+    pub(crate) fn ack_wait_ex(
+        &self,
+        DeliveryClaimToken(token): DeliveryClaimToken,
+        delivery_id: &str,
+        items: &[InteractiveQueueItem],
+        expected_epoch: u64,
+        ack_item: Option<(&str, u64)>,
+        consumer: Option<&ConsumerAuth>,
     ) -> Result<(), TransportError> {
         let result = self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
-                let claimed: HashMap<String, u64> = match inner.active_claim.as_ref() {
-                    Some(claim) if claim.token == token
-                        && claim.items.iter().map(|(id, _)| id).eq(items.iter().map(|i| &i.id)) =>
+                if expected_epoch != 0 && expected_epoch != s.epoch {
+                    return Err(coded("stale_session"));
+                }
+                Self::check_consumer_wait_access(s, consumer).map_err(coded)?;
+                if consumer.is_some() {
+                    Self::check_wait_delivery_admitted(s)?;
+                }
+                let claimed_pairs: Vec<(String, u64)> = match inner.active_claim.as_ref() {
+                    Some(claim)
+                        if claim.token == token
+                            && !claim.revoked
+                            && claim.consumer_id.as_deref()
+                                == consumer.map(|c| c.consumer_id.as_str())
+                            && (delivery_id.is_empty()
+                                || claim.delivery_id.as_deref() == Some(delivery_id))
+                            && claim.items.len() == items.len()
+                            && claim
+                                .items
+                                .iter()
+                                .zip(items.iter())
+                                .all(|((cid, crev), it)| cid == &it.id && *crev == it.rev) =>
                     {
-                        claim.items.iter().cloned().collect()
+                        claim.items.clone()
                     }
                     _ => return Err(coded("claim_not_owned")),
                 };
-                s.pending_interactive.make_mut().retain(|i| {
-                    let cur_rev = inner.item_revs.get(&i.id).copied().unwrap_or(0);
-                    claimed.get(&i.id).copied() != Some(cur_rev)
-                });
+                if let Some((ack_id, ack_rev)) = ack_item {
+                    if claimed_pairs.len() != 1
+                        || claimed_pairs[0].0 != ack_id
+                        || claimed_pairs[0].1 != ack_rev
+                    {
+                        return Err(coded("claim_not_owned"));
+                    }
+                } else if consumer.is_some() {
+                    return Err(coded("claim_not_owned"));
+                }
+                // For exact revision-bound / exclusive ACKs, require every claimed
+                // `(id, rev)` to still exist live in `pending_interactive` so a
+                // superseded revision (e.g. urgency upgrade `r1 -> r2`) can NEVER
+                // commit an ACK receipt or active turn without dequeueing it!
+                if consumer.is_some() || ack_item.is_some() {
+                    let all_live = claimed_pairs.iter().all(|(cid, crev)| {
+                        s.pending_interactive
+                            .iter()
+                            .any(|live| live.id == *cid && live.rev == *crev)
+                    });
+                    if !all_live {
+                        return Err(coded("claim_not_owned"));
+                    }
+                }
+                // Settle exact persisted `(id, rev)` pairs (never by ID alone!).
+                let settled: HashSet<(&str, u64)> = claimed_pairs
+                    .iter()
+                    .map(|(id, rev)| (id.as_str(), *rev))
+                    .collect();
+                s.pending_interactive
+                    .make_mut()
+                    .retain(|i| !settled.contains(&(i.id.as_str(), i.rev)));
+                if let Some(auth) = consumer
+                    && let Some(cur) = s.exclusive_consumer.as_mut()
+                    && cur.consumer_id == auth.consumer_id
+                    && claimed_pairs.len() == 1
+                {
+                    cur.last_acked_delivery_id = delivery_id.to_owned();
+                    cur.last_acked_item_id = claimed_pairs[0].0.clone();
+                    cur.last_acked_item_rev = claimed_pairs[0].1;
+                    cur.active_turn_id = claimed_pairs[0].0.clone();
+                    cur.active_turn_rev = claimed_pairs[0].1;
+                }
                 prune_stale_pending_submits(s);
                 if s.pending_interactive.is_empty() {
                     s.starvation = None;
@@ -3258,21 +4057,53 @@ impl Host {
             },
         );
         if result.is_err() {
-            let mut inner = self.lock();
-            if inner
-                .active_claim
-                .as_ref()
-                .is_some_and(|claim| claim.token == token)
-            {
-                inner.active_claim = None;
-            }
+            self.release_claim(DeliveryClaimToken(token));
+        } else {
+            self.notify_waiters();
+            self.wake.notify_one();
         }
-        self.notify_waiters();
-        self.wake.notify_one();
         result
     }
 
     pub(crate) fn release_claim(&self, DeliveryClaimToken(token): DeliveryClaimToken) {
+        let now_mono = Instant::now();
+        // Merge unprotected keyed successors AND publish `active_claim = None`
+        // inside ONE locked `commit_transition` so no concurrent waiter can
+        // observe the released claim before duplicate reconciliation persists.
+        // If persistence fails (e.g. `InvalidStateLock`), poison storage fail-
+        // closed and release the dead claim token so it can neither strand the
+        // queue nor expose unmerged duplicates before restart recovery!
+        if self
+            .commit_transition(
+                CommitKind::Mandatory,
+                |inner, s| {
+                    let owns = inner
+                        .active_claim
+                        .as_ref()
+                        .is_some_and(|claim| claim.token == token);
+                    if !owns {
+                        return Ok((false, Vec::new()));
+                    }
+                    let mut merged = Vec::new();
+                    reconcile_keyed_duplicates_in_state(
+                        s,
+                        None,
+                        &inner.uncertain_items,
+                        &inner.submit_uncertain_items,
+                        &mut merged,
+                    );
+                    Ok((true, merged))
+                },
+                |inner, (owns, merged)| {
+                    if *owns {
+                        inner.active_claim = None;
+                        if !merged.is_empty() {
+                            apply_reconciled_tracking(inner, merged, now_mono);
+                        }
+                    }
+                },
+            )
+            .is_err()
         {
             let mut inner = self.lock();
             if inner
@@ -3282,6 +4113,7 @@ impl Host {
             {
                 inner.active_claim = None;
             }
+            inner.poisoned = true;
         }
         self.notify_waiters();
         self.wake.notify_one();
@@ -3656,6 +4488,8 @@ impl Host {
                         token: c.token.0,
                         kind: ClaimKind::Pty,
                         items: c.claimed_revs.clone(),
+                        consumer_id: None,
+                        delivery_id: None,
                         workload_epoch: c.workload_epoch,
                         attach_input_seq: c.attach_input_seq,
                         program_status_seq: c.program_status_seq,
@@ -3996,35 +4830,56 @@ impl Host {
         interactive_source: &str,
     ) -> Result<Vec<i64>, TransportError> {
         let mut notice = req.notice.clone();
-        if notice.interrupt {
+        if notice.coalesced_count != 0 {
+            return Err(coded("invalid_notice"));
+        }
+        let keyed = !notice.coalesce_key.is_empty();
+        if keyed {
+            sanctuary_wire::CoalesceKey::parse(&notice.coalesce_key).map_err(coded)?;
+            if !notice.id.is_empty() {
+                return Err(coded("conflicting_id_and_coalesce_key"));
+            }
+            if !notice.prompt.is_empty() && !notice.reference.is_empty() {
+                return Err(coded("conflicting_prompt_input"));
+            }
+            let seq = self
+                .keyed_id_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            notice.id = format!("ck-{}-{seq}", util::now_nanos());
+        } else if notice.interrupt {
             notice.urgent = true;
         }
         let state = self.snapshot();
         self.check_external(&state, features(&state).external_prompt)?;
-        validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
-        let guard_text = if notice.prompt.is_empty() {
-            notice.reference.as_str()
-        } else {
-            notice.prompt.as_str()
-        };
-        self.check_input_guard(interactive_source, guard_text)?;
+        validate_notice(&notice).map_err(|e| match e {
+            sanctuary_wire::NoticeError::InvalidCoalesceKey => coded("invalid_coalesce_key"),
+            _ => coded("invalid_notice"),
+        })?;
         let waiters = self.has_waiters();
-        if self.interactive_active() || waiters {
+        let interactive_route = self.interactive_active() || waiters;
+        if interactive_route {
             let prompt = if notice.prompt.is_empty() {
                 notice.reference.clone()
             } else {
                 notice.prompt.clone()
             };
+            self.check_input_guard(interactive_source, &prompt)?;
+            if !notice.prompt.is_empty() && !notice.reference.is_empty() {
+                self.check_input_guard(interactive_source, &notice.reference)?;
+            }
             // Admit the notice BEFORE attempting any PTY preemption, atomically
             // reserving a `ClaimKind::Preempt` claim under the admission lock
             // so Tier-2 delivery cannot start before `<Esc>` completes or cancels.
-            let preempt = self.enqueue_interactive_full(
+            let preempt = self.enqueue_interactive_ex(
                 Some(&notice.id),
                 interactive_source,
                 &prompt,
                 notice.urgent,
                 notice.interrupt,
                 notice.interrupt,
+                &notice.coalesce_key,
+                notice.preserve_prompt,
             )?;
             if let Some((token, interactive, expected)) = preempt {
                 let _preempt_guard = LocalClaimGuard::new(self, token);
@@ -4060,8 +4915,13 @@ impl Host {
             }
             return Ok(Vec::new());
         }
-        let interrupt = notice.interrupt;
-        self.enqueue_record(notice)?;
+        let routed_ref = effective_reference(&notice);
+        self.check_input_guard(interactive_source, routed_ref)?;
+        if !notice.prompt.is_empty() && !notice.reference.is_empty() {
+            self.check_input_guard(interactive_source, &notice.prompt)?;
+        }
+        let rec = self.enqueue_record(notice)?;
+        let interrupt = rec.effective_interrupt || rec.notice.interrupt;
         let mut interrupted = Vec::new();
         let me = i64::from(std::process::id());
         let (allow_sigint, runner_pid) = {
@@ -4146,6 +5006,7 @@ impl Host {
                 prompt: event.prompt,
                 urgent: event.urgent,
                 interrupt: false,
+                ..Notice::default()
             },
             ..Request::default()
         };
@@ -4662,6 +5523,7 @@ impl Host {
         if !matches!(revert.as_str(), "" | "goal_step" | "quiescent") {
             return Err(coded("invalid_model_selection"));
         }
+        let adapter = self.cfg.adapter.clone();
         self.commit(|_, s| {
             if !revert.is_empty() {
                 if s.saved_selection.is_none() {
@@ -4671,7 +5533,7 @@ impl Host {
                 s.saved_selection = None;
             }
             s.revert_on_event = revert;
-            set_selection(s, selection.clone());
+            set_selection(&adapter, s, selection.clone())?;
             Ok(())
         })?;
         let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
@@ -4679,13 +5541,336 @@ impl Host {
     }
 
     pub(crate) fn op_model_revert(&self) -> Result<(), TransportError> {
+        let adapter = self.cfg.adapter.clone();
         let selection = self.commit(|_, s| {
             let saved = s.saved_selection.take().ok_or_else(|| coded("no_saved_selection"))?;
             s.revert_on_event = String::new();
-            set_selection(s, saved.clone());
+            set_selection(&adapter, s, saved.clone())?;
             Ok(saved)
         })?;
         let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
+        Ok(())
+    }
+
+    /// Opt-in same-UID exclusive consumer lease acquisition (`HS-RSHELL-018`).
+    /// Generates durable `State.session_id` strictly on first opt-in (leaving
+    /// legacy sessions untouched with 0 added bytes), serializes against active
+    /// claims and armed waiters, and verifies live peer PID liveness.
+    pub(crate) async fn op_consumer_acquire(
+        &self,
+        req: &Request,
+        peer_pid: i64,
+    ) -> Result<(), TransportError> {
+        if !sanctuary_wire::is_scalar(&req.consumer_id) {
+            return Err(coded("invalid_request"));
+        }
+        let caller_started_at = match util::probe_process_started_at_async(peer_pid).await {
+            util::StartedAtProbe::Alive(token) => token,
+            util::StartedAtProbe::Dead | util::StartedAtProbe::Unavailable => String::new(),
+        };
+        let candidate_session_id = format!("sid-{}", util::random_hex(16));
+        // Snapshot the current holder under lock, probe outside the lock (failing
+        // closed on `Unavailable` probes!), then revalidate the exact holder tuple
+        // inside `commit_transition` so concurrent acquisitions can NEVER both win.
+        for _ in 0..4 {
+            let prev_holder = {
+                let inner = self.lock();
+                if inner.poisoned {
+                    return Err(coded("host_storage_unavailable"));
+                }
+                inner
+                    .state
+                    .exclusive_consumer
+                    .as_ref()
+                    .map(|c| (c.consumer_id.clone(), c.pid, c.started_at.clone()))
+            };
+            let prev_alive = match &prev_holder {
+                Some((_, prev_pid, prev_started)) if *prev_pid > 1 && *prev_pid != peer_pid => {
+                    match util::probe_process_started_at_async(*prev_pid).await {
+                        util::StartedAtProbe::Dead => false,
+                        util::StartedAtProbe::Unavailable => true,
+                        util::StartedAtProbe::Alive(cur_started) => {
+                            prev_started.is_empty() || cur_started == *prev_started
+                        }
+                    }
+                }
+                _ => false,
+            };
+            let committed = self.commit_transition(
+                CommitKind::Mandatory,
+                |inner, s| {
+                    if !req.execution.is_empty() && req.execution != s.execution {
+                        return Err(coded("stale_session"));
+                    }
+                    if req.epoch != 0 && req.epoch != s.epoch {
+                        return Err(coded("stale_session"));
+                    }
+                    if !Self::is_exec_loop_session(s) {
+                        return Err(coded("invalid_exec_loop_session"));
+                    }
+                    // Bind returning acquisitions to expected lineage BEFORE any
+                    // lease or `session_id` mutation so `--fresh` mismatches fail
+                    // closed without installing a lease!
+                    if !req.expected_session_id.is_empty()
+                        && s.session_id != req.expected_session_id
+                    {
+                        return Err(coded("exec_loop_session_mismatch"));
+                    }
+                    let current_holder = s
+                        .exclusive_consumer
+                        .as_ref()
+                        .map(|c| (c.consumer_id.clone(), c.pid, c.started_at.clone()));
+                    if current_holder != prev_holder {
+                        return Ok(false);
+                    }
+                    // Serialize acquisition against any outstanding delivery claim
+                    // or armed streaming waiter so legacy handlers cannot race the
+                    // exclusive consumer lease.
+                    if inner.active_claim.is_some() || !inner.waiters.is_empty() {
+                        return Err(coded("exclusive_consumer_conflict"));
+                    }
+                    if s.session_id.is_empty() {
+                        s.session_id = candidate_session_id.clone();
+                    }
+                    match s.exclusive_consumer.as_mut() {
+                        None => {
+                            s.exclusive_consumer = Some(sanctuary_wire::ExclusiveConsumer {
+                                consumer_id: req.consumer_id.clone(),
+                                pid: peer_pid,
+                                started_at: caller_started_at.clone(),
+                                ..Default::default()
+                            });
+                            Ok(true)
+                        }
+                        Some(cur) if cur.consumer_id == req.consumer_id => {
+                            if cur.pid != peer_pid && prev_alive {
+                                return Err(coded("exec_loop_already_active"));
+                            }
+                            cur.pid = peer_pid;
+                            cur.started_at = caller_started_at.clone();
+                            Ok(true)
+                        }
+                        Some(cur) => {
+                            if cur.active_turn_rev != 0 {
+                                return Err(coded("consumer_conflict"));
+                            }
+                            // Never allow a distinct `consumer_id` to displace
+                            // a live lease holder — even when sharing the same PID!
+                            if cur.pid == peer_pid || prev_alive {
+                                return Err(coded("exec_loop_already_active"));
+                            }
+                            s.exclusive_consumer = Some(sanctuary_wire::ExclusiveConsumer {
+                                consumer_id: req.consumer_id.clone(),
+                                pid: peer_pid,
+                                started_at: caller_started_at.clone(),
+                                ..Default::default()
+                            });
+                            Ok(true)
+                        }
+                    }
+                },
+                |_, _| {},
+            )?;
+            if committed {
+                return Ok(());
+            }
+        }
+        Err(coded("exclusive_consumer_conflict"))
+    }
+
+    /// Atomically invalidates any outstanding unacked offer for `consumer_id`
+    /// under the host lock (failing closed under poisoned storage!) and returns
+    /// definitive `Ok(true)` (`"acked"`) iff `(delivery_id, item_id, item_rev)`
+    /// committed, or `Ok(false)` (`"unacked"`) proving any delayed `WaitAck`
+    /// from the closed offer can never commit.
+    pub(crate) fn op_consumer_reconcile(
+        &self,
+        req: &Request,
+        peer_pid: i64,
+    ) -> Result<bool, TransportError> {
+        if !sanctuary_wire::is_scalar(&req.consumer_id)
+            || req.delivery_id.is_empty()
+            || req.item_id.is_empty()
+            || req.item_rev == 0
+        {
+            return Err(coded("invalid_request"));
+        }
+        let now_mono = Instant::now();
+        let (acked, revoked_offer, _) = self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                if !req.execution.is_empty() && req.execution != s.execution {
+                    return Err(coded("stale_session"));
+                }
+                if req.epoch != 0 && req.epoch != s.epoch {
+                    return Err(coded("stale_session"));
+                }
+                if !req.expected_session_id.is_empty() && s.session_id != req.expected_session_id {
+                    return Err(coded("exec_loop_session_mismatch"));
+                }
+                let matched = {
+                    let Some(cur) = s.exclusive_consumer.as_ref() else {
+                        return Err(coded("claim_not_owned"));
+                    };
+                    if cur.consumer_id != req.consumer_id {
+                        return Err(coded("exclusive_consumer_active"));
+                    }
+                    if cur.pid != peer_pid {
+                        return Err(coded("exec_loop_already_active"));
+                    }
+                    cur.last_acked_delivery_id == req.delivery_id
+                        && cur.last_acked_item_id == req.item_id
+                        && cur.last_acked_item_rev == req.item_rev
+                };
+                let owns_claim = inner.active_claim.as_ref().is_some_and(|claim| {
+                    claim.consumer_id.as_deref() == Some(req.consumer_id.as_str())
+                });
+                let mut merged = Vec::new();
+                if owns_claim {
+                    reconcile_keyed_duplicates_in_state(
+                        s,
+                        None,
+                        &inner.uncertain_items,
+                        &inner.submit_uncertain_items,
+                        &mut merged,
+                    );
+                }
+                Ok((matched, owns_claim, merged))
+            },
+            |inner, (_, owns_claim, merged)| {
+                if *owns_claim {
+                    inner.active_claim = None;
+                    if !merged.is_empty() {
+                        apply_reconciled_tracking(inner, merged, now_mono);
+                    }
+                }
+            },
+        )?;
+        if revoked_offer {
+            self.notify_waiters();
+            self.wake.notify_one();
+        }
+        Ok(acked)
+    }
+
+    /// Idempotently clears the exclusive consumer's `active_turn_*` marker once
+    /// the turn has reached terminal settlement (`HS-RSHELL-018`).
+    pub(crate) fn op_consumer_complete(
+        &self,
+        req: &Request,
+        peer_pid: i64,
+    ) -> Result<(), TransportError> {
+        if !sanctuary_wire::is_scalar(&req.consumer_id)
+            || req.delivery_id.is_empty()
+            || req.item_id.is_empty()
+            || req.item_rev == 0
+        {
+            return Err(coded("invalid_request"));
+        }
+        self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                if !req.execution.is_empty() && req.execution != s.execution {
+                    return Err(coded("stale_session"));
+                }
+                if req.epoch != 0 && req.epoch != s.epoch {
+                    return Err(coded("stale_session"));
+                }
+                if !req.expected_session_id.is_empty() && s.session_id != req.expected_session_id {
+                    return Err(coded("exec_loop_session_mismatch"));
+                }
+                let Some(cur) = s.exclusive_consumer.as_mut() else {
+                    return Err(coded("claim_not_owned"));
+                };
+                if cur.consumer_id != req.consumer_id {
+                    return Err(coded("exclusive_consumer_active"));
+                }
+                if cur.pid != peer_pid {
+                    return Err(coded("exec_loop_already_active"));
+                }
+                if cur.active_turn_rev == 0 {
+                    return Ok(());
+                }
+                if cur.last_acked_delivery_id == req.delivery_id
+                    && cur.active_turn_id == req.item_id
+                    && cur.active_turn_rev == req.item_rev
+                {
+                    cur.active_turn_id.clear();
+                    cur.active_turn_rev = 0;
+                    Ok(())
+                } else {
+                    Err(coded("claim_not_owned"))
+                }
+            },
+            |_, ()| {},
+        )?;
+        self.notify_waiters();
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Releases the exclusive consumer lease on clean idle exit (`active_turn_rev == 0`)
+    /// while atomically reconciling any keyed duplicates protected by this consumer's claim.
+    pub(crate) fn op_consumer_release(
+        &self,
+        req: &Request,
+        peer_pid: i64,
+    ) -> Result<(), TransportError> {
+        if !sanctuary_wire::is_scalar(&req.consumer_id) {
+            return Err(coded("invalid_request"));
+        }
+        let now_mono = Instant::now();
+        self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                if !req.execution.is_empty() && req.execution != s.execution {
+                    return Err(coded("stale_session"));
+                }
+                if req.epoch != 0 && req.epoch != s.epoch {
+                    return Err(coded("stale_session"));
+                }
+                if !req.expected_session_id.is_empty() && s.session_id != req.expected_session_id {
+                    return Err(coded("exec_loop_session_mismatch"));
+                }
+                let Some(cur) = s.exclusive_consumer.as_ref() else {
+                    return Ok((false, Vec::new()));
+                };
+                if cur.consumer_id != req.consumer_id {
+                    return Err(coded("exclusive_consumer_active"));
+                }
+                if cur.pid != peer_pid {
+                    return Err(coded("exec_loop_already_active"));
+                }
+                if cur.active_turn_rev != 0 {
+                    return Err(coded("consumer_turn_in_progress"));
+                }
+                let owns_claim = inner.active_claim.as_ref().is_some_and(|claim| {
+                    claim.consumer_id.as_deref() == Some(req.consumer_id.as_str())
+                });
+                let mut merged = Vec::new();
+                if owns_claim {
+                    reconcile_keyed_duplicates_in_state(
+                        s,
+                        None,
+                        &inner.uncertain_items,
+                        &inner.submit_uncertain_items,
+                        &mut merged,
+                    );
+                }
+                s.exclusive_consumer = None;
+                Ok((owns_claim, merged))
+            },
+            |inner, (owns_claim, merged)| {
+                if *owns_claim {
+                    inner.active_claim = None;
+                    if !merged.is_empty() {
+                        apply_reconciled_tracking(inner, merged, now_mono);
+                    }
+                }
+            },
+        )?;
+        self.notify_waiters();
+        self.wake.notify_one();
         Ok(())
     }
 
@@ -5178,9 +6363,6 @@ impl Host {
         let prefix = format!("rem-{}-", r.id);
         let adapter = self.cfg.adapter.clone();
         let replaced = self.commit_admission(|_, s| {
-            if s.notification.is_some() {
-                return Ok(false);
-            }
             let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
             let Some(index) = s.records.iter().position(|record| {
                 record.state == WireRecordState::Queued
@@ -5196,6 +6378,8 @@ impl Host {
             let guard = guard_of(s);
             core::check_not_stop_requested(guard).map_err(core_err)?;
             core::check_not_security_stopped(guard).map_err(core_err)?;
+            let candidate = sanctuary_core::CandidateState::from(s.records[index].state);
+            core::replace_queued_record(mailbox_applied_total_of(s), candidate).map_err(core_err)?;
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
             let record = &mut s.records[index];
@@ -6652,12 +7836,21 @@ fn signal(pid: i64, sig: nix::sys::signal::Signal) {
     }
 }
 
-fn set_selection(s: &mut State, selection: Selection) {
+fn set_selection(adapter: &str, s: &mut State, selection: Selection) -> Result<(), TransportError> {
+    for rec in s.records.iter() {
+        if rec.state == WireRecordState::Queued {
+            encode_adapter_record(adapter, rec, &selection)?;
+        }
+    }
     s.selection = selection;
     let (mode, sel) = (s.notice_mode.clone(), s.selection.clone());
     for rec in s.records.make_mut() {
         rec.digest = digest_notice_mode(&mode, &rec.notice, &sel);
     }
+    if !fits_admission_budget(s) {
+        return Err(coded("state_capacity_exceeded"));
+    }
+    Ok(())
 }
 
 fn internal_notice(kind: &str, prompt: &str) -> Notice {
@@ -8129,6 +9322,7 @@ mod tests {
                 prompt: prompt.into(),
                 urgent: false,
                 interrupt: true,
+                ..Notice::default()
             },
             ..Request::default()
         };
@@ -8678,6 +9872,8 @@ mod tests {
                 token: 777,
                 kind: ClaimKind::Pty,
                 items: vec![(item_a.id.clone(), item_a.rev)],
+                consumer_id: None,
+                delivery_id: None,
                 workload_epoch: inner.workload_epoch,
                 attach_input_seq: inner.attach_input_seq,
                 program_status_seq: inner.program_status_seq,
@@ -9107,6 +10303,8 @@ mod tests {
                 token: 888,
                 kind: ClaimKind::Preempt,
                 items: vec![("interrupt-item".to_owned(), 1)],
+                consumer_id: None,
+                delivery_id: None,
                 workload_epoch: inner.workload_epoch,
                 attach_input_seq: inner.attach_input_seq,
                 program_status_seq: inner.program_status_seq,
@@ -9216,6 +10414,7 @@ mod tests {
             prompt: "interrupt on tmux".to_owned(),
             urgent: true,
             interrupt: true,
+            ..Notice::default()
         };
         let snap_pre_int = host.snapshot();
         let req = Request {
@@ -10015,6 +11214,220 @@ mod tests {
         let loaded = crate::seat_files::load_runtime(dir.path(), "s")?
             .ok_or("0600 runtime.json should load cleanly")?;
         assert_eq!(loaded.last_conversation_id, "c1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate2_poisoned_reconcile_conflicting_legacy_markers_and_origin_precision() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = HostConfig::for_session(tmp.path(), "gate2-unit")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Native;
+        cfg.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+        let host = open_host_with_cfg(cfg.clone())?;
+
+        // 1. Conflicting legacy rev-0 markers (`Pasted[A:r7, B:r9]` + `Submit[A:r8]`):
+        // strongest protection (`Submit:r8`) MUST win for A, while unrelated item B in
+        // the mixed `Pasted` marker MUST stay `Pasted` (eligible for Tier-1 recovery)!
+        let item_a = InteractiveQueueItem {
+            id: "legacy-a".into(),
+            source: "external".into(),
+            prompt: "important-a".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            rev: 0,
+            ..Default::default()
+        };
+        let item_b = InteractiveQueueItem {
+            id: "legacy-b".into(),
+            source: "external".into(),
+            prompt: "important-b".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            rev: 9,
+            ..Default::default()
+        };
+        let digest_a = item_content_digest(&item_a);
+        let digest_b = item_content_digest(&item_b);
+        set_state(&host, |s| {
+            s.pending_interactive = vec![item_a.clone(), item_b.clone()].into();
+            s.pending_pty_submit = Some(PendingPtySubmit {
+                token: 1,
+                created_at: item_a.created_at.clone(),
+                phase: sanctuary_wire::PendingSubmitPhase::Pasted,
+                items: vec![
+                    sanctuary_wire::PendingPtySubmitItem {
+                        id: "legacy-a".into(),
+                        rev: 7,
+                        created_at: item_a.created_at.clone(),
+                        prompt_digest: digest_a.clone(),
+                    },
+                    sanctuary_wire::PendingPtySubmitItem {
+                        id: "legacy-b".into(),
+                        rev: 9,
+                        created_at: item_b.created_at.clone(),
+                        prompt_digest: digest_b.clone(),
+                    },
+                ],
+            });
+            s.pending_pty_submits = vec![PendingPtySubmit {
+                token: 2,
+                created_at: item_a.created_at.clone(),
+                phase: sanctuary_wire::PendingSubmitPhase::Submit,
+                items: vec![sanctuary_wire::PendingPtySubmitItem {
+                    id: "legacy-a".into(),
+                    rev: 8,
+                    created_at: item_a.created_at.clone(),
+                    prompt_digest: digest_a.clone(),
+                }],
+            }];
+        })?;
+        drop(host);
+        let reopened = open_host_with_cfg(cfg.clone())?;
+        {
+            let inner = reopened.lock();
+            assert_eq!(
+                inner.state.pending_interactive[0].rev, 8,
+                "stronger Submit:r8 must win over Pasted:r7 for item A"
+            );
+            assert!(
+                inner.submit_uncertain_items.contains("legacy-a"),
+                "conflicting legacy markers must preserve submit uncertainty for A"
+            );
+            assert!(
+                inner.uncertain_items.contains("legacy-a"),
+                "conflicting legacy markers must preserve replay uncertainty for A"
+            );
+            assert!(
+                inner.uncertain_items.contains("legacy-b")
+                    && !inner.submit_uncertain_items.contains("legacy-b"),
+                "unrelated item B in mixed Pasted marker must remain eligible for Tier-1 recovery"
+            );
+        }
+
+        // 1b. Stale `Submit[C:r8, wrong_digest]` MUST NOT suppress promotion of
+        // conflicting `Pasted[C:r7]` + `Pasted[C:r8]` across a second restart!
+        let item_c = InteractiveQueueItem {
+            id: "legacy-c".into(),
+            source: "external".into(),
+            prompt: "actual-c".into(),
+            created_at: "2026-12-16T00:00:00Z".into(),
+            rev: 0,
+            ..Default::default()
+        };
+        let digest_c = item_content_digest(&item_c);
+        set_state(&reopened, |s| {
+            s.pending_interactive = vec![item_c.clone()].into();
+            s.pending_pty_submit = Some(PendingPtySubmit {
+                token: 10,
+                created_at: item_c.created_at.clone(),
+                phase: sanctuary_wire::PendingSubmitPhase::Pasted,
+                items: vec![sanctuary_wire::PendingPtySubmitItem {
+                    id: "legacy-c".into(),
+                    rev: 7,
+                    created_at: item_c.created_at.clone(),
+                    prompt_digest: digest_c.clone(),
+                }],
+            });
+            s.pending_pty_submits = vec![
+                PendingPtySubmit {
+                    token: 11,
+                    created_at: item_c.created_at.clone(),
+                    phase: sanctuary_wire::PendingSubmitPhase::Pasted,
+                    items: vec![sanctuary_wire::PendingPtySubmitItem {
+                        id: "legacy-c".into(),
+                        rev: 8,
+                        created_at: item_c.created_at.clone(),
+                        prompt_digest: digest_c.clone(),
+                    }],
+                },
+                PendingPtySubmit {
+                    token: 12,
+                    created_at: item_c.created_at.clone(),
+                    phase: sanctuary_wire::PendingSubmitPhase::Submit,
+                    items: vec![sanctuary_wire::PendingPtySubmitItem {
+                        id: "legacy-c".into(),
+                        rev: 8,
+                        created_at: item_c.created_at.clone(),
+                        prompt_digest: "deadbeef000000000000000000000000".into(),
+                    }],
+                },
+            ];
+        })?;
+        drop(reopened);
+        let reopened_c1 = open_host_with_cfg(cfg.clone())?;
+        assert!(reopened_c1.lock().submit_uncertain_items.contains("legacy-c"));
+        // Persist migrated state and reopen a SECOND time to verify durability!
+        let snap_c = reopened_c1.snapshot();
+        set_state(&reopened_c1, |s| *s = snap_c.clone())?;
+        drop(reopened_c1);
+        let reopened = open_host_with_cfg(cfg.clone())?;
+        assert!(
+            reopened.lock().submit_uncertain_items.contains("legacy-c"),
+            "promoted Submit marker must survive a second restart despite stale mismatched Submit"
+        );
+
+        // 2. Monotonic starvation origin preserves the exact initial `Instant`
+        // across rapid keyed replacements (zero sub-millisecond truncation!).
+        let orig_anchor = Instant::now() - Duration::from_millis(500);
+        let newer = orig_anchor + Duration::from_micros(900);
+        let winner = oldest_origin((orig_anchor, 10), (newer, 10), Instant::now());
+        assert_eq!(winner, (orig_anchor, 10));
+
+        // 3. Distinct `consumer_id` from the SAME live PID cannot displace an
+        // existing live lease holder; poisoned storage rejects `op_consumer_reconcile`
+        // fail-closed (`host_storage_unavailable`, NEVER `"unacked"`!).
+        let my_pid = i64::from(std::process::id());
+        let st = reopened.snapshot();
+        reopened
+            .op_consumer_acquire(
+                &Request {
+                    op: "consumer.acquire".into(),
+                    execution: st.execution.clone(),
+                    epoch: st.epoch,
+                    consumer_id: "el-p".into(),
+                    ..Request::default()
+                },
+                my_pid,
+            )
+            .await?;
+        let displace = reopened
+            .op_consumer_acquire(
+                &Request {
+                    op: "consumer.acquire".into(),
+                    execution: st.execution.clone(),
+                    epoch: st.epoch,
+                    consumer_id: "el-competing".into(),
+                    ..Request::default()
+                },
+                my_pid,
+            )
+            .await;
+        assert_eq!(
+            displace.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("exec_loop_already_active"),
+            "distinct consumer_id from the same live PID must not displace live holder"
+        );
+        let st2 = reopened.snapshot();
+        reopened.lock().poisoned = true;
+        let rec = reopened.op_consumer_reconcile(
+            &Request {
+                op: "consumer.reconcile".into(),
+                execution: st2.execution.clone(),
+                epoch: st2.epoch,
+                consumer_id: "el-p".into(),
+                expected_session_id: st2.session_id.clone(),
+                delivery_id: "wd-1".into(),
+                item_id: "x".into(),
+                item_rev: 1,
+                ..Request::default()
+            },
+            my_pid,
+        );
+        assert_eq!(
+            rec.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("host_storage_unavailable"),
+            "poisoned host must NEVER report unacked on consumer.reconcile"
+        );
         Ok(())
     }
 }

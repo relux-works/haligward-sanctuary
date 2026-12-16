@@ -18,7 +18,10 @@ pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, reject_duplicate_json
 pub use enums::*;
 pub use launch::*;
 pub use model::*;
-pub use notice::{NoticeError, digest_notice_mode, is_scalar, validate_notice, validate_selection};
+pub use notice::{
+    CoalesceKey, NoticeError, digest_notice_mode, is_scalar, validate_notice, validate_selection,
+    validate_stored_notice,
+};
 pub use osc7501::{
     Osc7501Event, Osc7501Kind, Osc7501State, Osc7501StreamParser, Osc7501StripFilter, ProgramStatus,
 };

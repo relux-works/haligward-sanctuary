@@ -36,7 +36,7 @@ fn constants_and_closed_enums() -> TestResult {
         ),
         (69_633, 32_768, 262_144)
     );
-    assert_eq!(ControlOp::ALL.len(), 27);
+    assert_eq!(ControlOp::ALL.len(), 31);
     let expected = [
         "status",
         "observe",
@@ -65,6 +65,10 @@ fn constants_and_closed_enums() -> TestResult {
         "model.status",
         "freeze",
         "unfreeze",
+        "consumer.acquire",
+        "consumer.reconcile",
+        "consumer.complete",
+        "consumer.release",
     ];
     for (op, expected) in ControlOp::ALL.iter().zip(expected) {
         assert_eq!(op.as_str(), expected);
@@ -140,7 +144,7 @@ fn core_error_refusal_codes_exhaustive_literals() {
     // Keep the match exhaustive so new variants require a literal and a test case.
     macro_rules! check_codes {
         ($($error:path => $code:literal),+ $(,)?) => {{
-            let cases: [CoreError; 20] = [$($error),+];
+            let cases: [CoreError; 21] = [$($error),+];
             for error in cases {
                 let expected = match error { $($error => $code),+ };
                 assert_eq!(RefusalCode::from(error).as_code(), expected, "{error:?}");
@@ -168,6 +172,7 @@ fn core_error_refusal_codes_exhaustive_literals() {
         CoreError::TimestampOverflow => "timestamp_overflow",
         CoreError::InvalidCompaction => "state_corrupt",
         CoreError::RunnerUnhealthy => "runner_unavailable",
+        CoreError::RecordNotQueued => "record_not_queued",
     }
 }
 
@@ -818,5 +823,62 @@ fn attachment_ingress_v1_and_resolved_attachments_contracts() -> Result<(), Box<
     assert!(!empty_state.contains("\"ingress\""));
     let ack_ok = to_go_json(&IngressAck { id: "x".into(), ok: true, error: String::new() })?;
     assert_eq!(ack_ok, r#"{"id":"x","ok":true}"#);
+    Ok(())
+}
+
+#[test]
+fn keyed_notice_coalesce_key_strict_wire_and_omission_parity() -> TestResult {
+    // Valid CoalesceKey grammar `1..=128` ASCII `[A-Za-z0-9._:-]+`.
+    for good in ["cam:bench-01", "a", "A.b_c:1-2", &"k".repeat(128)] {
+        assert_eq!(CoalesceKey::parse(good).map(|k| k.as_str().to_owned()), Ok(good.to_owned()));
+    }
+    for bad in ["", "has space", "a/b", "a@b", "a+b", "cam\n1", "🦀", &"k".repeat(129)] {
+        assert_eq!(CoalesceKey::parse(bad), Err("invalid_coalesce_key"), "{bad:?}");
+    }
+
+    // `strict::notice` accepts additive keyed/verbatim fields and rejects unknown fields.
+    let valid_req: Request = serde_json::from_str(
+        r#"{"op":"enqueue","execution":"seat-1","epoch":1,"notice":{"id":"","reference":"","prompt":"hi","coalesce_key":"cam:1","coalesced_count":0,"preserve_prompt":true}}"#,
+    )?;
+    assert_eq!(valid_req.notice.coalesce_key, "cam:1");
+    assert!(valid_req.notice.preserve_prompt);
+    assert!(
+        serde_json::from_str::<Request>(
+            r#"{"op":"enqueue","notice":{"id":"","prompt":"hi","coalesce_key":"cam:1","extra_field":1}}"#,
+        )
+        .is_err()
+    );
+
+    // `Request` opt-in fields (`wait_max_items`, `consumer_id`, etc.) and `WaitAck.{item_id, item_rev}`.
+    let wait_req: Request = serde_json::from_str(
+        r#"{"op":"wait","execution":"seat-1","epoch":2,"wait_max_items":1,"consumer_id":"el-1"}"#,
+    )?;
+    assert_eq!(wait_req.wait_max_items, Some(1));
+    assert_eq!(wait_req.consumer_id, "el-1");
+    let ack: WaitAck = serde_json::from_str(
+        r#"{"delivery_id":"wd-1","item_id":"ck-1","item_rev":9}"#,
+    )?;
+    assert_eq!((ack.delivery_id.as_str(), ack.item_id.as_str(), ack.item_rev), ("wd-1", "ck-1", 9));
+    assert!(serde_json::from_str::<WaitAck>(r#"{"delivery_id":"wd-1","extra":1}"#).is_err());
+
+    // Omission parity: unkeyed Notice, Record, InteractiveQueueItem, State, Request, WaitAck
+    // omit ALL new additive fields so legacy wire & Go snapshots stay byte-exact!
+    let unkeyed_notice = to_go_json(&Notice {
+        id: "n-1".into(),
+        prompt: "hi".into(),
+        ..Notice::default()
+    })?;
+    assert!(!unkeyed_notice.contains("coalesce_key"));
+    assert!(!unkeyed_notice.contains("coalesced_count"));
+    assert!(!unkeyed_notice.contains("preserve_prompt"));
+    let empty_state = to_go_json(&State::default())?;
+    assert!(!empty_state.contains("session_id"));
+    assert!(!empty_state.contains("coalesced_total"));
+    assert!(!empty_state.contains("exclusive_consumer"));
+    let legacy_ack = to_go_json(&WaitAck {
+        delivery_id: "wd-1".into(),
+        ..WaitAck::default()
+    })?;
+    assert_eq!(legacy_ack, r#"{"delivery_id":"wd-1"}"#);
     Ok(())
 }

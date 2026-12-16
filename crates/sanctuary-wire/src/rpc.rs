@@ -39,7 +39,16 @@ mod strict {
         }
         fields::<D::Error>(
             &value,
-            &["id", "reference", "prompt", "urgent", "interrupt"],
+            &[
+                "id",
+                "reference",
+                "prompt",
+                "urgent",
+                "interrupt",
+                "coalesce_key",
+                "coalesced_count",
+                "preserve_prompt",
+            ],
         )?;
         serde_json::from_value(value).map_err(D::Error::custom)
     }
@@ -154,6 +163,18 @@ pub struct Request {
     pub wait_timeout_ms: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wait_stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_max_items: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub consumer_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub item_rev: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_rows: u16,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -201,6 +222,10 @@ pub struct WaitDelivery {
 #[serde(default, deny_unknown_fields)]
 pub struct WaitAck {
     pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub item_rev: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

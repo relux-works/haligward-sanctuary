@@ -96,6 +96,7 @@ async fn wait_only_zero_waiters_writes_zero_pty_bytes_then_delivers_via_wait() -
         prompt: "urgent interrupt notice".to_owned(),
         urgent: true,
         interrupt: true,
+        ..Notice::default()
     };
     assert_eq!(
         call(&host.cfg, "enqueue", |r| r.notice = interrupt_notice).await?.code,

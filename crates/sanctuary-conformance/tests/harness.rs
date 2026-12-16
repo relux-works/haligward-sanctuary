@@ -22,7 +22,7 @@ fn full_live_shell_interop() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("SANCTUARY_GO_BIN required"))?;
     let rust = std::env::var_os("SANCTUARY_RUST_BIN")
         .ok_or_else(|| anyhow::anyhow!("SANCTUARY_RUST_BIN required"))?;
-    for n in 3..=10 {
+    for n in 3..=11 {
         sanctuary_conformance::live::run_vector(
             &format!("SHELL-V{n:02}"),
             Some(std::path::Path::new(&rust)),
@@ -44,7 +44,7 @@ fn skips_fail_unless_allowed_and_identical_binaries_fail() -> Result<(), Box<dyn
     };
     let skipped = invoke(&["--suite=shell"])?;
     assert!(!skipped.status.success());
-    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped=8"));
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped=9"));
     assert!(invoke(&["--suite=shell", "--allow-skip"])?.status.success());
     let a = root.path().join("a");
     let b = root.path().join("b");

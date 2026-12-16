@@ -33,6 +33,7 @@ private def requiredTheorems : List Name :=
   , ``SanctuaryCore.Proofs.access_rank_total_order_soundness
   , ``SanctuaryCore.Proofs.goal_active_guard_soundness
   , ``SanctuaryCore.Proofs.mailbox_mark_applied_and_enqueue_progress
+  , ``SanctuaryCore.Proofs.mailbox_replace_queued_preserves_counters
   , ``SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness
   ]
 

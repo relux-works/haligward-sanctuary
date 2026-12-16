@@ -295,18 +295,30 @@ pub(crate) struct AuthenticatedIo {
     peer: VerifiedPeer,
 }
 
-enum VerifiedPeer {
-    Unix { uid: u32 },
-    Tls { client_key: [u8; 32] },
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VerifiedPeer {
+    Unix { uid: u32, pid: Option<i64> },
+    Tls { _client_key: [u8; 32] },
+}
+
+impl VerifiedPeer {
+    /// Returns the kernel-verified peer PID iff the peer is a same-UID local
+    /// Unix socket client with a valid PID (`> 1`).
+    pub(crate) fn same_uid_pid(self) -> Option<i64> {
+        match self {
+            Self::Unix { uid, pid: Some(pid) }
+                if uid == nix::unistd::geteuid().as_raw() && pid > 1 =>
+            {
+                Some(pid)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl AuthenticatedIo {
-    pub(crate) fn into_io(self) -> BoxIo {
-        // Dispatch has no identity-specific policy after admission.
-        match self.peer {
-            VerifiedPeer::Unix { uid: _uid } => self.io,
-            VerifiedPeer::Tls { client_key: _key } => self.io,
-        }
+    pub(crate) fn into_parts(self) -> (BoxIo, VerifiedPeer) {
+        (self.io, self.peer)
     }
 
     pub(crate) async fn accept_tls(
@@ -314,13 +326,14 @@ impl AuthenticatedIo {
         stream: tokio::net::TcpStream,
     ) -> Result<Self, TransportError> {
         let (io, client_key) = server.accept(stream).await?;
-        Ok(Self { io, peer: VerifiedPeer::Tls { client_key } })
+        Ok(Self { io, peer: VerifiedPeer::Tls { _client_key: client_key } })
     }
 }
 
 pub(crate) fn peer_allowed(stream: UnixStream, acl: ListenAcl) -> Result<AuthenticatedIo, TransportError> {
     let cred = stream.peer_cred().map_err(|_| coded("peer_refused"))?;
     let uid = cred.uid();
+    let pid = cred.pid().map(i64::from);
     if uid != nix::unistd::geteuid().as_raw() {
         let ListenAcl::Shared(gid) = acl else {
             return Err(coded("peer_refused"));
@@ -329,7 +342,10 @@ pub(crate) fn peer_allowed(stream: UnixStream, acl: ListenAcl) -> Result<Authent
             return Err(coded("peer_refused"));
         }
     }
-    Ok(AuthenticatedIo { io: Box::new(stream), peer: VerifiedPeer::Unix { uid } })
+    Ok(AuthenticatedIo {
+        io: Box::new(stream),
+        peer: VerifiedPeer::Unix { uid, pid },
+    })
 }
 
 /// Client anti-squatting check: a cross-UID endpoint must be a group-shared
@@ -367,6 +383,16 @@ pub(crate) fn verify_client_peer(path: &Path, stream: &UnixStream) -> Result<(),
     Ok(())
 }
 
+/// Strict same-UID client peer check for v1 `exec-loop` consumers (`HS-RSHELL-019`).
+pub(crate) fn verify_client_peer_same_uid(stream: &UnixStream) -> Result<(), TransportError> {
+    let refused = || coded("host_peer_refused");
+    let cred = stream.peer_cred().map_err(|_| refused())?;
+    if cred.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 /// Dials a host socket and applies the anti-squatting check.
 pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixStream, TransportError> {
     let socket = SocketPath::parse(path)?;
@@ -377,6 +403,22 @@ pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixS
         Err(_) => return Err(TransportError::coded("host_unavailable", "connect timeout")),
     };
     verify_client_peer(path, &stream)?;
+    Ok(stream)
+}
+
+/// Dials a local host socket requiring strict same-UID peer identity.
+pub(crate) async fn connect_unix_same_uid(
+    path: &Path,
+    timeout: Duration,
+) -> Result<UnixStream, TransportError> {
+    let socket = SocketPath::parse(path)?;
+    let path = socket.as_path();
+    let stream = match tokio::time::timeout(timeout, UnixStream::connect(path)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(TransportError::coded("host_unavailable", e.to_string())),
+        Err(_) => return Err(TransportError::coded("host_unavailable", "connect timeout")),
+    };
+    verify_client_peer_same_uid(&stream)?;
     Ok(stream)
 }
 

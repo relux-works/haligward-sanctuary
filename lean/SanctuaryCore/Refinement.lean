@@ -329,6 +329,10 @@ def viewMail (s : mailbox.MailboxState) : State :=
 def liftMail (s : State) : mailbox.MailboxState :=
   ⟨pack s.sequence, pack s.records, pack s.applied, pack s.max_records, s.notifying⟩
 
+@[simp] theorem liftMail_viewMail (s : mailbox.MailboxState) : liftMail (viewMail s) = s := by
+  cases s
+  simp [liftMail, viewMail]
+
 def liftEnqueue (o : State × Nat) : mailbox.EnqueueOutcome :=
   ⟨liftMail o.1, pack o.1.sequence, pack o.2⟩
 
@@ -386,6 +390,24 @@ theorem mark_eq (s : mailbox.MailboxState) :
     have hn : s.applied_count.val ≠ s.record_count.val := fun hv => he (UScalar.eq_of_val_eq hv)
     have lt : s.applied_count.val < s.record_count.val := Nat.lt_of_le_of_ne h.1 hn
     simp [he, hn, viewMail, liftResult, liftMail, (increment32 _ _ lt).1]
+  · simp [eq_false h, liftResult]
+
+theorem replace_eq (s : mailbox.MailboxState) (c : mailbox.CandidateState) :
+    mailbox.replace_queued_record s c = liftResult liftMail (replaceQueued (viewMail s) c) := by
+  rcases s with ⟨seq, rec, app, maxr, notif⟩
+  rw [mailbox.replace_queued_record.eq_def, consistent, replaceQueued.eq_def]
+  by_cases h : ValidMailbox (viewMail ⟨seq, rec, app, maxr, notif⟩)
+  · simp only [eq_true h, not_true_eq_false, ↓reduceIte, try_branch_ok, bind_ok]
+    cases notif
+    · cases c with
+      | Queued =>
+        by_cases he : app = rec
+        · simp [he, viewMail, liftResult]
+        · have hne : app.val ≠ rec.val := fun hv => he (UScalar.eq_of_val_eq hv)
+          simp [he, hne, viewMail, liftResult, liftMail]
+      | Unknown => simp [viewMail, liftResult]
+      | Applied => simp [viewMail, liftResult]
+    · simp [viewMail, liftResult]
   · simp [eq_false h, liftResult]
 
 private theorem room (s : mailbox.MailboxState) (v : ValidMailbox (viewMail s))

@@ -70,7 +70,9 @@ wire_enum!(ControlOp, Status, {
     HookRemove => "hook.remove", HookClear => "hook.clear", ReminderAdd => "reminder.add",
     ReminderList => "reminder.list", ReminderRemove => "reminder.remove",
     ReminderClear => "reminder.clear", ModelSet => "model.set", ModelRevert => "model.revert",
-    ModelStatus => "model.status", Freeze => "freeze", Unfreeze => "unfreeze"
+    ModelStatus => "model.status", Freeze => "freeze", Unfreeze => "unfreeze",
+    ConsumerAcquire => "consumer.acquire", ConsumerReconcile => "consumer.reconcile",
+    ConsumerComplete => "consumer.complete", ConsumerRelease => "consumer.release"
 });
 
 impl From<types::Fence> for WireFence {
@@ -130,6 +132,16 @@ impl From<types::RecordState> for WireRecordState {
 }
 
 impl From<WireRecordState> for types::RecordState {
+    fn from(value: WireRecordState) -> Self {
+        match value {
+            WireRecordState::Queued => Self::Queued,
+            WireRecordState::Unknown => Self::Unknown,
+            WireRecordState::Applied => Self::Applied,
+        }
+    }
+}
+
+impl From<WireRecordState> for sanctuary_core::CandidateState {
     fn from(value: WireRecordState) -> Self {
         match value {
             WireRecordState::Queued => Self::Queued,
@@ -249,6 +261,7 @@ impl From<types::CoreError> for RefusalCode {
             types::CoreError::TimestampOverflow => "timestamp_overflow",
             types::CoreError::InvalidCompaction => "state_corrupt",
             types::CoreError::RunnerUnhealthy => "runner_unavailable",
+            types::CoreError::RecordNotQueued => "record_not_queued",
         })
     }
 }

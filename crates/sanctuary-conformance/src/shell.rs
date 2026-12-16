@@ -122,6 +122,7 @@ pub fn wire_parity() -> Result<()> {
             prompt: prompt.into(),
             urgent,
             interrupt,
+            ..Notice::default()
         };
         ensure!(
             digest_notice_mode(mode, &notice, &selection) == expected,

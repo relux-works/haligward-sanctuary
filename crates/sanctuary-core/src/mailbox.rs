@@ -1,10 +1,20 @@
-//! Mailbox sequence and applied-record compaction FSM (`FSPEC-001`: `HS-FCORE-001`..`-004`).
+//! Mailbox sequence, applied-record compaction, and queued-replacement FSM
+//! (`FSPEC-001`: `HS-FCORE-001`..`-004`, `HS-FCORE-040`).
 //!
 //! The mailbox is modelled by counters only: `record_count` records are retained in the
 //! active window, `applied_count` of them are `Applied`; the remaining
 //! `record_count - applied_count` records are `Queued` or `Unknown` and are never evicted.
 
 use crate::types::{CoreError, MAX_U64};
+
+/// Explicit candidate record state witness for in-place queued replacement (`HS-FCORE-040`).
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy)]
+pub enum CandidateState {
+    Queued,
+    Unknown,
+    Applied,
+}
 
 /// Counter snapshot of one session mailbox.
 ///
@@ -173,4 +183,39 @@ pub fn mark_applied(state: MailboxState) -> Result<MailboxState, CoreError> {
         max_records: state.max_records,
         notification_active: state.notification_active,
     })
+}
+
+/// Admits in-place replacement of one retained `Queued` record while preserving
+/// every mailbox counter (`sequence`, `record_count`, `applied_count`,
+/// `max_records`, `notification_active`) (`HS-FCORE-040`).
+///
+/// Precedence: `InvalidCompaction` (inconsistent counters) >
+/// `QueueCapacityExceeded` (`notification_active`) >
+/// `RecordNotQueued` (`candidate != CandidateState::Queued`) >
+/// `InvalidCompaction` (`applied_count == record_count`).
+///
+/// ```
+/// use sanctuary_core::{replace_queued_record, CandidateState, MailboxState};
+/// let s = MailboxState { sequence: 7, record_count: 3, applied_count: 2, max_records: 32, notification_active: false };
+/// let r = replace_queued_record(s, CandidateState::Queued).ok().map(|t| (t.sequence, t.record_count, t.applied_count));
+/// assert_eq!(r, Some((7, 3, 2)));
+/// ```
+pub fn replace_queued_record(
+    state: MailboxState,
+    candidate: CandidateState,
+) -> Result<MailboxState, CoreError> {
+    check_mailbox_consistent(state)?;
+    if state.notification_active {
+        return Err(CoreError::QueueCapacityExceeded);
+    }
+    match candidate {
+        CandidateState::Queued => {}
+        CandidateState::Unknown | CandidateState::Applied => {
+            return Err(CoreError::RecordNotQueued);
+        }
+    }
+    if state.applied_count == state.record_count {
+        return Err(CoreError::InvalidCompaction);
+    }
+    Ok(state)
 }

@@ -75,6 +75,7 @@ async fn burst_coalescing_pairs_notices_and_interrupt_bypasses() -> TestResult {
                 prompt: "urgent interrupt".into(),
                 urgent: true,
                 interrupt: true,
+                ..Notice::default()
             },
             ..Request::default()
         })

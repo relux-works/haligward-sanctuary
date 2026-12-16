@@ -142,7 +142,7 @@ def fence.is_security_latched
     | types.InputState.SecurityStop => ok true
 
 /-- [sanctuary_core::types::CoreError]
-    Source: 'crates/sanctuary-core/src/types.rs', lines 111:0-132:1
+    Source: 'crates/sanctuary-core/src/types.rs', lines 111:0-133:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.CoreError where
@@ -166,6 +166,7 @@ inductive types.CoreError where
 | TimestampOverflow : types.CoreError
 | InvalidCompaction : types.CoreError
 | RunnerUnhealthy : types.CoreError
+| RecordNotQueued : types.CoreError
 
 /-- [sanctuary_core::fence::check_not_security_stopped]:
     Source: 'crates/sanctuary-core/src/fence.rs', lines 69:0-75:1
@@ -1746,8 +1747,40 @@ def interactive.step_starvation_episode
     | interactive.StarvationEpisode.ActiveEscalated _ =>
       ok { state, action := interactive.StarvationStepAction.PersistFinding }
 
+/-- [sanctuary_core::mailbox::CandidateState]
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 13:0-17:1
+    Visibility: public -/
+@[discriminant isize]
+inductive mailbox.CandidateState where
+| Queued : mailbox.CandidateState
+| Unknown : mailbox.CandidateState
+| Applied : mailbox.CandidateState
+
+/-- [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::CandidateState}::clone]:
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 12:9-12:14
+    Visibility: public -/
+def mailbox.CandidateState.Insts.CoreCloneClone.clone
+  (self : mailbox.CandidateState) : Result mailbox.CandidateState := do
+  ok self
+
+/-- Trait implementation: [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::CandidateState}]
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 12:9-12:14 -/
+@[reducible]
+def mailbox.CandidateState.Insts.CoreCloneClone : core.clone.Clone
+  mailbox.CandidateState := {
+  clone := mailbox.CandidateState.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [sanctuary_core::mailbox::{impl core::marker::Copy for sanctuary_core::mailbox::CandidateState}]
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 12:16-12:20 -/
+@[reducible]
+def mailbox.CandidateState.Insts.CoreMarkerCopy : core.marker.Copy
+  mailbox.CandidateState := {
+  cloneInst := mailbox.CandidateState.Insts.CoreCloneClone
+}
+
 /-- [sanctuary_core::mailbox::MailboxState]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 14:0-25:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 24:0-35:1
     Visibility: public -/
 structure mailbox.MailboxState where
   sequence : Std.U64
@@ -1757,14 +1790,14 @@ structure mailbox.MailboxState where
   notification_active : Bool
 
 /-- [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::MailboxState}::clone]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 13:9-13:14
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 23:9-23:14
     Visibility: public -/
 def mailbox.MailboxState.Insts.CoreCloneClone.clone
   (self : mailbox.MailboxState) : Result mailbox.MailboxState := do
   ok self
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::MailboxState}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 13:9-13:14 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 23:9-23:14 -/
 @[reducible]
 def mailbox.MailboxState.Insts.CoreCloneClone : core.clone.Clone
   mailbox.MailboxState := {
@@ -1772,7 +1805,7 @@ def mailbox.MailboxState.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::marker::Copy for sanctuary_core::mailbox::MailboxState}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 13:16-13:20 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 23:16-23:20 -/
 @[reducible]
 def mailbox.MailboxState.Insts.CoreMarkerCopy : core.marker.Copy
   mailbox.MailboxState := {
@@ -1780,7 +1813,7 @@ def mailbox.MailboxState.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::mailbox::EnqueueOutcome]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 30:0-36:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 40:0-46:1
     Visibility: public -/
 structure mailbox.EnqueueOutcome where
   state : mailbox.MailboxState
@@ -1788,14 +1821,14 @@ structure mailbox.EnqueueOutcome where
   evicted_applied : Std.U32
 
 /-- [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::EnqueueOutcome}::clone]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 29:9-29:14
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 39:9-39:14
     Visibility: public -/
 def mailbox.EnqueueOutcome.Insts.CoreCloneClone.clone
   (self : mailbox.EnqueueOutcome) : Result mailbox.EnqueueOutcome := do
   ok self
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::EnqueueOutcome}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 29:9-29:14 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 39:9-39:14 -/
 @[reducible]
 def mailbox.EnqueueOutcome.Insts.CoreCloneClone : core.clone.Clone
   mailbox.EnqueueOutcome := {
@@ -1803,7 +1836,7 @@ def mailbox.EnqueueOutcome.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::marker::Copy for sanctuary_core::mailbox::EnqueueOutcome}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 29:16-29:20 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 39:16-39:20 -/
 @[reducible]
 def mailbox.EnqueueOutcome.Insts.CoreMarkerCopy : core.marker.Copy
   mailbox.EnqueueOutcome := {
@@ -1811,21 +1844,21 @@ def mailbox.EnqueueOutcome.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::mailbox::RoomOutcome]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 41:0-44:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 51:0-54:1
     Visibility: public -/
 structure mailbox.RoomOutcome where
   state : mailbox.MailboxState
   evicted_applied : Std.U32
 
 /-- [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::RoomOutcome}::clone]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 40:9-40:14
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 50:9-50:14
     Visibility: public -/
 def mailbox.RoomOutcome.Insts.CoreCloneClone.clone
   (self : mailbox.RoomOutcome) : Result mailbox.RoomOutcome := do
   ok self
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::clone::Clone for sanctuary_core::mailbox::RoomOutcome}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 40:9-40:14 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 50:9-50:14 -/
 @[reducible]
 def mailbox.RoomOutcome.Insts.CoreCloneClone : core.clone.Clone
   mailbox.RoomOutcome := {
@@ -1833,7 +1866,7 @@ def mailbox.RoomOutcome.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sanctuary_core::mailbox::{impl core::marker::Copy for sanctuary_core::mailbox::RoomOutcome}]
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 40:16-40:20 -/
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 50:16-50:20 -/
 @[reducible]
 def mailbox.RoomOutcome.Insts.CoreMarkerCopy : core.marker.Copy
   mailbox.RoomOutcome := {
@@ -1841,7 +1874,7 @@ def mailbox.RoomOutcome.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [sanctuary_core::mailbox::check_sequence_available]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 47:0-53:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 57:0-63:1
     Visibility: public -/
 def mailbox.check_sequence_available
   (sequence : Std.U64) : Result (core.result.Result Unit types.CoreError) := do
@@ -1850,7 +1883,7 @@ def mailbox.check_sequence_available
   else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::mailbox::check_mailbox_consistent]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 56:0-64:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 66:0-74:1
     Visibility: public -/
 def mailbox.check_mailbox_consistent
   (state : mailbox.MailboxState) :
@@ -1864,7 +1897,7 @@ def mailbox.check_mailbox_consistent
     else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::mailbox::check_compactable]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 67:0-75:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 77:0-85:1
     Visibility: public -/
 def mailbox.check_compactable
   (state : mailbox.MailboxState) :
@@ -1878,7 +1911,7 @@ def mailbox.check_compactable
     else ok (core.result.Result.Ok ())
 
 /-- [sanctuary_core::mailbox::compact_one_applied]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 86:0-96:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 96:0-106:1
     Visibility: public -/
 def mailbox.compact_one_applied
   (state : mailbox.MailboxState) :
@@ -1904,7 +1937,7 @@ def mailbox.compact_one_applied
       mailbox.MailboxState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::compact_applied_batch]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 99:0-114:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 109:0-124:1
     Visibility: public -/
 def mailbox.compact_applied_batch
   (state : mailbox.MailboxState) (drop : Std.U32) :
@@ -1932,7 +1965,7 @@ def mailbox.compact_applied_batch
       mailbox.MailboxState (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::make_room]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 117:0-130:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 127:0-140:1
     Visibility: public -/
 def mailbox.make_room
   (state : mailbox.MailboxState) :
@@ -1951,7 +1984,7 @@ def mailbox.make_room
         mailbox.RoomOutcome (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::enqueue_record]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 142:0-158:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 152:0-168:1
     Visibility: public -/
 def mailbox.enqueue_record
   (state : mailbox.MailboxState) :
@@ -1989,7 +2022,7 @@ def mailbox.enqueue_record
       mailbox.EnqueueOutcome (core.convert.FromSame types.CoreError) residual
 
 /-- [sanctuary_core::mailbox::mark_applied]:
-    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 164:0-176:1
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 174:0-186:1
     Visibility: public -/
 def mailbox.mark_applied
   (state : mailbox.MailboxState) :
@@ -2004,6 +2037,33 @@ def mailbox.mark_applied
     else
       let i ← state.applied_count + 1#u32
       ok (core.result.Result.Ok { state with applied_count := i })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      mailbox.MailboxState (core.convert.FromSame types.CoreError) residual
+
+/-- [sanctuary_core::mailbox::replace_queued_record]:
+    Source: 'crates/sanctuary-core/src/mailbox.rs', lines 203:0-221:1
+    Visibility: public -/
+def mailbox.replace_queued_record
+  (state : mailbox.MailboxState) (candidate : mailbox.CandidateState) :
+  Result (core.result.Result mailbox.MailboxState types.CoreError)
+  := do
+  let r ← mailbox.check_mailbox_consistent state
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    if state.notification_active
+    then ok (core.result.Result.Err types.CoreError.QueueCapacityExceeded)
+    else
+      match candidate with
+      | mailbox.CandidateState.Queued =>
+        if state.applied_count = state.record_count
+        then ok (core.result.Result.Err types.CoreError.InvalidCompaction)
+        else ok (core.result.Result.Ok state)
+      | mailbox.CandidateState.Unknown =>
+        ok (core.result.Result.Err types.CoreError.RecordNotQueued)
+      | mailbox.CandidateState.Applied =>
+        ok (core.result.Result.Err types.CoreError.RecordNotQueued)
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       mailbox.MailboxState (core.convert.FromSame types.CoreError) residual

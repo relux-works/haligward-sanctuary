@@ -143,6 +143,7 @@ pub async fn run(args: &[String]) -> Result<u8> {
         "up" => up(args).await,
         "wait" => wait(args).await,
         "drain" => drain(args).await,
+        "exec-loop" => exec_loop_cmd(args).await,
         "request" => {
             let f = parse(args, "socket timeout", "")?;
             let timeout = timeout(&f, "0", false)?;
@@ -978,9 +979,44 @@ fn csv(value: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn read_prompt_stdin(reader: &mut dyn Read) -> Result<String> {
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_NOTICE_PAYLOAD as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_NOTICE_PAYLOAD {
+        return Err(CliError::args("payload_too_large"));
+    }
+    if raw.contains(&0) {
+        return Err(CliError::args("invalid_notice"));
+    }
+    let text = String::from_utf8(raw).map_err(|_| CliError::args("invalid_utf8_prompt"))?;
+    let normalized = if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped.to_owned()
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped.to_owned()
+    } else {
+        text
+    };
+    if normalized.trim().is_empty() {
+        return Err(CliError::args("empty_prompt"));
+    }
+    Ok(normalized)
+}
+
 /// Parse and validate before contacting a host. Tests inspect the actual DTO
 /// used by dispatch; status supplies execution/epoch immediately before send.
 pub(crate) fn rpc_request(command: &str, args: &[String]) -> Result<(Flags, Request)> {
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    rpc_request_with_stdin(command, args, &mut locked)
+}
+
+pub(crate) fn rpc_request_with_stdin(
+    command: &str,
+    args: &[String],
+    stdin: &mut dyn Read,
+) -> Result<(Flags, Request)> {
     let (sub, args) = if matches!(command, "goal" | "hooks" | "reminders" | "model") {
         subcommand(args)?
     } else {
@@ -989,7 +1025,11 @@ pub(crate) fn rpc_request(command: &str, args: &[String]) -> Result<(Flags, Requ
     let (extra, booleans, op) = match (command, sub) {
         ("status", _) => ("", "", "status"),
         ("observe", _) => ("offset", "", "observe"),
-        ("enqueue" | "send", _) => ("id ref prompt", "urgent interrupt", "enqueue"),
+        ("enqueue" | "send", _) => (
+            "id ref prompt coalesce-key",
+            "urgent interrupt prompt-stdin",
+            "enqueue",
+        ),
         ("hold", _) => ("", "", "hold"),
         ("release", _) => ("", "", "release"),
         ("stop", _) => ("", "", "stop"),
@@ -1040,21 +1080,56 @@ pub(crate) fn rpc_request(command: &str, args: &[String]) -> Result<(Flags, Requ
     }
     match op {
         "enqueue" => {
-            let id = f.optional("id").unwrap_or_else(|| {
-                format!(
-                    "msg-{}",
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                )
-            });
+            let coalesce_key = f.string("coalesce-key");
+            let keyed = !coalesce_key.is_empty();
+            if keyed {
+                CoalesceKey::parse(&coalesce_key).map_err(CliError::args)?;
+                if f.optional("id").is_some() {
+                    return Err(CliError::args("conflicting_id_and_coalesce_key"));
+                }
+            }
+            let prompt_stdin = f.boolean("prompt-stdin", false);
+            let (prompt, reference, preserve_prompt) = if prompt_stdin {
+                if f.has("prompt") || f.has("ref") {
+                    return Err(CliError::args("conflicting_prompt_input"));
+                }
+                (read_prompt_stdin(stdin)?, String::new(), true)
+            } else {
+                let prompt = f.string("prompt");
+                let reference = f.string("ref");
+                if keyed && !prompt.is_empty() && !reference.is_empty() {
+                    return Err(CliError::args("conflicting_prompt_input"));
+                }
+                (prompt, reference, false)
+            };
+            let id = if keyed {
+                String::new()
+            } else {
+                f.optional("id").unwrap_or_else(|| {
+                    format!(
+                        "msg-{}",
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                    )
+                })
+            };
+            let interrupt = f.boolean("interrupt", false);
+            let urgent = if keyed {
+                f.boolean("urgent", false)
+            } else {
+                f.boolean("urgent", false) || interrupt
+            };
             req.notice = Notice {
                 id,
-                reference: f.string("ref"),
-                prompt: f.string("prompt"),
-                urgent: f.boolean("urgent", false) || f.boolean("interrupt", false),
-                interrupt: f.boolean("interrupt", false),
+                reference,
+                prompt,
+                urgent,
+                interrupt,
+                coalesce_key,
+                coalesced_count: 0,
+                preserve_prompt,
             };
         }
         "observe" => {
@@ -1357,6 +1432,114 @@ async fn attach(args: &[String]) -> Result<u8> {
             .then(|| rules_config_in_home(&home(&f), true));
         terminal::attach(&client, &s.execution, scroll, &key, osc_mode, unstuck_cfg.as_deref()).await?;
     }
+    Ok(0)
+}
+
+async fn exec_loop_cmd(args: &[String]) -> Result<u8> {
+    let f = Flags::parse(
+        args,
+        &format!(
+            "{COMMON} state-dir turn-timeout wait-timeout supervisor supervisor-socket pass-env"
+        ),
+        "flush-dead-letters",
+    )?;
+    let state_dir = f
+        .optional("state-dir")
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::args("invalid_state_directory"))?;
+    let io_timeout = timeout(&f, "5s", false)?;
+    let turn_timeout = f.duration("turn-timeout", "90s")?;
+    if turn_timeout.is_zero() {
+        return Err(CliError::args("invalid_timeout"));
+    }
+    let wait_timeout = f.duration("wait-timeout", "30s")?;
+    if wait_timeout.is_zero() {
+        return Err(CliError::args("invalid_timeout"));
+    }
+    let home_dir = home(&f);
+    let supervisor_execution = f.optional("supervisor");
+    let supervisor_socket = f.optional("supervisor-socket").map(PathBuf::from);
+    let pass_env: Vec<String> = f.all("pass-env").to_vec();
+    for name in &pass_env {
+        transport::validate_pass_env_name(name)
+            .map_err(|e| CliError::args(e.code().to_owned()))?;
+    }
+    if f.boolean("flush-dead-letters", false) {
+        f.no_positionals()?;
+        let cfg = transport::ExecLoopConfig {
+            execution: execution(&f),
+            socket_path: f.optional("socket").map(PathBuf::from).unwrap_or_default(),
+            state_dir,
+            command: Vec::new(),
+            turn_timeout,
+            wait_timeout,
+            io_timeout,
+            supervisor_execution,
+            supervisor_socket,
+            pass_env,
+            home_dir,
+            retry_base_delay: Duration::from_secs(1),
+        };
+        let summary = transport::flush_dead_letters(&cfg).await?;
+        emit(&summary)?;
+        return Ok(0);
+    }
+    let exec = execution(&f);
+    if exec.is_empty() {
+        return Err(CliError::args("invalid_execution"));
+    }
+    if f.positional.is_empty() {
+        return Err(CliError::args("invalid_exec_loop_command"));
+    }
+    let socket_path = if let Some(explicit) = f.optional("socket") {
+        PathBuf::from(explicit)
+    } else if f.has("home") {
+        transport::resolve_exec_loop_socket(None, &home_dir, &exec)?
+    } else {
+        store::resolve_existing_host_socket(Some(&home_dir), &exec)?
+    };
+    store::validate_socket_path(&socket_path).map_err(|e| CliError::args(e.to_string()))?;
+    let cfg = transport::ExecLoopConfig {
+        execution: exec,
+        socket_path,
+        state_dir,
+        command: f.positional.clone(),
+        turn_timeout,
+        wait_timeout,
+        io_timeout,
+        supervisor_execution,
+        supervisor_socket,
+        pass_env,
+        home_dir,
+        retry_base_delay: Duration::from_secs(1),
+    };
+    cfg.validate_for_run()
+        .map_err(|e| CliError::args(e.code().to_owned()))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(s) = sigint.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        let _ = sig_tx.send(true);
+    });
+    let stats = transport::run_exec_loop(cfg, shutdown_rx).await?;
+    emit(&stats)?;
     Ok(0)
 }
 

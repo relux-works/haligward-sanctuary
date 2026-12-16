@@ -84,22 +84,62 @@ pub(crate) fn pid_alive(pid: i64) -> bool {
     )
 }
 
+/// Returns `true` iff `pid` is currently an unreaped zombie (`SZOMB` on macOS,
+/// `'Z'` in Linux `/proc/<pid>/stat`), allowing a parent to sweep the child's
+/// kernel-pinned process group strictly before calling `waitpid`.
+pub(crate) fn pid_is_zombie(pid: i64) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use libproc::{bsd_info::BSDInfo, proc_pid};
+        if let Ok(info) = proc_pid::pidinfo::<BSDInfo>(raw, 0) {
+            return i32::try_from(info.pbi_status).ok() == Some(DARWIN_SZOMB);
+        }
+        proc_pid::kproc_info(raw)
+            .ok()
+            .is_some_and(|info| info.status == DARWIN_SZOMB)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read(format!("/proc/{raw}/stat"))
+            .ok()
+            .and_then(|stat| parse_linux_proc_stat_row_bytes(&stat))
+            .is_some_and(|(state, _, _)| state == 'Z')
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Live non-zombie `(pid, ppid, pgid)` rows from the OS process table without
 /// spawning external subprocesses (`0` forks/execs).
 #[cfg(target_os = "macos")]
 const DARWIN_SZOMB: i32 = 5;
 
-/// Reads `(state, ppid, pgid)` from a Linux `/proc/<pid>/stat` payload, locating
-/// the last `)` so process names with spaces or parentheses parse unambiguously.
+/// Reads `(state, ppid, pgid)` from raw Linux `/proc/<pid>/stat` bytes,
+/// locating the last `)` byte so arbitrary non-UTF-8 or parenthesized `comm`
+/// names never fail UTF-8 decoding or field splitting.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_linux_proc_stat_row(stat: &str) -> Option<(char, i64, i64)> {
-    let close = stat.rfind(')')?;
-    let rest = stat.get(close + 1..)?.trim_start();
+pub(crate) fn parse_linux_proc_stat_row_bytes(stat: &[u8]) -> Option<(char, i64, i64)> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(stat.get(close + 1..)?).ok()?.trim_start();
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
     let ppid = fields.next()?.parse::<i64>().ok()?;
     let pgid = fields.next()?.parse::<i64>().ok()?;
     Some((state, ppid, pgid))
+}
+
+/// String wrapper over [`parse_linux_proc_stat_row_bytes`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_linux_proc_stat_row(stat: &str) -> Option<(char, i64, i64)> {
+    parse_linux_proc_stat_row_bytes(stat.as_bytes())
 }
 
 #[cfg(target_os = "macos")]
@@ -178,10 +218,10 @@ pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
         if pid <= 0 {
             continue;
         }
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
             continue;
         };
-        let Some((state, ppid, pgid)) = parse_linux_proc_stat_row(&stat) else {
+        let Some((state, ppid, pgid)) = parse_linux_proc_stat_row_bytes(&stat) else {
             continue;
         };
         if matches!(state, 'Z' | 'z' | 'X' | 'x') {
@@ -291,17 +331,23 @@ const START_TOLERANCE_ABS: u64 = 2;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LINUX_USER_HZ: u64 = 100;
 
-/// Parses `/proc/<pid>/stat` into `(state_char, starttime_ticks)`, locating the
-/// last `)` so process names containing spaces or parentheses never break parsing.
+/// Parses raw Linux `/proc/<pid>/stat` bytes into `(state_char, starttime_ticks)`,
+/// locating the last `)` byte so non-UTF-8 or parenthesized `comm` names never break parsing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_linux_proc_stat(stat: &str) -> Option<(char, u64)> {
-    let close = stat.rfind(')')?;
-    let rest = stat.get(close + 1..)?.trim_start();
+pub(crate) fn parse_linux_proc_stat_bytes(stat: &[u8]) -> Option<(char, u64)> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(stat.get(close + 1..)?).ok()?.trim_start();
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
     // Field 3 is `state` (index 0 after ')'); field 22 (`starttime`) is index 19.
     let starttime = fields.nth(18)?.parse::<u64>().ok()?;
     Some((state, starttime))
+}
+
+/// String wrapper over [`parse_linux_proc_stat_bytes`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_linux_proc_stat(stat: &str) -> Option<(char, u64)> {
+    parse_linux_proc_stat_bytes(stat.as_bytes())
 }
 
 /// Extracts effective UID (second column of `Uid:`) from `/proc/<pid>/status`.
@@ -340,13 +386,24 @@ pub(crate) fn format_linux_boot_token(boot_id: &str, start_ticks: u64) -> Option
 
 #[cfg(target_os = "linux")]
 fn probe_linux_proc(raw: i32) -> ProcessProbe {
+    let confirm_esrch = || {
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    };
     let stat_path = format!("/proc/{raw}/stat");
-    let stat = match std::fs::read_to_string(&stat_path) {
+    let stat = match std::fs::read(&stat_path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcessProbe::Dead,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if confirm_esrch() {
+                return ProcessProbe::Dead;
+            }
+            return ProcessProbe::Unavailable("proc_stat_hidden_while_pid_exists".to_owned());
+        }
         Err(e) => return ProcessProbe::Unavailable(format!("proc_stat_read:{e}")),
     };
-    let Some((state, start_ticks)) = parse_linux_proc_stat(&stat) else {
+    let Some((state, start_ticks)) = parse_linux_proc_stat_bytes(&stat) else {
         return ProcessProbe::Unavailable("proc_stat_parse_failed".to_owned());
     };
     if matches!(state, 'Z' | 'z' | 'X' | 'x') {
@@ -354,16 +411,24 @@ fn probe_linux_proc(raw: i32) -> ProcessProbe {
     }
     let status = match std::fs::read_to_string(format!("/proc/{raw}/status")) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcessProbe::Dead,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if confirm_esrch() {
+                return ProcessProbe::Dead;
+            }
+            return ProcessProbe::Unavailable("proc_status_hidden_while_pid_exists".to_owned());
+        }
         Err(e) => return ProcessProbe::Unavailable(format!("proc_status_read:{e}")),
     };
     let Some(uid) = parse_linux_proc_status_euid(&status) else {
         return ProcessProbe::Unavailable("proc_status_uid_missing".to_owned());
     };
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
-    let linux_boot_token = boot_id
-        .as_deref()
-        .and_then(|id| format_linux_boot_token(id, start_ticks));
+    let boot_id = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        Ok(s) => s,
+        Err(e) => return ProcessProbe::Unavailable(format!("proc_boot_id_read:{e}")),
+    };
+    let Some(linux_boot_token) = format_linux_boot_token(&boot_id, start_ticks) else {
+        return ProcessProbe::Unavailable("proc_boot_id_invalid".to_owned());
+    };
     let btime = std::fs::read_to_string("/proc/stat")
         .ok()
         .and_then(|s| parse_linux_btime(&s));
@@ -374,7 +439,7 @@ fn probe_linux_proc(raw: i32) -> ProcessProbe {
     ProcessProbe::Alive(ProcessIdentity {
         uid,
         start_epoch_secs: btime.saturating_add(start_offset),
-        linux_boot_token,
+        linux_boot_token: Some(linux_boot_token),
     })
 }
 
@@ -390,7 +455,10 @@ pub(crate) fn probe_process_identity(pid: i64) -> ProcessProbe {
     }
     match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
         Ok(()) => {}
-        Err(nix::errno::Errno::ESRCH | nix::errno::Errno::EPERM) => return ProcessProbe::Dead,
+        Err(nix::errno::Errno::ESRCH) => return ProcessProbe::Dead,
+        Err(nix::errno::Errno::EPERM) => {
+            return ProcessProbe::Unavailable("kill_probe_eperm".to_owned());
+        }
         Err(other) => return ProcessProbe::Unavailable(format!("kill_probe_failed:{other}")),
     }
     #[cfg(target_os = "linux")]
@@ -530,30 +598,165 @@ pub(crate) async fn runner_liveness_async(
     .unwrap_or_else(|e| RunnerLiveness::Unverifiable(format!("probe_task_failed:{e}")))
 }
 
-/// Stable start identity token of a live local process: on Linux uses the
-/// clock-step-immune `linux:<boot_id>:<start_ticks>` token; elsewhere RFC 3339 UTC.
-pub(crate) fn process_started_at_token(pid: i64) -> Option<String> {
-    let ProcessProbe::Alive(identity) = probe_process_identity(pid) else {
-        return None;
-    };
-    if let Some(token) = identity.linux_boot_token {
-        return Some(token);
+/// Authoritative process-group liveness probe: returns `Ok(true)` if any live
+/// non-zombie member belongs to `pgid`, `Ok(false)` ONLY when every enumerated
+/// member is positively verified dead/zombie, and `Err(...)` whenever ANY member
+/// cannot be probed authoritatively (never silently skipping unreadable members!).
+pub(crate) fn pgid_has_live_members_authoritative(pgid: i64) -> Result<bool, String> {
+    if pgid <= 1 {
+        return Ok(false);
     }
-    OffsetDateTime::from_unix_timestamp(identity.start_epoch_secs)
-        .ok()?
-        .format(&Rfc3339)
-        .ok()
+    #[cfg(target_os = "macos")]
+    {
+        use libproc::{
+            bsd_info::BSDInfo,
+            proc_pid,
+            processes::{ProcFilter, pids_by_type},
+        };
+        let pgrpid = u32::try_from(pgid).map_err(|_| "pgid_out_of_range".to_owned())?;
+        let pids = pids_by_type(ProcFilter::ByProgramGroup { pgrpid })
+            .map_err(|e| format!("libproc_pgrp_list_failed:{e}"))?;
+        for raw in pids {
+            let pid = i32::try_from(raw).map_err(|_| "pgid_member_pid_overflow".to_owned())?;
+            if pid <= 0 {
+                continue;
+            }
+            let status = if let Ok(info) = proc_pid::pidinfo::<BSDInfo>(pid, 0) {
+                i32::try_from(info.pbi_status).ok()
+            } else if let Ok(info) = proc_pid::kproc_info(pid) {
+                Some(info.status)
+            } else {
+                // Only skip if the kernel positively confirms ESRCH (already exited).
+                if matches!(
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                    Err(nix::errno::Errno::ESRCH)
+                ) {
+                    continue;
+                }
+                return Err(format!("pgid_member_unreadable:{pid}"));
+            };
+            if status == Some(DARWIN_SZOMB) {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let entries =
+            std::fs::read_dir("/proc").map_err(|e| format!("proc_read_dir_failed:{e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("proc_dir_entry_failed:{e}"))?;
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if !text.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = text.parse::<i64>() else {
+                continue;
+            };
+            if pid <= 0 {
+                continue;
+            }
+            let stat = match std::fs::read(entry.path().join("stat")) {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Ok(raw) = i32::try_from(pid)
+                        && matches!(
+                            nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
+                            Err(nix::errno::Errno::ESRCH)
+                        )
+                    {
+                        continue;
+                    }
+                    return Err(format!("proc_stat_unreadable:{pid}:{e}"));
+                }
+            };
+            let Some((state, _ppid, row_pgid)) = parse_linux_proc_stat_row_bytes(&stat) else {
+                return Err(format!("proc_stat_parse_failed:{pid}"));
+            };
+            if row_pgid != pgid {
+                continue;
+            }
+            if matches!(state, 'Z' | 'z' | 'X' | 'x') {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err("unsupported_platform_pgid_probe".to_owned())
+    }
 }
 
-/// [`process_started_at_token`] on the blocking pool.
-pub(crate) async fn process_started_at_token_async(pid: i64) -> Option<String> {
+/// Three-valued start-identity probe distinguishing provably dead processes
+/// from transient/permission probe unavailability so stale-holder eviction
+/// fails closed when OS birth evidence is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartedAtProbe {
+    Alive(String),
+    Dead,
+    Unavailable,
+}
+
+/// Stable start identity token of a live local process: on Linux uses the
+/// clock-step-immune `linux:<boot_id>:<start_ticks>` token; elsewhere RFC 3339 UTC.
+pub(crate) fn probe_process_started_at(pid: i64) -> StartedAtProbe {
     if pid <= 1 {
-        return None;
+        return StartedAtProbe::Dead;
     }
-    tokio::task::spawn_blocking(move || process_started_at_token(pid))
+    match probe_process_identity(pid) {
+        ProcessProbe::Dead => StartedAtProbe::Dead,
+        ProcessProbe::Unavailable(_) => StartedAtProbe::Unavailable,
+        ProcessProbe::Alive(identity) => {
+            if pid_is_zombie(pid) {
+                return StartedAtProbe::Dead;
+            }
+            if let Some(token) = identity.linux_boot_token {
+                return StartedAtProbe::Alive(token);
+            }
+            match OffsetDateTime::from_unix_timestamp(identity.start_epoch_secs)
+                .ok()
+                .and_then(|dt| dt.format(&Rfc3339).ok())
+            {
+                Some(token) => StartedAtProbe::Alive(token),
+                None => StartedAtProbe::Unavailable,
+            }
+        }
+    }
+}
+
+/// [`probe_process_started_at`] on the blocking pool.
+pub(crate) async fn probe_process_started_at_async(pid: i64) -> StartedAtProbe {
+    if pid <= 1 {
+        return StartedAtProbe::Dead;
+    }
+    tokio::task::spawn_blocking(move || probe_process_started_at(pid))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(StartedAtProbe::Unavailable)
+}
+
+/// Convenience helper returning `Some(token)` only when `probe_process_started_at`
+/// positively confirms a live non-zombie process with a formatted start token.
+#[cfg(test)]
+pub(crate) fn process_started_at_token(pid: i64) -> Option<String> {
+    match probe_process_started_at(pid) {
+        StartedAtProbe::Alive(token) => Some(token),
+        StartedAtProbe::Dead | StartedAtProbe::Unavailable => None,
+    }
+}
+
+/// Async [`process_started_at_token`] on the blocking pool.
+pub(crate) async fn process_started_at_token_async(pid: i64) -> Option<String> {
+    match probe_process_started_at_async(pid).await {
+        StartedAtProbe::Alive(token) => Some(token),
+        StartedAtProbe::Dead | StartedAtProbe::Unavailable => None,
+    }
 }
 
 /// Collects `start` and every ancestor PID up to (excluding) PID 1 from
@@ -904,6 +1107,12 @@ mod tests {
             "child {cpid} missing from session_members {members:?}"
         );
         assert!(!descendant_pids_sync(me).contains(&cpid));
+        // Non-UTF-8 Linux `comm` bytes must parse cleanly without UTF-8 failure.
+        let mut raw_stat = b"42 (bad\xff\xfe)comm) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0".to_vec();
+        assert_eq!(parse_linux_proc_stat_row_bytes(&raw_stat), Some(('S', 1, 42)));
+        assert_eq!(parse_linux_proc_stat_bytes(&raw_stat), Some(('S', 98765)));
+        raw_stat.clear();
+        assert_eq!(parse_linux_proc_stat_row_bytes(&raw_stat), None);
         Ok(())
     }
 }

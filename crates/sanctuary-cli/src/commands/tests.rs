@@ -792,3 +792,130 @@ message = "Rephrase safely."
     assert!(conflict.is_err());
     Ok(())
 }
+
+#[test]
+fn prompt_stdin_and_coalesce_key_cli_contracts() -> Result<()> {
+    // `--prompt-stdin` strips at most ONE trailing `\r\n` or `\n`, preserves
+    // leading/internal whitespace & second newline, sets `preserve_prompt=true`.
+    let mut input = std::io::Cursor::new(b"  line1\nline2\n\r\n".to_vec());
+    let (_, req) = rpc_request_with_stdin(
+        "enqueue",
+        &[
+            "--execution".into(),
+            "seat-1".into(),
+            "--coalesce-key".into(),
+            "cam:bench-01".into(),
+            "--prompt-stdin".into(),
+        ],
+        &mut input,
+    )?;
+    assert_eq!(req.notice.id, "");
+    assert_eq!(req.notice.coalesce_key, "cam:bench-01");
+    assert_eq!(req.notice.prompt, "  line1\nline2\n");
+    assert!(req.notice.preserve_prompt);
+
+    // Keyed `--interrupt` leaves raw `notice.urgent == false` so host separates digest vs effective_urgent.
+    let mut input2 = std::io::Cursor::new(b"urgent frame\n".to_vec());
+    let (_, req_int) = rpc_request_with_stdin(
+        "send",
+        &[
+            "--execution".into(),
+            "seat-1".into(),
+            "--coalesce-key".into(),
+            "cam:bench-01".into(),
+            "--interrupt".into(),
+            "--prompt-stdin".into(),
+        ],
+        &mut input2,
+    )?;
+    assert!(req_int.notice.interrupt);
+    assert!(!req_int.notice.urgent);
+
+    // Mutual exclusion: `--prompt-stdin` with `--prompt` or `--ref`.
+    for flag in ["--prompt", "--ref"] {
+        let mut c = std::io::Cursor::new(b"hello\n".to_vec());
+        let err = rpc_request_with_stdin(
+            "enqueue",
+            &[
+                "--execution".into(),
+                "seat-1".into(),
+                "--prompt-stdin".into(),
+                flag.into(),
+                "x".into(),
+            ],
+            &mut c,
+        )
+        .err()
+        .map(|e| e.to_string());
+        assert_eq!(err.as_deref(), Some("conflicting_prompt_input"));
+    }
+
+    // `--coalesce-key` with explicit `--id` fails closed.
+    let mut c = std::io::Cursor::new(b"hello\n".to_vec());
+    let err = rpc_request_with_stdin(
+        "enqueue",
+        &[
+            "--execution".into(),
+            "seat-1".into(),
+            "--id".into(),
+            "manual-1".into(),
+            "--coalesce-key".into(),
+            "cam:bench".into(),
+            "--prompt-stdin".into(),
+        ],
+        &mut c,
+    )
+    .err()
+    .map(|e| e.to_string());
+    assert_eq!(err.as_deref(), Some("conflicting_id_and_coalesce_key"));
+
+    // Invalid coalesce key fails closed.
+    let mut c = std::io::Cursor::new(b"hello\n".to_vec());
+    let err = rpc_request_with_stdin(
+        "enqueue",
+        &[
+            "--execution".into(),
+            "seat-1".into(),
+            "--coalesce-key".into(),
+            "bad/key".into(),
+            "--prompt-stdin".into(),
+        ],
+        &mut c,
+    )
+    .err()
+    .map(|e| e.to_string());
+    assert_eq!(err.as_deref(), Some("invalid_coalesce_key"));
+
+    // Bounded 32,769-byte read: oversize -> `payload_too_large`; NUL -> `invalid_notice`;
+    // invalid UTF-8 -> `invalid_utf8_prompt`; whitespace-only -> `empty_prompt`.
+    let oversized = vec![b'a'; MAX_NOTICE_PAYLOAD + 1];
+    assert_eq!(
+        read_prompt_stdin(&mut std::io::Cursor::new(oversized))
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("payload_too_large")
+    );
+    assert_eq!(
+        read_prompt_stdin(&mut std::io::Cursor::new(b"hi\0there".to_vec()))
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("invalid_notice")
+    );
+    assert_eq!(
+        read_prompt_stdin(&mut std::io::Cursor::new(vec![0xff, 0xfe]))
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("invalid_utf8_prompt")
+    );
+    assert_eq!(
+        read_prompt_stdin(&mut std::io::Cursor::new(b"   \t\r\n".to_vec()))
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("empty_prompt")
+    );
+    Ok(())
+}

@@ -246,8 +246,32 @@ async fn send_attach<W: AsyncWrite + Unpin, T: serde::Serialize>(
     }
 }
 
-/// Closed 26-op dispatch for non-streaming requests.
-pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
+fn resolve_consumer_auth(
+    req: &Request,
+    peer: ipc::VerifiedPeer,
+) -> Result<Option<crate::host::ConsumerAuth>, &'static str> {
+    if req.consumer_id.is_empty() {
+        return Ok(None);
+    }
+    if !sanctuary_wire::is_scalar(&req.consumer_id) {
+        return Err("invalid_request");
+    }
+    let Some(peer_pid) = peer.same_uid_pid() else {
+        return Err("peer_refused");
+    };
+    Ok(Some(crate::host::ConsumerAuth {
+        consumer_id: req.consumer_id.clone(),
+        peer_pid,
+        expected_session_id: req.expected_session_id.clone(),
+    }))
+}
+
+/// Closed 31-op dispatch for non-streaming requests.
+pub(crate) async fn execute(
+    host: &Arc<Host>,
+    req: &Request,
+    peer: ipc::VerifiedPeer,
+) -> Response {
     let state = host.snapshot();
     let Some(op) = req.parsed_op() else {
         return response("unsupported_operation", state);
@@ -261,6 +285,42 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
             | ControlOp::ReminderList
             | ControlOp::ModelStatus
     );
+    let consumer_op = matches!(
+        op,
+        ControlOp::ConsumerAcquire
+            | ControlOp::ConsumerReconcile
+            | ControlOp::ConsumerComplete
+            | ControlOp::ConsumerRelease
+    );
+    if consumer_op {
+        if host.is_shutting_down() {
+            return response("host_unavailable", state);
+        }
+        let Some(peer_pid) = peer.same_uid_pid() else {
+            return response("peer_refused", state);
+        };
+        let code = match op {
+            ControlOp::ConsumerAcquire => match host.op_consumer_acquire(req, peer_pid).await {
+                Ok(()) => "ok".to_owned(),
+                Err(e) => error_code(&e),
+            },
+            ControlOp::ConsumerReconcile => match host.op_consumer_reconcile(req, peer_pid) {
+                Ok(true) => "acked".to_owned(),
+                Ok(false) => "unacked".to_owned(),
+                Err(e) => error_code(&e),
+            },
+            ControlOp::ConsumerComplete => match host.op_consumer_complete(req, peer_pid) {
+                Ok(()) => "ok".to_owned(),
+                Err(e) => error_code(&e),
+            },
+            ControlOp::ConsumerRelease => match host.op_consumer_release(req, peer_pid) {
+                Ok(()) => "ok".to_owned(),
+                Err(e) => error_code(&e),
+            },
+            _ => "unsupported_operation".to_owned(),
+        };
+        return response(code, host.snapshot());
+    }
     if !read_only && (req.execution != state.execution || req.epoch != state.epoch) {
         return response("stale_session", state);
     }
@@ -314,9 +374,13 @@ pub(crate) async fn execute(host: &Arc<Host>, req: &Request) -> Response {
         ControlOp::ModelRevert => host.op_model_revert(),
         ControlOp::Freeze => host.op_freeze(&req.reason).await,
         ControlOp::Unfreeze => host.op_unfreeze().await,
-        ControlOp::Wait | ControlOp::Drain | ControlOp::Attach => {
-            Err(coded("unsupported_operation"))
-        }
+        ControlOp::Wait
+        | ControlOp::Drain
+        | ControlOp::Attach
+        | ControlOp::ConsumerAcquire
+        | ControlOp::ConsumerReconcile
+        | ControlOp::ConsumerComplete
+        | ControlOp::ConsumerRelease => Err(coded("unsupported_operation")),
     };
     let code = match result {
         Ok(()) => "ok".to_owned(),
@@ -353,7 +417,8 @@ pub(super) async fn handle(
     wait_streams: Arc<StreamTracker>,
 ) {
     let timeout = io_timeout(&host);
-    let (r, mut w) = tokio::io::split(io.into_io());
+    let (stream, peer) = io.into_parts();
+    let (r, mut w) = tokio::io::split(stream);
     let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
     let frame = match tokio::time::timeout(timeout, ipc::read_frame(&mut reader)).await {
         Ok(Ok(Some(frame))) => frame,
@@ -374,19 +439,19 @@ pub(super) async fn handle(
         Some(ControlOp::Wait) => {
             let _stream_guard = wait_streams.enter();
             drop(permit);
-            serve_wait(host, reader, w, req).await;
+            serve_wait(host, reader, w, req, peer).await;
         }
         Some(ControlOp::Drain) => {
             let _stream_guard = wait_streams.enter();
             drop(permit);
-            serve_drain(host, reader, w, req).await;
+            serve_drain(host, reader, w, req, peer).await;
         }
         Some(ControlOp::Attach) => {
             drop(permit);
             serve_attach(host, reader, w, req).await;
         }
         _ => {
-            let resp = execute(&host, &req).await;
+            let resp = execute(&host, &req, peer).await;
             send_bounded_response(&mut w, resp, timeout).await;
             drop(permit);
         }
@@ -417,9 +482,17 @@ impl ClaimTokenGuard {
         }
     }
 
-    fn ack(mut self, items: &[sanctuary_wire::InteractiveQueueItem]) -> Result<(), TransportError> {
+    fn ack_ex(
+        mut self,
+        delivery_id: &str,
+        items: &[sanctuary_wire::InteractiveQueueItem],
+        expected_epoch: u64,
+        ack_item: Option<(&str, u64)>,
+        consumer: Option<&crate::host::ConsumerAuth>,
+    ) -> Result<(), TransportError> {
         let token = self.token.take().ok_or_else(|| coded("claim_not_owned"))?;
-        self.host.ack_wait(token, items)
+        self.host
+            .ack_wait_ex(token, delivery_id, items, expected_epoch, ack_item, consumer)
     }
 }
 
@@ -479,6 +552,7 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
     reader: BufReader<ReadHalf<BoxIo>>,
     mut w: W,
     req: Request,
+    peer: ipc::VerifiedPeer,
 ) {
     let timeout = io_timeout(&host);
     let compact = host.compact_control_snapshot();
@@ -494,7 +568,18 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
         send_bounded_response(&mut w, response("host_unavailable", compact), timeout).await;
         return;
     }
-    let offer = match host.claim_for_drain() {
+    let consumer = match resolve_consumer_auth(&req, peer) {
+        Ok(c) => c,
+        Err(code) => {
+            send_bounded_response(&mut w, response(code, compact), timeout).await;
+            return;
+        }
+    };
+    let offer = match host.claim_for_drain_with_options(
+        req.wait_max_items,
+        req.epoch,
+        consumer.as_ref(),
+    ) {
         Ok(Some(offer)) => offer,
         Ok(None) => {
             send_bounded_response(
@@ -529,7 +614,15 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
         && let Ok(ack) = ipc::decode::<WaitAck>(&frame)
         && ack.delivery_id == offer.delivery.delivery_id
     {
-        let code = match claim_guard.ack(&offer.delivery.items) {
+        let ack_item = (!ack.item_id.is_empty() || ack.item_rev > 0)
+            .then_some((ack.item_id.as_str(), ack.item_rev));
+        let code = match claim_guard.ack_ex(
+            &offer.delivery.delivery_id,
+            &offer.delivery.items,
+            req.epoch,
+            ack_item,
+            consumer.as_ref(),
+        ) {
             Ok(()) => "acked".to_owned(),
             Err(e) => error_code(&e),
         };
@@ -549,6 +642,7 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
     reader: BufReader<ReadHalf<BoxIo>>,
     mut w: W,
     req: Request,
+    peer: ipc::VerifiedPeer,
 ) {
     let timeout = io_timeout(&host);
     let compact = host.compact_control_snapshot();
@@ -556,7 +650,22 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         send_bounded_response(&mut w, response("stale_session", compact), timeout).await;
         return;
     }
-    let (id, notify) = match host.register_waiter() {
+    if req.epoch > 0 && req.epoch != compact.epoch {
+        send_bounded_response(&mut w, response("stale_session", compact), timeout).await;
+        return;
+    }
+    let consumer = match resolve_consumer_auth(&req, peer) {
+        Ok(c) => c,
+        Err(code) => {
+            send_bounded_response(&mut w, response(code, compact), timeout).await;
+            return;
+        }
+    };
+    if req.wait_max_items == Some(0) || (consumer.is_some() && req.wait_max_items != Some(1)) {
+        send_bounded_response(&mut w, response("invalid_request", compact), timeout).await;
+        return;
+    }
+    let (id, notify) = match host.register_waiter_ex(req.epoch, consumer.as_ref()) {
         Ok(v) => v,
         Err(e) => {
             send_bounded_response(
@@ -598,6 +707,17 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         }
     };
     loop {
+        if *shutdown.borrow() {
+            if req.wait_stream {
+                send_bounded_response(
+                    &mut w,
+                    response("shutdown", host.compact_control_snapshot()),
+                    timeout,
+                )
+                .await;
+            }
+            break;
+        }
         let expired = deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
         if expired {
             if final_flush_used {
@@ -611,7 +731,12 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
             final_flush_used = true;
             bypass_burst = true;
         }
-        let claim = host.claim_for_wait_with_burst(bypass_burst);
+        let claim = host.claim_for_wait_with_options(
+            bypass_burst,
+            req.wait_max_items,
+            req.epoch,
+            consumer.as_ref(),
+        );
         let was_final_flush = bypass_burst;
         bypass_burst = false;
         let burst_until = match claim {
@@ -628,7 +753,15 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 let acked = match tokio::time::timeout(ack_timeout, frames.recv()).await {
                     Ok(Some(frame)) => match ipc::decode::<WaitAck>(&frame) {
                         Ok(ack) if ack.delivery_id == offer.delivery.delivery_id => {
-                            let code = match claim_guard.ack(&offer.delivery.items) {
+                            let ack_item = (!ack.item_id.is_empty() || ack.item_rev > 0)
+                                .then_some((ack.item_id.as_str(), ack.item_rev));
+                            let code = match claim_guard.ack_ex(
+                                &offer.delivery.delivery_id,
+                                &offer.delivery.items,
+                                req.epoch,
+                                ack_item,
+                                consumer.as_ref(),
+                            ) {
                                 Ok(()) => "acked".to_owned(),
                                 Err(e) => error_code(&e),
                             };
@@ -660,6 +793,15 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                 send_bounded_response(
                     &mut w,
                     response("sequence_exhausted", host.compact_control_snapshot()),
+                    timeout,
+                )
+                .await;
+                break;
+            }
+            WaitClaim::Refused(code) => {
+                send_bounded_response(
+                    &mut w,
+                    response(code, host.compact_control_snapshot()),
                     timeout,
                 )
                 .await;

@@ -49,6 +49,7 @@ fn actual_go_digest_and_state_round_trip() -> TestResult {
         prompt: "<>& 🦀\u{2028}\u{2029}".into(),
         urgent: true,
         interrupt: true,
+        ..Notice::default()
     };
     rust_state.write(&State {
         version: 1,

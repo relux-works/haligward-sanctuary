@@ -755,3 +755,157 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+pub(super) fn keyed_coalesce(binary: &Path) -> Result<()> {
+    let fixture = Fixture::new()?;
+    // 1. Headless keyed coalesce-to-latest preserving sequence + negative ingress refusals.
+    let mut daemon = Daemon::start(&fixture, binary, "v11-h", &[])?;
+    let ep = daemon.status()?["state"]["epoch"]
+        .as_u64()
+        .context("epoch missing")?;
+    ensure!(
+        rpc(
+            &daemon.socket,
+            &json!({"op":"hold","execution":"v11-h","epoch":ep})
+        )?["code"]
+            == "ok",
+        "hold failed"
+    );
+    ensure!(
+        rpc(
+            &daemon.socket,
+            &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"bad/key","prompt":"x"}})
+        )?["code"]
+            == "invalid_coalesce_key",
+        "bad coalesce_key admitted"
+    );
+    ensure!(
+        rpc(
+            &daemon.socket,
+            &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"id":"x","coalesce_key":"cam:v11","prompt":"x"}})
+        )?["code"]
+            == "conflicting_id_and_coalesce_key",
+        "conflicting id + coalesce_key admitted"
+    );
+    let r1 = rpc(
+        &daemon.socket,
+        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f1"}}),
+    )?;
+    ensure!(r1["code"] == "ok" && r1["state"]["sequence"] == 1, "r1={r1}");
+    let r2 = rpc(
+        &daemon.socket,
+        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f2","urgent":true}}),
+    )?;
+    ensure!(
+        r2["code"] == "ok"
+            && r2["state"]["sequence"] == 1
+            && r2["state"]["coalesced_total"] == 1
+            && r2["state"]["records"][0]["notice"]["coalesced_count"] == 1,
+        "headless keyed replacement failed: {r2}"
+    );
+    ensure!(
+        rpc(
+            &daemon.socket,
+            &json!({"op":"release","execution":"v11-h","epoch":ep})
+        )?["code"]
+            == "ok",
+        "release failed"
+    );
+    applied(&daemon, 1)?;
+    daemon.stop()?;
+
+    // 2. Interactive wait_only 31-op contract: consumer.{acquire,reconcile,complete,release} + wait_max_items=1.
+    let script = fixture.script("v11-tty", "exec /bin/sleep 30")?;
+    let mut idae = Daemon::start(
+        &fixture,
+        binary,
+        "v11-i",
+        &[
+            "--mode=interactive",
+            "--interactive-backend=native",
+            "--interactive-delivery=wait_only",
+            "--cmd",
+            &path(&script),
+        ],
+    )?;
+    let iep = idae.status()?["state"]["epoch"]
+        .as_u64()
+        .context("interactive epoch missing")?;
+    let acq = rpc(
+        &idae.socket,
+        &json!({"op":"consumer.acquire","execution":"v11-i","epoch":iep,"consumer_id":"v11-el"}),
+    )?;
+    ensure!(acq["code"] == "ok", "consumer.acquire failed: {acq}");
+    let sid = acq["state"]["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("missing session_id")?;
+    // Enqueue 2 items so `wait_max_items=1` proves single-item pre-claim slicing!
+    ensure!(
+        rpc(
+            &idae.socket,
+            &json!({"op":"enqueue","execution":"v11-i","epoch":iep,"notice":{"id":"v11-a","prompt":"first"}})
+        )?["code"]
+            == "ok",
+        "enqueue v11-a failed"
+    );
+    ensure!(
+        rpc(
+            &idae.socket,
+            &json!({"op":"enqueue","execution":"v11-i","epoch":iep,"notice":{"id":"v11-b","prompt":"second"}})
+        )?["code"]
+            == "ok",
+        "enqueue v11-b failed"
+    );
+    // Real two-phase `drain` with `wait_max_items=1` -> exact `WaitAck.{delivery_id,item_id,item_rev}`
+    // -> `consumer.reconcile` (`"acked"`) -> `consumer.complete` (`"ok"`) -> `consumer.release` (`"ok"`).
+    let (delivery_id, item_id, item_rev) = {
+        let mut stream = UnixStream::connect(&idae.socket)?;
+        stream.set_read_timeout(Some(SHORT))?;
+        stream.set_write_timeout(Some(SHORT))?;
+        send(
+            &mut stream,
+            &json!({"op":"drain","execution":"v11-i","epoch":iep,"consumer_id":"v11-el","expected_session_id":sid,"wait_max_items":1}),
+        )?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let offer = read_frame(&mut reader)?;
+        ensure!(offer["code"] == "ok", "v11 drain offer failed: {offer}");
+        let items = offer["wait_delivery"]["items"]
+            .as_array()
+            .context("missing offer items")?;
+        ensure!(
+            items.len() == 1,
+            "wait_max_items=1 returned {} items: {offer}",
+            items.len()
+        );
+        let del_id = offer["wait_delivery"]["delivery_id"]
+            .as_str()
+            .context("missing delivery_id")?
+            .to_owned();
+        let it_id = items[0]["id"].as_str().context("missing item id")?.to_owned();
+        let it_rev = items[0]["rev"].as_u64().context("missing item rev")?;
+        send(
+            &mut stream,
+            &json!({"delivery_id":del_id,"item_id":it_id,"item_rev":it_rev}),
+        )?;
+        let acked = read_frame(&mut reader)?;
+        ensure!(acked["code"] == "acked", "exact WaitAck failed: {acked}");
+        (del_id, it_id, it_rev)
+    };
+    let rec = rpc(
+        &idae.socket,
+        &json!({"op":"consumer.reconcile","execution":"v11-i","epoch":iep,"consumer_id":"v11-el","expected_session_id":sid,"delivery_id":delivery_id,"item_id":item_id,"item_rev":item_rev}),
+    )?;
+    ensure!(rec["code"] == "acked", "consumer.reconcile failed: {rec}");
+    let cmp = rpc(
+        &idae.socket,
+        &json!({"op":"consumer.complete","execution":"v11-i","epoch":iep,"consumer_id":"v11-el","expected_session_id":sid,"delivery_id":delivery_id,"item_id":item_id,"item_rev":item_rev}),
+    )?;
+    ensure!(cmp["code"] == "ok", "consumer.complete failed: {cmp}");
+    let rel = rpc(
+        &idae.socket,
+        &json!({"op":"consumer.release","execution":"v11-i","epoch":iep,"consumer_id":"v11-el","expected_session_id":sid}),
+    )?;
+    ensure!(rel["code"] == "ok", "consumer.release failed: {rel}");
+    idae.stop()
+}

@@ -178,6 +178,111 @@ theorem mailbox_mark_applied_and_enqueue_progress (s : mailbox.MailboxState) :
     obtain ⟨o, ho⟩ := existsOk
     exact ⟨o, ho, ((mailbox_seq_strictly_monotonic s o).2.2.2.2.2 ho).1⟩
 
+theorem mailbox_replace_queued_preserves_counters
+    (s : mailbox.MailboxState) (c : mailbox.CandidateState) :
+    mailbox.replace_queued_record s c = liftResult liftMail (replaceQueued (viewMail s) c) ∧
+    (∀ t, mailbox.replace_queued_record s c = ok (.Ok t) ↔
+      ValidMailbox (viewMail s) ∧ s.notification_active = false ∧ c = .Queued ∧
+      s.applied_count.val < s.record_count.val ∧ t = s) ∧
+    (¬ ValidMailbox (viewMail s) →
+      mailbox.replace_queued_record s c = ok (.Err .InvalidCompaction)) ∧
+    (ValidMailbox (viewMail s) → s.notification_active = true →
+      mailbox.replace_queued_record s c = ok (.Err .QueueCapacityExceeded)) ∧
+    (ValidMailbox (viewMail s) → s.notification_active = false → c ≠ .Queued →
+      mailbox.replace_queued_record s c = ok (.Err .RecordNotQueued)) ∧
+    (ValidMailbox (viewMail s) → s.notification_active = false → c = .Queued →
+      s.applied_count = s.record_count →
+      mailbox.replace_queued_record s c = ok (.Err .InvalidCompaction)) ∧
+    mailbox.replace_queued_record ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩ .Queued =
+      ok (.Ok ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩) ∧
+    mailbox.replace_queued_record ⟨7#u64, 2#u32, 3#u32, 32#u32, true⟩ .Unknown =
+      ok (.Err .InvalidCompaction) ∧
+    mailbox.replace_queued_record ⟨7#u64, 3#u32, 3#u32, 32#u32, true⟩ .Applied =
+      ok (.Err .QueueCapacityExceeded) ∧
+    mailbox.replace_queued_record ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩ .Unknown =
+      ok (.Err .RecordNotQueued) ∧
+    mailbox.replace_queued_record ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩ .Queued =
+      ok (.Err .InvalidCompaction) ∧
+    (∀ ops, ValidMailbox (viewMail s) → ValidMailbox (stepTrace (viewMail s) ops)) := by
+  refine ⟨replace_eq s c, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trace _⟩
+  · intro t
+    rw [replace_eq]
+    constructor
+    · intro h
+      obtain ⟨u, hu, rfl⟩ := lift_success h
+      rw [replaceQueued.eq_def] at hu
+      by_cases hv : ValidMailbox (viewMail s)
+      · simp only [eq_true hv, not_true_eq_false, ↓reduceIte] at hu
+        cases hn : s.notification_active
+        · have hvn : (viewMail s).notifying = false := hn
+          simp only [hvn, Bool.false_eq_true, ↓reduceIte] at hu
+          cases c with
+          | Queued =>
+            by_cases he : (viewMail s).applied = (viewMail s).records
+            · simp only [eq_true he, ↓reduceIte] at hu
+              cases hu
+            · simp only [eq_false he, ↓reduceIte] at hu
+              cases hu
+              have hlt : s.applied_count.val < s.record_count.val := Nat.lt_of_le_of_ne hv.1 he
+              exact ⟨hv, rfl, rfl, hlt, liftMail_viewMail s⟩
+          | Unknown => cases hu
+          | Applied => cases hu
+        · have hvn : (viewMail s).notifying = true := hn
+          simp only [hvn, ↓reduceIte] at hu
+          cases hu
+      · simp only [eq_false hv, not_false_eq_true, ↓reduceIte] at hu
+        cases hu
+    · rintro ⟨hv, hn, rfl, hlt, rfl⟩
+      have hvn : (viewMail t).notifying = false := hn
+      have hne : (viewMail t).applied ≠ (viewMail t).records := Nat.ne_of_lt hlt
+      rw [replaceQueued.eq_def]
+      simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true,
+        eq_false hne, liftResult, liftMail_viewMail]
+  · intro h
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_false h, not_false_eq_true, ↓reduceIte, liftResult]
+  · intro hv hn
+    have hvn : (viewMail s).notifying = true := hn
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, liftResult]
+  · intro hv hn hne
+    have hvn : (viewMail s).notifying = false := hn
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true]
+    cases c with
+    | Queued => exact absurd rfl hne
+    | Unknown => rfl
+    | Applied => rfl
+  · intro hv hn rfl he
+    have hvn : (viewMail s).notifying = false := hn
+    have hev : (viewMail s).applied = (viewMail s).records := UScalar.val_eq_of_eq he
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true, eq_true hev, liftResult]
+  · have hv : ValidMailbox (viewMail ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩) := by decide
+    have hne : (viewMail ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩).applied ≠
+        (viewMail ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩).records := by decide
+    have hvn : (viewMail ⟨7#u64, 3#u32, 2#u32, 32#u32, false⟩).notifying = false := rfl
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true, eq_false hne,
+      liftResult, liftMail_viewMail]
+  · have hv : ¬ ValidMailbox (viewMail ⟨7#u64, 2#u32, 3#u32, 32#u32, true⟩) := by decide
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_false hv, not_false_eq_true, ↓reduceIte, liftResult]
+  · have hv : ValidMailbox (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, true⟩) := by decide
+    have hvn : (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, true⟩).notifying = true := rfl
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, liftResult]
+  · have hv : ValidMailbox (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩) := by decide
+    have hvn : (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩).notifying = false := rfl
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true, liftResult]
+  · have hv : ValidMailbox (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩) := by decide
+    have hvn : (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩).notifying = false := rfl
+    have he : (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩).applied =
+        (viewMail ⟨7#u64, 3#u32, 3#u32, 32#u32, false⟩).records := rfl
+    rw [replace_eq, replaceQueued.eq_def]
+    simp only [eq_true hv, not_true_eq_false, ↓reduceIte, hvn, Bool.false_eq_true, eq_true he, liftResult]
+
 end Mail
 
 section Guards

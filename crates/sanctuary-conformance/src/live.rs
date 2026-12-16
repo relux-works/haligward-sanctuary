@@ -449,6 +449,7 @@ pub fn run_vector(id: &str, rust: Option<&Path>, go: Option<&Path>) -> Result<()
         "SHELL-V08" => vectors::soak(rust),
         "SHELL-V09" => vectors::scars(rust),
         "SHELL-V10" => vectors::interop(rust, go.context("--go-bin required")?),
+        "SHELL-V11" => vectors::keyed_coalesce(rust),
         _ => bail!("unknown live vector {id}"),
     }
 }

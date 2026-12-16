@@ -42,6 +42,12 @@ pub struct Notice {
     pub urgent: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub interrupt: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coalesce_key: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coalesced_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub preserve_prompt: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +66,10 @@ pub struct Record {
     pub native_receipt: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outcome: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub effective_urgent: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub effective_interrupt: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -185,6 +195,12 @@ pub struct State {
     pub pending_pty_submit: Option<PendingPtySubmit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_pty_submits: Vec<PendingPtySubmit>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coalesced_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_consumer: Option<ExclusiveConsumer>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -274,6 +290,32 @@ pub struct InteractiveQueueItem {
     pub first_pending_at: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rev: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coalesce_key: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coalesced_count: u64,
+}
+
+/// Host-enforced opt-in exclusive consumer lease for stateless `exec-loop`
+/// consumers (`HS-RSHELL-018`). Omitted from legacy sessions (`None`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExclusiveConsumer {
+    pub consumer_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pid: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_acked_delivery_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_acked_item_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_acked_item_rev: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_turn_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_turn_rev: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

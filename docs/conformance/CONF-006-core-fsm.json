@@ -24,6 +24,7 @@
     "SanctuaryCore.Proofs.access_rank_total_order_soundness",
     "SanctuaryCore.Proofs.goal_active_guard_soundness",
     "SanctuaryCore.Proofs.mailbox_mark_applied_and_enqueue_progress",
+    "SanctuaryCore.Proofs.mailbox_replace_queued_preserves_counters",
     "SanctuaryCore.Proofs.reminder_schedule_validation_and_arm_soundness"
   ],
   "vectors": [
@@ -218,6 +219,30 @@
       "op": "mailbox_compact_applied_batch",
       "input": { "sequence": 77, "record_count": 3, "applied_count": 5, "max_records": 32, "notification_active": true, "drop": 0 },
       "expect": { "ok": false, "code": "state_corrupt" }
+    },
+    {
+      "id": "CORE-V25",
+      "rule": "HS-FCORE-040",
+      "kind": "positive",
+      "op": "mailbox_replace_queued",
+      "input": { "sequence": 77, "record_count": 5, "applied_count": 3, "max_records": 32, "notification_active": false, "candidate": "queued" },
+      "expect": { "ok": true, "sequence": 77, "record_count": 5, "applied_count": 3, "max_records": 32, "notification_active": false }
+    },
+    {
+      "id": "CORE-V26",
+      "rule": "HS-FCORE-040",
+      "kind": "negative",
+      "op": "mailbox_replace_queued",
+      "input": { "sequence": 77, "record_count": 5, "applied_count": 3, "max_records": 32, "notification_active": false, "candidate": "unknown" },
+      "expect": { "ok": false, "code": "record_not_queued" }
+    },
+    {
+      "id": "CORE-V27",
+      "rule": "HS-FCORE-040",
+      "kind": "negative",
+      "op": "mailbox_replace_queued",
+      "input": { "sequence": 77, "record_count": 5, "applied_count": 3, "max_records": 32, "notification_active": true, "candidate": "queued" },
+      "expect": { "ok": false, "code": "queue_capacity_exceeded" }
     }
   ]
 }

@@ -6,7 +6,7 @@ use sanctuary_wire::{
 };
 use serde_json::{Value, json};
 
-pub const VECTOR_COUNT: usize = 24;
+pub const VECTOR_COUNT: usize = 27;
 
 fn n(v: &Value, k: &str) -> Result<u64> {
     v[k].as_u64()
@@ -75,6 +75,24 @@ pub fn execute(vector: &Vector) -> Result<Value> {
         ),
         "mailbox_compact_applied_batch" => {
             verdict(c::compact_applied_batch(mailbox(v)?, u(v, "drop")?), |s| {
+                json!({
+                    "ok": true,
+                    "sequence": s.sequence,
+                    "record_count": s.record_count,
+                    "applied_count": s.applied_count,
+                    "max_records": s.max_records,
+                    "notification_active": s.notification_active,
+                })
+            })
+        }
+        "mailbox_replace_queued" => {
+            let candidate = match v["candidate"].as_str() {
+                Some("queued") => c::CandidateState::Queued,
+                Some("unknown") => c::CandidateState::Unknown,
+                Some("applied") => c::CandidateState::Applied,
+                _ => bail!("invalid candidate state"),
+            };
+            verdict(c::replace_queued_record(mailbox(v)?, candidate), |s| {
                 json!({
                     "ok": true,
                     "sequence": s.sequence,

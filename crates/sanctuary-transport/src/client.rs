@@ -157,6 +157,32 @@ pub(crate) async fn raw_request(
     read_response(&mut reader, Some(timeout)).await
 }
 
+pub(crate) async fn connect_same_uid(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+) -> Result<BoxIo, TransportError> {
+    let timeout = effective_io_timeout(timeout);
+    match endpoint {
+        ControlEndpoint::Unix(path) => {
+            Ok(Box::new(ipc::connect_unix_same_uid(path, timeout).await?))
+        }
+        ControlEndpoint::Tls { .. } => Err(coded("peer_refused")),
+    }
+}
+
+pub(crate) async fn request_same_uid(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    req: &Request,
+) -> Result<Response, TransportError> {
+    let timeout = effective_io_timeout(timeout);
+    let mut io = connect_same_uid(endpoint, timeout).await?;
+    let line = sanctuary_wire::to_go_json(req)?;
+    write_line(&mut io, line.as_bytes(), timeout).await?;
+    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, io);
+    read_response(&mut reader, Some(timeout)).await
+}
+
 pub(crate) async fn request(
     endpoint: &ControlEndpoint,
     timeout: Duration,
@@ -197,6 +223,7 @@ pub(crate) async fn wait(
             }
             let ack = WaitAck {
                 delivery_id: delivery.delivery_id.clone(),
+                ..WaitAck::default()
             };
             let frame = ipc::encode(&ack)?;
             match tokio::time::timeout(timeout, async {
@@ -231,9 +258,32 @@ pub(crate) struct DrainOfferInner {
 }
 
 impl DrainOfferInner {
-    pub(crate) async fn ack(mut self) -> Result<State, TransportError> {
-        let ack = WaitAck {
-            delivery_id: self.delivery.delivery_id.clone(),
+    pub(crate) async fn ack(self) -> Result<State, TransportError> {
+        self.ack_with(None).await
+    }
+
+    pub(crate) async fn ack_exact(
+        self,
+        item_id: &str,
+        item_rev: u64,
+    ) -> Result<State, TransportError> {
+        self.ack_with(Some((item_id, item_rev))).await
+    }
+
+    async fn ack_with(
+        mut self,
+        exact: Option<(&str, u64)>,
+    ) -> Result<State, TransportError> {
+        let ack = match exact {
+            Some((item_id, item_rev)) => WaitAck {
+                delivery_id: self.delivery.delivery_id.clone(),
+                item_id: item_id.to_owned(),
+                item_rev,
+            },
+            None => WaitAck {
+                delivery_id: self.delivery.delivery_id.clone(),
+                ..WaitAck::default()
+            },
         };
         let frame = ipc::encode(&ack)?;
         match tokio::time::timeout(self.timeout, async {
@@ -250,6 +300,53 @@ impl DrainOfferInner {
             return Err(TransportError::coded(fin.code.clone(), fin.code));
         }
         Ok(fin.state)
+    }
+}
+
+/// Blocking single-item two-phase `wait` over strict same-UID local UDS for
+/// `exec-loop` consumers (`HS-RSHELL-018`, `HS-RSHELL-019`).
+pub(crate) async fn wait_begin_exclusive(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    execution: &str,
+    epoch: u64,
+    consumer_id: &str,
+    expected_session_id: &str,
+    wait_timeout: Duration,
+) -> Result<Result<DrainOfferInner, State>, TransportError> {
+    let timeout = effective_io_timeout(timeout);
+    let mut io = connect_same_uid(endpoint, timeout).await?;
+    let (wait_ms, clamped) = normalize_wait_timeout(wait_timeout);
+    let req = Request {
+        op: "wait".to_owned(),
+        execution: execution.to_owned(),
+        epoch,
+        consumer_id: consumer_id.to_owned(),
+        expected_session_id: expected_session_id.to_owned(),
+        wait_timeout_ms: wait_ms,
+        wait_max_items: Some(1),
+        ..Request::default()
+    };
+    write_line(&mut io, sanctuary_wire::to_go_json(&req)?.as_bytes(), timeout).await?;
+    let (r, writer) = tokio::io::split(io);
+    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
+    let overall = clamped.map(|c| c.saturating_add(timeout));
+    let first = read_response(&mut reader, overall).await?;
+    match (first.code.as_str(), first.wait_delivery) {
+        ("ok", Some(mut delivery)) => {
+            if delivery.combined.is_empty() && !delivery.items.is_empty() {
+                delivery.combined = crate::host::coalesce_items(&delivery.items);
+            }
+            Ok(Ok(DrainOfferInner {
+                delivery,
+                state: first.state,
+                reader,
+                writer,
+                timeout,
+            }))
+        }
+        ("timeout", _) => Ok(Err(first.state)),
+        (code, _) => Err(TransportError::coded(code, code)),
     }
 }
 
@@ -453,6 +550,7 @@ impl WaitStreamInner {
         if need_write {
             let ack = WaitAck {
                 delivery_id: delivery_id.to_owned(),
+                ..WaitAck::default()
             };
             let frame = ipc::encode(&ack)?;
             self.ack_phase = AckPhase::Writing;

@@ -7,6 +7,37 @@ pub enum NoticeError {
     InvalidNotice,
     #[error("invalid_model_selection")]
     InvalidSelection,
+    #[error("invalid_coalesce_key")]
+    InvalidCoalesceKey,
+}
+
+/// Validated coalesce key (`1..=128` ASCII `[A-Za-z0-9._:-]+`, `HS-RSHELL-016`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CoalesceKey(String);
+
+impl CoalesceKey {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        Self::try_from(value.to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CoalesceKey {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !(1..=128).contains(&value.len())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        {
+            return Err("invalid_coalesce_key");
+        }
+        Ok(Self(value))
+    }
 }
 
 pub fn is_scalar(value: &str) -> bool {
@@ -25,6 +56,19 @@ pub fn validate_notice(notice: &Notice) -> Result<(), NoticeError> {
         || notice.reference.contains('\0')
         || notice.prompt.contains('\0')
     {
+        return Err(NoticeError::InvalidNotice);
+    }
+    if !notice.coalesce_key.is_empty() && CoalesceKey::parse(&notice.coalesce_key).is_err() {
+        return Err(NoticeError::InvalidCoalesceKey);
+    }
+    Ok(())
+}
+
+/// Validates a persisted notice (allows `coalesced_count >= 0` when keyed,
+/// rejects `coalesced_count != 0` when unkeyed).
+pub fn validate_stored_notice(notice: &Notice) -> Result<(), NoticeError> {
+    validate_notice(notice)?;
+    if notice.coalesce_key.is_empty() && notice.coalesced_count != 0 {
         return Err(NoticeError::InvalidNotice);
     }
     Ok(())
@@ -95,6 +139,13 @@ pub fn digest_notice_mode(notice_mode: &str, notice: &Notice, selection: &Select
     }
     if notice.interrupt {
         json.push_str(",\"interrupt\":true");
+    }
+    if !notice.coalesce_key.is_empty() {
+        json.push_str(",\"coalesce_key\":");
+        quoted(&mut json, &notice.coalesce_key);
+    }
+    if notice.preserve_prompt {
+        json.push_str(",\"preserve_prompt\":true");
     }
     json.push_str("},\"Selection\":{\"vendor\":");
     quoted(&mut json, &selection.vendor);

@@ -422,8 +422,17 @@ def mark (s : State) : Verdict State :=
   if ¬ ValidMailbox s ∨ s.applied = s.records then .error .InvalidCompaction
   else .ok { s with applied := s.applied + 1 }
 
+def replaceQueued (s : State) (c : mailbox.CandidateState) : Verdict State :=
+  if ¬ ValidMailbox s then .error .InvalidCompaction
+  else if s.notifying = true then .error .QueueCapacityExceeded
+  else match c with
+    | .Queued =>
+      if s.applied = s.records then .error .InvalidCompaction
+      else .ok s
+    | .Unknown | .Applied => .error .RecordNotQueued
+
 inductive Op where
-  | push | applyRecord | compact (k : Nat)
+  | push | applyRecord | compact (k : Nat) | replaceQueued (c : mailbox.CandidateState)
 
 def step (s : State) : Op → Verdict State
   | .push => match enqueue s with
@@ -431,6 +440,7 @@ def step (s : State) : Op → Verdict State
     | .error e => .error e
   | .applyRecord => mark s
   | .compact k => compactBatch s k
+  | .replaceQueued c => replaceQueued s c
 
 def stepTrace : State → List Op → State
   | s, [] => s
@@ -463,6 +473,11 @@ theorem trace (s : State) (ops : List Op) (h : ValidMailbox s) :
     | compact =>
       simp [step, compactBatch, h]
       split_ifs <;> simp [retain, ValidMailbox, trim] <;> unfold ValidMailbox at h <;> omega
+    | replaceQueued cand =>
+      have hret : retain s (step s (.replaceQueued cand)) = s := by
+        cases cand <;> unfold step replaceQueued <;> split_ifs <;> rfl
+      rw [hret]
+      exact h
 
 end MailboxSpec
 

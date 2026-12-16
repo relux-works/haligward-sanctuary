@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 const CONF_006: &str = include_str!("../../../docs/conformance/CONF-006-core-fsm.json");
 const CHECK_AXIOMS: &str = include_str!("../../../lean/SanctuaryCore/CheckAxioms.lean");
 const PROOFS: &str = include_str!("../../../lean/SanctuaryCore/Proofs.lean");
-const VECTOR_COUNT: usize = 24;
+const VECTOR_COUNT: usize = 27;
 
 fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, String> {
     input.get(key).ok_or_else(|| format!("missing input field `{key}`"))
@@ -200,6 +200,25 @@ pub fn observe(op: &str, input: &Value) -> Result<Value, String> {
             }),
             Err(e) => refusal(e),
         }),
+        "mailbox_replace_queued" => {
+            let candidate = match str_of(input, "candidate")? {
+                "queued" => CandidateState::Queued,
+                "unknown" => CandidateState::Unknown,
+                "applied" => CandidateState::Applied,
+                other => return Err(format!("unknown candidate `{other}`")),
+            };
+            Ok(match replace_queued_record(mailbox_state(input)?, candidate) {
+                Ok(s) => json!({
+                    "ok": true,
+                    "sequence": s.sequence,
+                    "record_count": s.record_count,
+                    "applied_count": s.applied_count,
+                    "max_records": s.max_records,
+                    "notification_active": s.notification_active,
+                }),
+                Err(e) => refusal(e),
+            })
+        }
         "admit_delivery" => Ok(match admit_delivery(guard_state(input)?) {
             Ok(()) => json!({ "ok": true }),
             Err(e) => refusal(e),
@@ -469,7 +488,7 @@ fn conf_006_lean_theorems_are_gated() -> Result<(), String> {
         .filter_map(|part| part.split(|c: char| c.is_whitespace() || c == ']').next())
         .filter(|name| name.starts_with("SanctuaryCore.Proofs."))
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     assert_eq!(names, gated);
     for full in names {
         let short = full

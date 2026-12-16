@@ -4,6 +4,7 @@
 
 mod client;
 mod detach;
+mod exec_loop;
 mod host;
 mod ingress;
 mod ipc;
@@ -20,6 +21,11 @@ mod util;
 mod vt;
 
 pub use detach::mark_inherited_fds_cloexec;
+pub use exec_loop::{
+    DeadLetterEscalation, DeadLetterFlushSummary, DeadLetterRecord, EXEC_LOOP_ENV_ALLOWLIST,
+    ExecChildItem, ExecLoopConfig, ExecLoopStats, InflightNotice, SettledDelivery,
+    flush_dead_letters, resolve_exec_loop_socket, run_exec_loop, validate_pass_env_name,
+};
 pub use host::{
     DEFAULT_ATTACH_INPUT_COOLDOWN, DEFAULT_BURST_COALESCE_IDLE, DEFAULT_BURST_COALESCE_MAX,
 };
