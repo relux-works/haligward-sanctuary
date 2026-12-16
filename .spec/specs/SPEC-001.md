@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=4 rev_id=rev_oijopxomk5jlckxpeynyzwqyqq -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=5 rev_id=rev_xjk34u2rkqowzgeguhr5akezoq -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_oijopxomk5jlckxpeynyzwqyqq`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_xjk34u2rkqowzgeguhr5akezoq`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [SPEC-008](./SPEC-008.md)
 
@@ -16,7 +16,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 ## 2. Terminology & Numbered Rule Inventory
 - `HS-CORE-001` (`decided`): **Two-Process Boundary (NI-1):** The child process MUST be owned by a dedicated runner process exposing a private Unix socket (`runner.sock`); the runner MUST maintain a bounded `69,633`-byte unread output ring and kernel child birth identity (`child_birth`).
 - `HS-CORE-002` (`decided`): **Survivor Continuity (NI-2):** Reopening or restarting the session host against a live runner MUST increment `state.epoch` (`epoch + 1`), re-claim the runner without terminating the child process, and reject stale-epoch requests with `stale_session`.
-- `HS-CORE-003` (`decided`): **Bounded Arbitrary UTF-8 Payloads (NI-3):** Notice `prompt` and `reference` fields MUST accept arbitrary valid UTF-8 up to `32,768` bytes without shell escaping or control-character corruption.
+- `HS-CORE-003` (`decided`): **Bounded Arbitrary UTF-8 Payloads (NI-3):** Notice `prompt` and `reference` fields MUST accept arbitrary valid UTF-8 up to `32,768` bytes without shell escaping or control-character corruption. CLI `--prompt-stdin` ingress MUST read at most `32,769` bytes before decode, reject oversize (`payload_too_large`), NUL (`invalid_notice`), and invalid UTF-8 (`invalid_utf8_prompt`), strip at most one trailing `\r\n` or `\n`, reject empty/whitespace-only payloads (`empty_prompt`), and set omitted-by-default `preserve_prompt = true` so interactive and headless queues preserve identical normalized bytes while keeping legacy unkeyed trimming backward-compatible (see `SPEC-008` `HS-IPC-009` and `SPEC-011` `HS-RSHELL-016`..`HS-RSHELL-019`).
 - `HS-CORE-004` (`decided`): **Crash-Durable Persistence (`store.go`):** Every state mutation MUST write `state.pending` (`O_CREATE|O_EXCL|O_NOFOLLOW`, `0600`) + `fsync`, write `state.json` (<= `65,536` B `localipc.MaxFrame`) + `fsync`, rename atomically, `fsync` directory, and unlink `state.pending`. A surviving `state.pending` on reopen MUST fail closed with `state_update_unknown`.
 - `HS-CORE-005` (`decided`): **Private State Directory & Flock:** The session state directory MUST have mode `0700` (`state_directory_not_private`), and an exclusive `flock` on regular `0600` `O_NOFOLLOW` lockfile MUST prevent concurrent host instances (`host_already_active`).
 - `HS-CORE-006` (`decided`): **In-Flight Delivery Marker & Fence:** Before writing a notice to the runner, the host MUST persist `record.State = "unknown"` while releasing the state mutex across I/O. Unacknowledged writes MUST transition `state.Fence` to `"unknown"` (`reconciliation_required`) and MUST NEVER silently replay.

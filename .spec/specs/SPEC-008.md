@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-008 type=spec state=accepted rev_no=2 rev_id=rev_xmu2hicwoger34lnidgxh3ycrq -->
+<!-- axiloom-spec-sync: key=SPEC-008 type=spec state=accepted rev_no=3 rev_id=rev_mwm5a7cucbph7mlhwohrn34r2y -->
 
-> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_xmu2hicwoger34lnidgxh3ycrq`)
+> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_mwm5a7cucbph7mlhwohrn34r2y`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md), [SPEC-001](./SPEC-001.md)
 > **Supports:** [CONF-004](./CONF-004.md)
 
@@ -22,6 +22,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-IPC-006` (`decided`): **`MaxRecords` Applied-Record Compaction:** `MaxRecords = 32` bounds `len(state.Records)` and keeps `state.json <= 64 KiB`. On `Enqueue`, when `len(records) >= MaxRecords` and `state.Notification == nil`, Sanctuary MUST compact ONLY leading records whose `State == "applied"` (`needDrop = len(records) - MaxRecords + 1`). If `len(records) >= MaxRecords` remains (all slots occupied by `queued`/`unknown` records, or `Notification != nil`), `Enqueue` MUST fail closed with `queue_capacity_exceeded`.
 - `HS-IPC-007` (`decided`): **Monotonic Contiguous Sequence Invariant:** Compaction MUST NOT reset or decrement `Record.Sequence` or `State.Sequence` (the runner rejects repeated sequence numbers). Remaining records MUST retain contiguous monotonically increasing sequences (`records[0].Sequence >= 1` and `records[i].Sequence == records[i-1].Sequence + 1` with `State.Sequence == records[len-1].Sequence`), verified strictly by `store.read()`.
 - `HS-IPC-008` (`decided`): **ID-Keyed In-Flight Settlement:** After releasing `h.mu` across runner I/O during `deliver()`, the host MUST re-locate the in-flight record by `record.Notice.ID` rather than a cached slice index so concurrent compaction or urgent insertion can never corrupt an adjacent record.
+- `HS-IPC-009` (`decided`): **Sequence-Preserving In-Place Queued Replacement:** Replacing a strictly `Queued` headless record (for reminder replacement or keyed `coalesce_key` coalescing) MUST invoke `sanctuary_core::replace_queued_record` with explicit `CandidateState::Queued` and `notification_active == false`, MUST preserve BOTH `Record.Sequence` and `State.Sequence` (preserving `HS-IPC-007` contiguous sequence integrity), MUST NEVER replace `Unknown` or `Applied` records, MUST keep `record.notice` and `record.digest` equal to the canonical digest of the replacing original request while maintaining OR-merged `Record.effective_urgent`/`Record.effective_interrupt` separately for delivery and SIGINT preemption, and MUST preflight the final encoded adapter envelope on append, replacement, selection switches, and BEFORE committing `Record.State = Unknown`.
 
 ## 3. State Machine, Verdict Semantics & Data Model
 - **Peer Verification Verdict:** `Admit` (same-UID OR verified group member + `st.Uid == peerUID`); `Refuse` (`peer_refused`, `host_peer_refused`, `invalid_peer_identity`, `socket_directory_not_private`, `socket_group_required`).
@@ -41,4 +42,5 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 |---|---|---|
 | `HS-IPC-001..005` | `internal/localipc/{acl,transport,identity_darwin,identity_linux}_test.go` | `CONF-004` |
 | `HS-IPC-006..008` | `internal/sessionhost/host_test.go` (`TestQueueFenceAndCapacity`, `TestAppliedRecordsCompactBeyondMaxRecords`) | `CONF-004` |
+| `HS-IPC-009` | `crates/sanctuary-transport/tests/compaction.rs`, `crates/sanctuary-transport/tests/coalesce_exec_loop.rs` | `CONF-004` |
 - Gate: `go vet ./... && go test -race -count=1 ./internal/localipc/... ./internal/sessionhost/...`.

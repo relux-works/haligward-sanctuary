@@ -1,15 +1,15 @@
-<!-- axiloom-spec-sync: key=PROOF-001 type=proof state=accepted rev_no=4 rev_id=rev_vg4jyihd7ixuicqghoti5dadua -->
+<!-- axiloom-spec-sync: key=PROOF-001 type=proof state=accepted rev_no=5 rev_id=rev_ekvu2f5kji74mqerjw6df3l4t4 -->
 
-> **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_vg4jyihd7ixuicqghoti5dadua`)
+> **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_ekvu2f5kji74mqerjw6df3l4t4`)
 > **Grounded On:** [FSPEC-001](./FSPEC-001.md)
 
 # PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)
 
 ## 1. Scope & Grounding
 
-`PROOF-001` binds the Charon + Aeneas extraction of `crates/sanctuary-core` (`lean/SanctuaryCore/SanctuaryCore.lean`) to 20 machine-checked Lean 4.36.0 theorems exported in `lean/SanctuaryCore/Proofs.lean`, backed by modular `lean/SanctuaryCore/SpecModel.lean` + `lean/SanctuaryCore/Refinement.lean` (`<= 1,500 LOC` per authored module) for multi-obligation state machines (`Guard`, `Interactive`, `Mailbox`, `GoalChain`) and direct Aeneas proofs for single-obligation guards/hooks/reminders, gated by `lean/SanctuaryCore/CheckAxioms.lean` and `lean/proof-manifest.json` (`schema_version: 2`, producing `schema_version: 3` attestations).
+`PROOF-001` binds the Charon + Aeneas extraction of `crates/sanctuary-core` (`lean/SanctuaryCore/SanctuaryCore.lean`) to 21 machine-checked Lean 4.36.0 theorems exported in `lean/SanctuaryCore/Proofs.lean`, backed by modular `lean/SanctuaryCore/SpecModel.lean` + `lean/SanctuaryCore/Refinement.lean` (`<= 1,500 LOC` per authored module) for multi-obligation state machines (`Guard`, `Interactive`, `Mailbox`, `GoalChain`) and direct Aeneas proofs for single-obligation guards/hooks/reminders, gated by `lean/SanctuaryCore/CheckAxioms.lean` and `lean/proof-manifest.json` (`schema_version: 2`, producing `schema_version: 3` attestations).
 
-## 2. Verified Theorem Inventory (20 Theorems, 0 `sorry`, Standard Axioms Only)
+## 2. Verified Theorem Inventory (21 Theorems, 0 `sorry`, Standard Axioms Only)
 
 1. `SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic` (`HS-FCORE-001`)
 2. `SanctuaryCore.Proofs.mailbox_compaction_zero_loss` (`HS-FCORE-002`)
@@ -31,12 +31,13 @@
 18. `SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety` (`HS-FCORE-037`)
 19. `SanctuaryCore.Proofs.queue_health_exact_thresholds_and_starvation_orthogonality` (`HS-FCORE-038`)
 20. `SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility` (`HS-FCORE-039`)
+21. `SanctuaryCore.Proofs.mailbox_replace_queued_preserves_counters` (`HS-FCORE-040`)
 
 ## 3. Anti-Vacuity, Axiom Allowlist & Shell-Seam Coverage
 
 - **Axiom Allowlist:** Strictly `{propext, Classical.choice, Quot.sound}` enforced by `#eval` kernel axiom inspection in `lean/SanctuaryCore/CheckAxioms.lean` and `rust-test 0.2.4` Step C MetaM probe. Zero `sorry`, `admit`, `bv_decide`, `native_decide`, `noncomputable`, `axiom`, `opaque`, `unsafe`, `extern`, or `implemented_by` anywhere in `lean/SanctuaryCore/*.lean`, and zero `lake build` warnings.
 - **Anti-Vacuity & SpecModel Transport:** Every exported theorem in `SanctuaryCore.Proofs` names its exact extracted `sanctuary_core.*` call in its elaborated type, proves full-domain `Ok`/`Err` partitions + overlapping-fault witnesses + inductive `Reachable` preservation (`ValidGuard`, `ValidMailbox`, `ValidGoalChain`, `stepStarvationTrace`) + differential refinement (`compact_applied_batch s 1 = compact_one_applied s`), and removes all tautological free-variable arithmetic clauses.
-- **Shell-Seam Binding Audit:** `37` `direct_call` entries cover 100% of prod-called `sanctuary-core` functions across `["sanctuary-cli", "sanctuary-store", "sanctuary-transport", "sanctuary-wire"]` (`0` unproven callers, `0` unaudited dependent crates, `0` seam waivers); `2` `model_only` entries (`compact_one_applied`, `apply_guard_command`) bind to executable shell equivalence tests in `crates/sanctuary-transport/tests/delivery_liveness.rs`.
+- **Shell-Seam Binding Audit:** `38` `direct_call` entries cover 100% of prod-called `sanctuary-core` functions across `["sanctuary-cli", "sanctuary-store", "sanctuary-transport", "sanctuary-wire"]` (`0` unproven callers, `0` unaudited dependent crates, `0` seam waivers); `2` `model_only` entries (`compact_one_applied`, `apply_guard_command`) bind to executable shell equivalence tests in `crates/sanctuary-transport/tests/delivery_liveness.rs`.
 
 ## 4. Reproducible Verification Gate
 

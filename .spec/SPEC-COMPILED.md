@@ -1,7 +1,7 @@
 # Haligward Sanctuary — Unified Compiled Specification
 
 - **Project ID:** `proj_pg3qxlk52nvedglyx4mlqix3di`
-- **Board Sequence (`board_seq`):** `863`
+- **Board Sequence (`board_seq`):** `919`
 - **Published Nodes:** `23` (`23` support edges)
 
 ## Table of Contents
@@ -58,7 +58,7 @@ Haligward Sanctuary (`github.com/relux-works/haligward-sanctuary`) is an indepen
 
 ### SPEC-001: Independent Host-Runner Core, Crash-Durable State Journal & Debug-Attach Contract
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_oijopxomk5jlckxpeynyzwqyqq`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r5` (`rev_xjk34u2rkqowzgeguhr5akezoq`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `SPEC-008`
 
@@ -74,7 +74,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 ## 2. Terminology & Numbered Rule Inventory
 - `HS-CORE-001` (`decided`): **Two-Process Boundary (NI-1):** The child process MUST be owned by a dedicated runner process exposing a private Unix socket (`runner.sock`); the runner MUST maintain a bounded `69,633`-byte unread output ring and kernel child birth identity (`child_birth`).
 - `HS-CORE-002` (`decided`): **Survivor Continuity (NI-2):** Reopening or restarting the session host against a live runner MUST increment `state.epoch` (`epoch + 1`), re-claim the runner without terminating the child process, and reject stale-epoch requests with `stale_session`.
-- `HS-CORE-003` (`decided`): **Bounded Arbitrary UTF-8 Payloads (NI-3):** Notice `prompt` and `reference` fields MUST accept arbitrary valid UTF-8 up to `32,768` bytes without shell escaping or control-character corruption.
+- `HS-CORE-003` (`decided`): **Bounded Arbitrary UTF-8 Payloads (NI-3):** Notice `prompt` and `reference` fields MUST accept arbitrary valid UTF-8 up to `32,768` bytes without shell escaping or control-character corruption. CLI `--prompt-stdin` ingress MUST read at most `32,769` bytes before decode, reject oversize (`payload_too_large`), NUL (`invalid_notice`), and invalid UTF-8 (`invalid_utf8_prompt`), strip at most one trailing `\r\n` or `\n`, reject empty/whitespace-only payloads (`empty_prompt`), and set omitted-by-default `preserve_prompt = true` so interactive and headless queues preserve identical normalized bytes while keeping legacy unkeyed trimming backward-compatible (see `SPEC-008` `HS-IPC-009` and `SPEC-011` `HS-RSHELL-016`..`HS-RSHELL-019`).
 - `HS-CORE-004` (`decided`): **Crash-Durable Persistence (`store.go`):** Every state mutation MUST write `state.pending` (`O_CREATE|O_EXCL|O_NOFOLLOW`, `0600`) + `fsync`, write `state.json` (<= `65,536` B `localipc.MaxFrame`) + `fsync`, rename atomically, `fsync` directory, and unlink `state.pending`. A surviving `state.pending` on reopen MUST fail closed with `state_update_unknown`.
 - `HS-CORE-005` (`decided`): **Private State Directory & Flock:** The session state directory MUST have mode `0700` (`state_directory_not_private`), and an exclusive `flock` on regular `0600` `O_NOFOLLOW` lockfile MUST prevent concurrent host instances (`host_already_active`).
 - `HS-CORE-006` (`decided`): **In-Flight Delivery Marker & Fence:** Before writing a notice to the runner, the host MUST persist `record.State = "unknown"` while releasing the state mutex across I/O. Unacknowledged writes MUST transition `state.Fence` to `"unknown"` (`reconciliation_required`) and MUST NEVER silently replay.
@@ -377,7 +377,7 @@ Keywords MUST, MUST NOT, REQUIRED, SHALL, SHOULD, MAY follow RFC 2119 / RFC 8174
 
 ### SPEC-008: Cross-UID 0660 Group Socket ACL, Kernel LOCAL_PEERCRED Verification & MaxRecords Applied-Record Compaction
 
-- **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_xmu2hicwoger34lnidgxh3ycrq`)
+- **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_mwm5a7cucbph7mlhwohrn34r2y`)
 - **Grounded On:** `AXIOM-001`, `SPEC-001`
 - **Supports:** `CONF-004`
 
@@ -399,6 +399,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-IPC-006` (`decided`): **`MaxRecords` Applied-Record Compaction:** `MaxRecords = 32` bounds `len(state.Records)` and keeps `state.json <= 64 KiB`. On `Enqueue`, when `len(records) >= MaxRecords` and `state.Notification == nil`, Sanctuary MUST compact ONLY leading records whose `State == "applied"` (`needDrop = len(records) - MaxRecords + 1`). If `len(records) >= MaxRecords` remains (all slots occupied by `queued`/`unknown` records, or `Notification != nil`), `Enqueue` MUST fail closed with `queue_capacity_exceeded`.
 - `HS-IPC-007` (`decided`): **Monotonic Contiguous Sequence Invariant:** Compaction MUST NOT reset or decrement `Record.Sequence` or `State.Sequence` (the runner rejects repeated sequence numbers). Remaining records MUST retain contiguous monotonically increasing sequences (`records[0].Sequence >= 1` and `records[i].Sequence == records[i-1].Sequence + 1` with `State.Sequence == records[len-1].Sequence`), verified strictly by `store.read()`.
 - `HS-IPC-008` (`decided`): **ID-Keyed In-Flight Settlement:** After releasing `h.mu` across runner I/O during `deliver()`, the host MUST re-locate the in-flight record by `record.Notice.ID` rather than a cached slice index so concurrent compaction or urgent insertion can never corrupt an adjacent record.
+- `HS-IPC-009` (`decided`): **Sequence-Preserving In-Place Queued Replacement:** Replacing a strictly `Queued` headless record (for reminder replacement or keyed `coalesce_key` coalescing) MUST invoke `sanctuary_core::replace_queued_record` with explicit `CandidateState::Queued` and `notification_active == false`, MUST preserve BOTH `Record.Sequence` and `State.Sequence` (preserving `HS-IPC-007` contiguous sequence integrity), MUST NEVER replace `Unknown` or `Applied` records, MUST keep `record.notice` and `record.digest` equal to the canonical digest of the replacing original request while maintaining OR-merged `Record.effective_urgent`/`Record.effective_interrupt` separately for delivery and SIGINT preemption, and MUST preflight the final encoded adapter envelope on append, replacement, selection switches, and BEFORE committing `Record.State = Unknown`.
 
 ## 3. State Machine, Verdict Semantics & Data Model
 - **Peer Verification Verdict:** `Admit` (same-UID OR verified group member + `st.Uid == peerUID`); `Refuse` (`peer_refused`, `host_peer_refused`, `invalid_peer_identity`, `socket_directory_not_private`, `socket_group_required`).
@@ -418,6 +419,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 |---|---|---|
 | `HS-IPC-001..005` | `internal/localipc/{acl,transport,identity_darwin,identity_linux}_test.go` | `CONF-004` |
 | `HS-IPC-006..008` | `internal/sessionhost/host_test.go` (`TestQueueFenceAndCapacity`, `TestAppliedRecordsCompactBeyondMaxRecords`) | `CONF-004` |
+| `HS-IPC-009` | `crates/sanctuary-transport/tests/compaction.rs`, `crates/sanctuary-transport/tests/coalesce_exec_loop.rs` | `CONF-004` |
 - Gate: `go vet ./... && go test -race -count=1 ./internal/localipc/... ./internal/sessionhost/...`.
 
 ---
@@ -481,7 +483,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 
 ### SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 `#![no_std]` + Lean 4.36.0 Formal Proofs)
 
-- **Key:** `SPEC-010` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_7bo2wu6dzdf7pglsfiawlvlkhi`)
+- **Key:** `SPEC-010` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_rya7embbzcpvebrosgsd62d74i`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-006`
 
@@ -520,19 +522,19 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-VCORE-009` (`decided`): **`WakeHook` Firing, Deduplication & One-Shot Delivery Safety:** `evaluate_wake_hook` MUST return `WakeDecision::Skip` when `frozen == true`, `wake_hooks_enabled == false`, the event bitmask does not match, or `last_trigger_key == trigger_key`. Otherwise it MUST return `WakeDecision::Fire`. Hook settlement (`settle_wake_hook`) MUST record `last_trigger_key` and increment `fired_count` ONLY on `DeliveryOutcome::Delivered`, MUST mark `once == true` hooks for removal ONLY on `Delivered` (preserving them on `Failed` for retry or observable error recording), and MUST preserve `once == false` hooks unconditionally across distinct trigger keys.
 - `HS-VCORE-010` (`decided`): **`Reminder` Due Calculation & Event-Triggered Retention:** `evaluate_reminder` MUST return `ReminderDecision::Skip` when `disabled`, `frozen == true`, or `reminders_enabled == false`. Periodic/one-shot timed reminders (`every_secs > 0` or `after_secs > 0`) MUST fire iff `now_ms >= next_fire_ms`. Event-triggered reminders (`trigger_event != None`) MUST fire on matching event. On confirmed `Delivered`: (1) if `once == true`, mark for removal; (2) if `!once && every_secs > 0`, compute `next_fire_ms = checked_add(now_ms, checked_mul(every_secs, 1000))` (failing closed with `timestamp_overflow` on overflow); (3) if `!once && trigger_event != None && every_secs == 0`, RETAIN the reminder active (`Retain`, fixing the legacy disappearing event-reminder defect). On `Failed`, ALWAYS retain regardless of `once`.
 - `HS-VCORE-011` (`decided`): **Freeze / Unfreeze Fence Round-Trip:** `freeze` MUST fail closed (`already_frozen`) if `frozen == true`, MUST save `pre_freeze_fence = fence`, set `frozen = true`, and preserve `security_stopped` and `stop_requested`. `unfreeze` MUST fail closed (`not_frozen`) if `frozen == false`, clear `frozen = false`, and restore `fence = pre_freeze_fence` without weakening `security_stopped` or `stop_requested`.
-- `HS-VCORE-012` (`decided`): **Mandatory Lean 4.36.0 Theorem Corpus & Axiom Gate:** Every build of `lean/SanctuaryCore/` MUST pass `lake build` with `0 sorry`, `0 admit`, `0 bv_decide`, `0 native_decide`, `0 noncomputable`, `0` custom `axiom`, and `CheckAxioms.lean` confirming all 20 theorems (`FSPEC-001` / `PROOF-001`) (`HS-THM-001`..`HS-THM-011`) use strictly a subset of `{propext, Classical.choice, Quot.sound}`.
+- `HS-VCORE-012` (`decided`): **Mandatory Lean 4.36.0 Theorem Corpus & Axiom Gate:** Every build of `lean/SanctuaryCore/` MUST pass `lake build` with `0 sorry`, `0 admit`, `0 bv_decide`, `0 native_decide`, `0 noncomputable`, `0` custom `axiom`, and `CheckAxioms.lean` confirming all 21 theorems (`FSPEC-001` / `PROOF-001`, including `mailbox_replace_queued_preserves_counters`) use strictly a subset of `{propext, Classical.choice, Quot.sound}`.
 
 ## 3. State Machine, Verdict Semantics & Data Model
 
 ### Core Types (`crates/sanctuary-core/src/types.rs`)
 - `Fence`: `Open | Held | Unknown`
 - `InputState`: `Idle | Busy | Draft | Approval | Unknown | SecurityStop`
-- `RecordState`: `Queued | Unknown | Applied`
+- `RecordState` / `CandidateState`: `Queued | Unknown | Applied`
 - `AccessMode`: `Locked (1) | Local (2) | Remote (3)`
 - `GoalState`: `Inactive | Active | Satisfied | Completed | Exhausted`
 - `WakeEventBit` (precomputed hex literals, zero shifts): `QUIESCENT = 0x0001`, `GOAL_STEP = 0x0002`, `GOAL_COMPLETED = 0x0004`, `GOAL_STALLED = 0x0008`, `UNSTUCK = 0x0010`, `INTERVENTION_NEEDED = 0x0020`, `DEFAULT_SUPERVISOR_MASK = 0x002C` (`0x0020 | 0x0008 | 0x0004`, excluding `QUIESCENT`).
 - `DeliveryOutcome`: `Delivered | Failed`
-- `CoreError` (closed enum): `SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`.
+- `CoreError` (closed enum): `SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`, `RecordNotQueued`.
 
 ### Three-Valued Verdict Semantics
 - **`Admit` (`Ok(next_state)`):** Guard checks pass; pure deterministic transition produces the next state value.
@@ -560,6 +562,7 @@ All `CoreError` variants map 1-to-1 to closed `REG-001` / `SPEC-011` wire refusa
 - `InvalidReminderSchedule` -> `invalid_reminder_schedule`
 - `TimestampOverflow` -> `timestamp_overflow`
 - `RunnerUnhealthy` -> `runner_unavailable`
+- `RecordNotQueued` -> `record_not_queued`
 
 ## 5. Honest Threat Model & Security Invariants
 
@@ -590,7 +593,7 @@ All `CoreError` variants map 1-to-1 to closed `REG-001` / `SPEC-011` wire refusa
 
 ### SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Delivery-Liveness Safety
 
-- **Key:** `SPEC-011` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r6` (`rev_4quxvuasgyh6vfwzhe6ut42o5u`)
+- **Key:** `SPEC-011` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r8` (`rev_ypjsmef2by7sm2chtjabsaieq4`)
 - **Grounded On:** `FSPEC-001`
 - **Supports:** `CONF-007`
 
@@ -603,7 +606,7 @@ This specification defines the thin, panic-free, `#![forbid(unsafe_code)]` Rust 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are to be interpreted as described in RFC 2119 and RFC 8174.
 
 **Scope:**
-- Workspace shell crates: `crates/sanctuary-wire` (shared closed/compat wire & `state.json` DTOs, recursive duplicate-JSON-key pre-validation, refined `ExecutionId`/`PendingSubmitPhase`, exhaustive 20-variant `RefusalCode::from(CoreError)`, Go-exact notice digest), `crates/sanctuary-store` (descriptor-anchored `PrivateDirHandle` `O_DIRECTORY|O_NOFOLLOW` `0700`/`0600` `flock` + `state.pending` persistence), `crates/sanctuary-transport` (UDS `LOCAL_PEERCRED`/`SO_PEERCRED` ACLs, closed 27-op NDJSON RPC server/client, TLS 1.3 `rustls` mutual Ed25519, zero FD-leak `--detach`, native PTY multiplexer + fail-closed `tmux` driver, revocable delivery claims, burst coalescing, starvation watchdog, async WakeHooks & Reminders), `crates/sanctuary-cli` (drop-in `haligward-sanctuary` CLI including `drain`, `tls-fingerprint`, and `wait --stream`), and `crates/sanctuary-conformance`.
+- Workspace shell crates: `crates/sanctuary-wire` (shared closed/compat wire & `state.json` DTOs, recursive duplicate-JSON-key pre-validation, refined `ExecutionId`/`PendingSubmitPhase`, exhaustive 21-variant `RefusalCode::from(CoreError)`, Go-exact notice digest), `crates/sanctuary-store` (descriptor-anchored `PrivateDirHandle` `O_DIRECTORY|O_NOFOLLOW` `0700`/`0600` `flock` + `state.pending` persistence), `crates/sanctuary-transport` (UDS `LOCAL_PEERCRED`/`SO_PEERCRED` ACLs, closed 31-op NDJSON RPC server/client, TLS 1.3 `rustls` mutual Ed25519, zero FD-leak `--detach`, native PTY multiplexer + fail-closed `tmux` driver, revocable delivery claims, burst coalescing, starvation watchdog, async WakeHooks & Reminders), `crates/sanctuary-cli` (drop-in `haligward-sanctuary` CLI including `drain`, `exec-loop`, `tls-fingerprint`, `wait --stream`, `--coalesce-key`, and `--prompt-stdin`), and `crates/sanctuary-conformance`.
 - Live safety invariant: all tests, soak runs, and staged release builds MUST execute strictly inside isolated `/tmp` homes and MUST NEVER disrupt live Sanctuary sessions or overwrite `~/.local/bin/haligward-sanctuary`.
 
 **Non-Goals & Out-of-Scope Boundaries:**
@@ -616,11 +619,11 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-RSHELL-001` (`decided`): **Workspace Safety & Zero-Panic Discipline:** All workspace crates MUST compile under Rust Edition 2024 with `[workspace.lints.rust] unsafe_code = "forbid"` and `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"`. Library crates MUST use `thiserror` v2 typed errors; `anyhow` is permitted solely in binary entrypoints. Every state mutation in the shell MUST branch strictly on `sanctuary-core` verdicts and map every `CoreError` variant exhaustively via `sanctuary_wire::RefusalCode::from`.
 - `HS-RSHELL-002` (`decided`): **Exact Go `state.json` & Notice Digest Parity:** `sanctuary-wire` MUST deserialize and emit `state.json` schemas compatible with legacy persisted snapshots (`version` 1..4, `security-stop`, RFC 3339 timestamps including Go zero time) and compute SHA-256 `digest_notice_mode` over exact Go HTML-escaped JSON.
 - `HS-RSHELL-003` (`decided`): **Atomic Durable `state.json` Persistence (`sanctuary-store`):** Session state directories MUST strip trailing slashes and open a descriptor-anchored `PrivateDirHandle` (`O_DIRECTORY|O_NOFOLLOW`, exact `0700`, `uid == euid`) with exclusive `flock(LOCK_EX|LOCK_NB)` on regular `0600` `nlink == 1` `host.lock`. Writes MUST follow `state.pending` -> exclusive `openat` temp `0600` + `sync_all` -> atomic `renameat` -> dirfd `sync_all` -> `unlinkat(state.pending)`, compacting terminal `Applied` records via `sanctuary_core::compact_applied_batch` when needed and failing closed at `65,536` B with `state_capacity_exceeded`.
-- `HS-RSHELL-004` (`decided`): **Closed 27-Op UDS & TLS 1.3 Wire Contract (`sanctuary-transport`):** `host.sock` MUST enforce `MAX_FRAME_BYTES = 65,536` B NDJSON, recursive duplicate-JSON-key rejection (`invalid_frame`), `#[serde(deny_unknown_fields)]` inbound decoding, additive-tolerant client decoding, `32`-slot RPC concurrency releasing slots on streaming `wait`/`drain`/`attach`, `16`-slot `wait` cap with two-phase `WaitDelivery`/`WaitAck`, exact 27 `ControlOp` dispatch (`status`..`unfreeze` + `drain`, returning `stale_session` on non-zero stale epoch), default `0700`/`0600` vs opt-in `0770`/`0660` PeerCred ACLs via `AuthenticatedIo`, and TLS 1.3 (`rustls`) mutual Ed25519 authentication for `access_mode == "remote"` with `PinnedServerKeys` and `0600` secret key checks.
+- `HS-RSHELL-004` (`decided`): **Closed 31-Op UDS & TLS 1.3 Wire Contract (`sanctuary-transport`):** `host.sock` MUST enforce `MAX_FRAME_BYTES = 65,536` B NDJSON, recursive duplicate-JSON-key rejection (`invalid_frame`), `#[serde(deny_unknown_fields)]` inbound decoding, additive-tolerant client decoding, `32`-slot RPC concurrency releasing slots on streaming `wait`/`drain`/`attach`, `16`-slot `wait` cap with two-phase `WaitDelivery`/`WaitAck`, exact 31 `ControlOp` dispatch (`status`..`unfreeze`, `drain`, `consumer.{acquire,reconcile,complete,release}`, returning `stale_session` on non-zero stale epoch), default `0700`/`0600` vs opt-in `0770`/`0660` PeerCred ACLs via `AuthenticatedIo`, and TLS 1.3 (`rustls`) mutual Ed25519 authentication for `access_mode == "remote"` with `PinnedServerKeys` and `0600` secret key checks.
 - `HS-RSHELL-005` (`decided`): **Zero FD-Leak & Nested-Safe `--detach` Daemonization:** `haligward-sanctuary start --detach` MUST mark inherited FDs `>= 3` `FD_CLOEXEC`, redirect stdin/stdout/stderr, call `setsid()`, scrub `HALIGWARD_SANCTUARY_DETACHED`/`ARCHON_SANCTUARY_DETACHED`/`CURATOR_SANCTUARY_DETACHED` last (after applying caller `extra_env`), preserve `ARCHON_`/`CURATOR_` ingress denylists, and verify both child liveness and live `status` RPC before returning exit `0`.
 - `HS-RSHELL-006` (`decided`): **Safe Stale Socket Reclaim & Survivor Continuity:** Exclusive `host.lock` MUST precede unlinking stale sockets; `--fresh` MUST NOT unlink an actively `flock`-held `host.lock`; dead-runner reclaim MUST preserve `GoalChain`, `WakeHooks`, `Reminders`, and monotonic `sequence`.
 - `HS-RSHELL-007` (`decided`): **Elimination of Legacy Control-Plane Scars:** Headless delivery MUST compact applied writes/records with strictly monotonic `u64` sequences; read-only `status`/`goal.status` MUST remain nonblocking; WakeHook retries MUST run asynchronously with bounded backoff and remove `once` hooks solely after confirmed delivery; `stop` MUST terminate native PTY children and exit cleanly; `goal.advance` MUST route next step notices and fire `goal_step`/`goal_completed`.
-- `HS-RSHELL-008` (`decided`): **Drop-In CLI & Compat Environment Surface (`sanctuary-cli`):** `haligward-sanctuary` MUST expose the complete CLI command tree (`start`, `serve`, `up`, `list`, `doctor`, `guide`, `status`, `inspect`, `features`, `wait`, `drain`, `enqueue`, `send`, `observe`, `stop`, `request`, `rules`, `goal`, `hooks`, `reminders`, `model`, `freeze`, `unfreeze`, `switch-mode`, `attach`, `tls-fingerprint`, `__nop-runner`) with `HALIGWARD_*` > `ARCHON_*` > `CURATOR_*` precedence and `runtime-provider/v1` delegation.
+- `HS-RSHELL-008` (`decided`): **Drop-In CLI & Compat Environment Surface (`sanctuary-cli`):** `haligward-sanctuary` MUST expose the complete CLI command tree (`start`, `serve`, `up`, `list`, `doctor`, `guide`, `status`, `inspect`, `features`, `wait`, `drain`, `enqueue`, `send`, `observe`, `stop`, `request`, `rules`, `goal`, `hooks`, `reminders`, `model`, `freeze`, `unfreeze`, `switch-mode`, `attach`, `exec-loop`, `tls-fingerprint`, `__nop-runner`) with `HALIGWARD_*` > `ARCHON_*` > `CURATOR_*` precedence and `runtime-provider/v1` delegation.
 - `HS-RSHELL-009` (`decided`): **Bidirectional Interop & Live Safety:** Conformance harnesses MUST run strictly inside isolated `/tmp` session homes, tag every output line `[backend=live]` or `[backend=mock]`, and fail closed when live binaries are required and missing.
 - `HS-RSHELL-010` (`decided`): **Staged Release Artifact & Cutover Safety:** Release `aarch64-apple-darwin` builds MUST be built `--locked` from the verified commit, ad-hoc codesigned, and staged to a dedicated staging path with verified SHA-256 without overwriting live `~/.local/bin/haligward-sanctuary` or signaling live operator sessions.
 - `HS-RSHELL-011` (`decided`): **Revocable Paste-Before-Enter Guard, Fail-Closed Unmediated Tmux & Atomic Native Screen/Seq Capture:** Native PTY reader updates MUST feed the virtual screen and increment `output_seq` atomically under one mutex (`capture_screen_with_seq`) so `StableReady` never observes a bumped sequence paired with stale text. PTY writer writes used by Tier-2 MUST return writer-thread completion confirmation (`pty_write_uncertain` on partial/timed-out write). Tier-2 delivery MUST sanitize per item, persist a fixed-width `"pasted"` marker before Phase-1 paste, execute `paste_text` -> settle -> revalidate revocable owner claim, core guards, zero waiters, attach-input sequence, and workload epoch RIGHT BEFORE swapping to `"submit"` and sending `submit_enter`; if revoked before Enter, Enter MUST NOT be sent and claimed items remain suppressed from blind Tier-2 replay. On `tmux` backends where direct client input cannot be serialized under a revocable owner token, automatic Tier-2 paste/Enter, tmux hook paste, and tmux preemption MUST hold fail-closed (`tmux_unmediated_ownership`) while Tier-1 `wait`/`drain` remains fully available.
@@ -628,6 +631,10 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-RSHELL-013` (`decided`): **Persisted `--interrupt` Identity & Admission-Before-Preemption Hard Guards:** `InteractiveQueueItem` MUST persist `interrupt: bool` (defaulting `false` for legacy snapshots). `op_enqueue` MUST admit the notice into the queue BEFORE attempting any `<Esc>` or `SIGINT` preemption, MUST enforce live core guards (`!security_stopped`, `!stop_requested`, `!frozen`, `fence == Open`), zero waiters, `pty_delivery_allowed`, and no active delivery claim before sending `<Esc>`, MUST preserve native `Preempt` writer epochs across unrelated `Busy -> Busy` commits, and MUST allow `interrupt` to bypass ONLY the burst-coalescing timer.
 - `HS-RSHELL-014` (`decided`): **Shared Monotonic Burst-Coalescing Window & Durable `QUEUE_STARVATION` Watchdog:** Tier-1 `wait` and Tier-2 `flush_interactive` MUST share a host-owned monotonic burst deadline `min(last_arrival + 300 ms, first_arrival + 1000 ms)` (bypassed on `interrupt`), waking automatically at deadline without another arrival. Every supervision tick (with tick period `Delta` and bounded persistence latency `W`, including while frozen or `wait_only`) MUST compute `oldest_pending_age_ms` across the entire queue preserving `first_pending_at` across reminder replacements, urgent reorderings, and host restarts, invoke `sanctuary_core::classify_queue_health` and `sanctuary_core::step_starvation_episode`, persist a durable `QUEUE_STARVATION` finding surfaced by `doctor` within `t + 180_000 + Delta + W`, persist rendered per-destination outbound prompts before first send, and emit at most one idempotent out-of-band escalation per episode.
 - `HS-RSHELL-015` (`decided`): **Nonblocking `drain` & Persistent `wait --stream` Subscription:** Legacy one-shot `wait` MUST remain 100% backward-compatible. `ControlOp::Drain` (`haligward-sanctuary drain`) MUST execute a nonblocking two-phase claim (returning `"empty"` immediately when nothing is queued and flushing CLI output before sending `WaitAck`). Persistent `wait --stream` / `--subscribe` (`Request.wait_stream = true`) MUST register the waiter BEFORE inspecting backlog, immediately emit an explicit `"armed"` frame, flush each batch before sending `WaitAck`, and stay registered across ACKs until timeout, EOF, or orderly host shutdown.
+- `HS-RSHELL-016` (`decided`): **Closed Keyed Ingress, `--prompt-stdin`, Normalization & Separated Effective Flags:** `strict::notice` MUST accept `coalesce_key`, `coalesced_count`, and `preserve_prompt` while rejecting unknown fields (`invalid_frame`) and omitting empty/zero/false fields so legacy unkeyed wire & Go reference fixtures remain 100% byte-exact. Keyed notices MUST satisfy `CoalesceKey` (`1..=128` ASCII `[A-Za-z0-9._:-]+`, `invalid_coalesce_key`), MUST supply empty caller `id` (`conflicting_id_and_coalesce_key`, host allocates a unique monotonic scalar ID before validation), MUST NOT supply both `prompt` and `reference` (`conflicting_prompt_input`), and MUST carry inbound `coalesced_count == 0` (`invalid_notice`). `--prompt-stdin` MUST be mutually exclusive with `--prompt` and `--ref` (`conflicting_prompt_input`), read at most `32,769` bytes (`payload_too_large`), reject NUL (`invalid_notice`) and invalid UTF-8 (`invalid_utf8_prompt`), strip at most one trailing `\r\n`/`\n`, reject empty/whitespace-only text (`empty_prompt`), and set `preserve_prompt = true` so interactive and headless store identical verbatim bytes while legacy unkeyed interactive callers retain legacy trimming. Input guards MUST inspect the exact routed payload (and both fields on unkeyed dual-payload). Keyed `digest_notice_mode` MUST hash original unmutated request flags + `coalesce_key`/`preserve_prompt`, keeping OR-merged `Record.effective_urgent`/`Record.effective_interrupt` separate and validated on reload; headless delivery MUST preflight the final encoded record on append, replacement, selection switches, and BEFORE committing `Unknown`.
+- `HS-RSHELL-017` (`decided`): **Coalesce-to-Latest on Interactive & Headless Queues:** `pending_interactive` MUST enforce global pending-ID uniqueness (on admission and `validate_state` reload), persist nonzero `item.rev` (migrating legacy `rev == 0` items atomically with both `PendingPtySubmit` collections before offering), settle exact persisted `(id, rev)` pairs, separate keyed matching from legacy unkeyed dedupe, exclude active claims across all `ClaimKind`s, legacy+current `PendingPtySubmit`, and uncertain items, allow at most one unprotected replaceable queued entry per key (atomically reconciling duplicates on claim release and startup restore with exact `sum(counts) + m - 1` accounting), transfer `first_pending_at` + `first_pending_origin` + `starvation.oldest_item_id` atomically, preserve the `300 ms / 1,000 ms` burst anchor, OR-merge `urgent`/`interrupt`, bump `rev`, and increment `coalesced_count`/`coalesced_total`. Headless `records` MUST replace strictly `Queued` keyed records via `sanctuary_core::replace_queued_record` preserving `record.sequence` and `state.sequence`, consuming `effective_urgent`/`effective_interrupt` on delivery & SIGINT, and surfacing `coalesce_key`/`coalesced_count`/`coalesced_total` in `wait --format json`, `drain --format json`, keyed `json-fixture` envelopes, and `status`.
+- `HS-RSHELL-018` (`decided`): **`wait_max_items` Pre-Claim Cap & Opt-In Exclusive Consumer Lease:** `Request.wait_max_items` (`None` = legacy batching, `Some(0)` -> `invalid_request`, `Some(n)` truncating before claim and bounded frame construction) MUST constrain single-item offers (`wait_max_items = 1`) on `wait` and `drain`. Opt-in same-UID `ExclusiveConsumer` operations (`consumer.acquire`, `consumer.reconcile`, `consumer.complete`, `consumer.release`) MUST serialize against active claims and existing waiters, generate durable `State.session_id` strictly on opt-in (0 bytes added to legacy snapshots), enforce same-UID kernel peer PID + `Interactive + Native + WaitOnly`, block competing `wait`/`drain` and competing state dirs (`exclusive_consumer_active` / `consumer_conflict` / `consumer_turn_in_progress`), require `wait_max_items == Some(1)` and revision-bound `WaitAck.{delivery_id, item_id, item_rev}` + live guard & epoch recheck inside `ack_wait`, atomically commit `last_acked_delivery` + `active_turn` alongside queue removal, and provide atomic `consumer.reconcile` revoking any outstanding consumer offer before reporting definitive `acked` vs `unacked`.
+- `HS-RSHELL-019` (`decided`): **Stateless Durable `exec-loop` Consumer:** `haligward-sanctuary exec-loop --execution <id> --state-dir <dir> [--turn-timeout 90s] [--wait-timeout 30s] [--supervisor <exec>] [--supervisor-socket <path>] [--pass-env NAME]... [--flush-dead-letters] -- <cmd> [args...]` MUST operate strictly over same-UID local UDS (`connect_unix_same_uid`) against a `wait_only` native interactive session, hold `0700` `PrivateDirHandle` + exclusive `O_CLOEXEC|O_NOFOLLOW` `exec-loop.lock`, bind durable state to `(execution, session_id)` (failing closed on mismatch), flush pending dead-letter escalations independently at startup and idle ticks, enforce live delivery guards (`Interactive + Native + WaitOnly`, `!security_stopped`, `!stop_requested`, `!frozen`, `fence == Open`) at recovery, offer settlement, every retry, and every timeout/EOF (allowing guarded same-`session_id` recovery across host restarts), write `0600` atomic `inflight-notice.json` BEFORE `WaitAck` and resolve ambiguous ACK strictly via `consumer.reconcile` (retaining `inflight` on uncertain failures), spawn ONE fresh non-resuming child (`env_clear()` + minimal trusted allowlist + validated `--pass-env`, `process_group(0)`, zero `sh -c`) after persisting `(active_child_pid, active_child_started_at)` BEFORE writing `sanctuary-exec-item/v1\n` + EOF under one absolute `--turn-timeout` deadline, require BOTH complete stdin feed and `exit 0` for success, sweep `killpg` strictly BEFORE `child.wait()` reap on every exit/timeout/signal path, persist terminal `attempt_outcome` atomically with `attempt_state = "exited"`, fail closed (`exec_loop_uncertain_child` + durable escalation) without retrying if abrupt parent death occurred during `spawning`/`running`, and apply identical bounded retries across nonzero exit, timeout, and clean restart (keyed max 1 retry -> drop + `dropped_failed_frames`; unkeyed max 3 retries -> `0600` dead-letter with durable independently-retried deterministic-ID `intervention_needed` supervisor escalation; at-least-once / idempotent child side-effect contract).
 
 ## 3. State Machine, Verdict Semantics & Data Model
 
@@ -635,9 +642,9 @@ Shell crates translate wire/OS observations into `sanctuary-core` inputs (`Sessi
 
 ## 4. Closed Wire / CLI / Config Contract & Deterministic Refusal Codes
 
-- Closed `ControlOp` set (`27` ops): `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`, `goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `drain`, `attach`, `hook.{add,list,remove,clear}`, `reminder.{add,list,remove,clear}`, `model.{set,revert,status}`, `freeze`, `unfreeze`.
-- Additive wire fields (omitted when zero/empty/none for full backward compatibility): `InteractiveQueueItem.{interrupt, first_pending_at, rev}`, `State.{starvation_episode_seq, starvation, item_rev_seq, pending_pty_submits}`, `QueueStarvationFinding.escalation_rendered`, `PendingPtySubmit.phase`, `Request.wait_stream`.
-- Closed refusal & response codes: `empty`, `armed`, `acked`, `timeout`, `stale_session`, `invalid_frame`, `claim_not_owned`, `pty_write_uncertain`, `empty_sanitized_payload`, `tmux_unmediated_ownership`, `QUEUE_STARVATION` (doctor finding), plus all existing `REG-001` codes.
+- Closed `ControlOp` set (`31` ops): `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`, `goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `drain`, `attach`, `hook.{add,list,remove,clear}`, `reminder.{add,list,remove,clear}`, `model.{set,revert,status}`, `freeze`, `unfreeze`, `consumer.{acquire,reconcile,complete,release}`.
+- Additive wire fields (omitted when zero/empty/none for full backward compatibility): `Notice.{coalesce_key, coalesced_count, preserve_prompt}`, `Record.{effective_urgent, effective_interrupt}`, `InteractiveQueueItem.{interrupt, first_pending_at, rev, coalesce_key, coalesced_count}`, `State.{starvation_episode_seq, starvation, item_rev_seq, pending_pty_submits, session_id, coalesced_total, exclusive_consumer}`, `QueueStarvationFinding.escalation_rendered`, `PendingPtySubmit.phase`, `Request.{wait_stream, wait_max_items, consumer_id, expected_session_id, delivery_id, item_id, item_rev}`, `WaitAck.{item_id, item_rev}`.
+- Closed refusal & response codes: `empty`, `armed`, `acked`, `unacked`, `timeout`, `stale_session`, `invalid_frame`, `invalid_request`, `claim_not_owned`, `pty_write_uncertain`, `empty_sanitized_payload`, `tmux_unmediated_ownership`, `record_not_queued`, `invalid_coalesce_key`, `conflicting_id_and_coalesce_key`, `conflicting_prompt_input`, `invalid_utf8_prompt`, `payload_too_large`, `empty_prompt`, `invalid_exec_loop_session`, `exec_loop_already_active`, `exclusive_consumer_active`, `exclusive_consumer_conflict`, `consumer_conflict`, `consumer_turn_in_progress`, `exec_loop_state_mismatch`, `exec_loop_session_mismatch`, `exec_loop_uncertain_child`, `host_unsupported_single_item_offer`, `QUEUE_STARVATION` (doctor finding), plus all existing `REG-001` codes.
 
 ## 5. Honest Threat Model & Security Invariants
 
@@ -653,6 +660,7 @@ Shell crates translate wire/OS observations into `sanctuary-core` inputs (`Sessi
 | `HS-RSHELL-007..010` | Unbounded lifetime delivery, CLI surface, live `/tmp` interop, staged `--locked` arm64 release smoke | `CONF-007` |
 | `HS-RSHELL-011..013` | Paste-before-Enter abort on attach/freeze, fail-closed tmux, unified Tier-1/Tier-2 linear claim, `--interrupt` hard guards, `SelfHealIdleAndDeliver` | `CONF-007` |
 | `HS-RSHELL-014..015` | 300ms/1000ms burst coalescing, durable `QUEUE_STARVATION` deadline `t+180000+Delta+W` + persisted rendered prompt + `doctor`, nonblocking `drain`, persistent `wait --stream` `armed` frame | `CONF-007` |
+| `HS-RSHELL-016..019` | Keyed/`--prompt-stdin` ingress, interactive & headless coalesce-to-latest, `wait_max_items=1`, opt-in `ExclusiveConsumer`, durable crash-recovering `exec-loop` | `CONF-007` |
 
 - **Mandatory Gates:** Pure-Rust offloaded `rust-test` v0.2.4+ (`lint`, `test`, `prop`, `security`, `proof`, and `proof-tree --strict-fspec --strict-shell-seam` with pinned `--worker-sha256` and two-commit schema v3 attestation `Commit A -> Commit B`), `axiloom validate --strict` (`0/0`), `make spec-sync`.
 
@@ -760,7 +768,7 @@ This specification defines bidirectional support for the open **OSC 7501 Program
 
 ### REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
 
-- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_eisd6d6ujzxgprxj7tarhlsryi`)
+- **Key:** `REG-001` · **Type:** `registry` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r7` (`rev_3mbqelozapyfkxxcu3tmgbbi74`)
 - **Grounded On:** `AXIOM-001`
 
 # REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry
@@ -778,11 +786,11 @@ This closed registry is the authoritative SSOT for all FSM enums, wire bounds, U
 - **`Goal.State` / `GoalStep.State`:** `inactive`, `active`, `satisfied`, `completed`, `exhausted`; `pending`, `active`, `satisfied`.
 - **`WakeEvent`:** `quiescent`, `goal_step`, `goal_completed`, `goal_stalled`, `unstuck`, `intervention_needed` (alias `supervisor_required`). Default supervisor set: `["intervention_needed", "goal_stalled", "goal_completed"]`.
 - **`AttachmentStatus`:** `ok`, `degraded`, `unavailable`.
-- **26 Closed UDS `Request.Op` Values:** `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`, `goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `attach`, `hook.add`, `hook.list`, `hook.remove`, `hook.clear`, `reminder.add`, `reminder.list`, `reminder.remove`, `reminder.clear`, `model.set`, `model.revert`, `model.status`, `freeze`, `unfreeze`.
+- **31 Closed UDS `Request.Op` Values:** `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`, `goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `drain`, `attach`, `hook.add`, `hook.list`, `hook.remove`, `hook.clear`, `reminder.add`, `reminder.list`, `reminder.remove`, `reminder.clear`, `model.set`, `model.revert`, `model.status`, `freeze`, `unfreeze`, `consumer.acquire`, `consumer.reconcile`, `consumer.complete`, `consumer.release`.
 
 ## 3. Closed Refusal Code Families
 - **IPC & Peer Auth:** `frame_too_large`, `invalid_frame`, `invalid_socket_path`, `invalid_socket_mode`, `socket_group_required`, `invalid_socket_group`, `unknown_socket_group:<name>`, `socket_directory_not_private`, `peer_refused`, `host_peer_refused`, `invalid_peer_identity`, `invalid_peer_socket`, `unsupported_platform`.
-- **Store & Host:** `invalid_state_directory`, `state_directory_not_private`, `state_lock_unavailable`, `invalid_state_lock`, `host_already_active`, `state_update_unknown`, `state_missing`, `state_unreadable`, `state_not_private`, `state_corrupt`, `state_capacity_exceeded`, `state_write_failed`, `state_sync_unknown`, `stale_session`, `unsupported_operation`, `queue_capacity_exceeded`, `request_conflict`, `reconciliation_required`, `session_stopped`, `security_stopped`, `locked_access_immutable`, `access_locked`, `access_exceeds_global_ceiling`.
+- **Store & Host:** `invalid_state_directory`, `state_directory_not_private`, `state_lock_unavailable`, `invalid_state_lock`, `host_already_active`, `state_update_unknown`, `state_missing`, `state_unreadable`, `state_not_private`, `state_corrupt`, `state_capacity_exceeded`, `state_write_failed`, `state_sync_unknown`, `stale_session`, `unsupported_operation`, `queue_capacity_exceeded`, `request_conflict`, `reconciliation_required`, `session_stopped`, `security_stopped`, `locked_access_immutable`, `access_locked`, `access_exceeds_global_ceiling`, `record_not_queued`, `invalid_request`, `invalid_coalesce_key`, `conflicting_id_and_coalesce_key`, `conflicting_prompt_input`, `invalid_utf8_prompt`, `payload_too_large`, `empty_prompt`, `invalid_exec_loop_session`, `exec_loop_already_active`, `exclusive_consumer_active`, `exclusive_consumer_conflict`, `consumer_conflict`, `consumer_turn_in_progress`, `exec_loop_state_mismatch`, `exec_loop_session_mismatch`, `exec_loop_uncertain_child`, `host_unsupported_single_item_offer`.
 - **Debug-Attach:** `V00..V08` (`session_generation_stale`..`attach_in_use`) and `V09..V23` (`input_writer_required`..`input_right_required`).
 - **External `RuntimeProvider`, Declarative `up` & Attachments Consumer:** `runtime_provider_unavailable`, `runtime_provider_failed`, `runtime_provider_invalid_response`, `invalid_haligward_bin`, `invalid_seat_launch_spec`, `seat_launch_spec_not_found`, `restart_stop_failed`, `invalid_startup_attachments`.
 
@@ -850,18 +858,20 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 
 ### CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008)
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r4` (`rev_tprw3i3dgmjyvndqwfmeizw3bq`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_bbxsrzjif4a3elh6xhm77kt3me`)
 - **Grounded On:** `SPEC-008`
 
 # CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008)
 
-- **Governing SPEC:** `SPEC-008` (`HS-IPC-001..008`), `REG-001`
+- **Governing SPEC:** `SPEC-008` (`HS-IPC-001..009`), `REG-001`
 - **Vector Paths (`props.vector_path`):** `internal/localipc/acl_test.go,internal/localipc/identity_darwin_test.go,internal/localipc/identity_linux_test.go,internal/sessionhost/host_test.go`
 - **Runner Tool (`props.runner_tool`):** `TOOL-003` (`go test -race -count=1 ./internal/localipc/... ./internal/sessionhost/...`)
 
 ## Positive & Negative Test Vectors
 1. **0660 ACL & Kernel Peer Auth:** Verify `socket_group_required` when 0660 lacks group, world-bit rejection (`socket_directory_not_private`), same-UID + group-member admission, non-member refusal (`peer_refused`), and client `st.Uid == peerUID` anti-squatting (`host_peer_refused`).
 2. **`MaxRecords` Compaction:** Verify 32 queued notices refuse #33 with `queue_capacity_exceeded` (`TestQueueFenceAndCapacity`), while 42 lifetime applied notices compact cleanly with contiguous monotonic sequences (`11..42`) and reload cleanly across restart (`TestAppliedRecordsCompactBeyondMaxRecords`).
+
+3. **Sequence-Preserving In-Place Queued Replacement (`HS-IPC-009`):** Verify keyed and reminder replacement calls `sanctuary_core::replace_queued_record`, preserves `Record.Sequence` and `State.Sequence`, refuses `Unknown`/`Applied` and active `notification`, separates original digest from OR-merged effective flags, and preflights encoded adapter size across append, replacement, selection switch, and pre-`Unknown` delivery.
 
 ---
 
@@ -887,7 +897,7 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 
 ### CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)
 
-- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r6` (`rev_mne5ndwcm3ynuilo7vonsfb674`)
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r7` (`rev_cl26hsgkseawz3z5if26nevtaq`)
 - **Grounded On:** `SPEC-010`
 
 # CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010)
@@ -896,20 +906,20 @@ Vector Matrix (internal/sessionhost/interactive_backend_conformance_test.go):
 - **Vector Path (`props.vector_path`):** `docs/conformance/CONF-006-core-fsm.json`
 - **Runner Tool (`props.runner_tool`):** `TOOL-005` (`rust-test --remote <build-host>` `test` + `prop` + `proof`)
 
-## Executable Positive & Negative Test Vectors (`CORE-V01`..`CORE-V24`)
+## Executable Positive & Negative Test Vectors (`CORE-V01`..`CORE-V27`)
 1. **Unbounded Monotonic Mailbox & Zero-Loss Compaction (`CORE-V01`..`CORE-V05`):** Verifies `seq=31 -> 32` and `seq=128 -> 129` compaction beyond legacy 32-record and 128-write ceilings, fail-closed `sequence_exhausted` at `u64::MAX`, fail-closed `queue_capacity_exceeded` when zero `applied` slots exist or when `notification_active == true`, plus `compact_applied_batch` multi-record byte-budget compaction zero-loss and fail-closed vectors.
 2. **Fence & Delivery Admission Safety (`CORE-V06`..`CORE-V09`):** Verifies `Open + Idle + !Frozen + !Stopped + !SecurityStopped` admits, while `Held` (`fence_held`), `Unknown` (`reconciliation_required`), and `Frozen` (`session_frozen`) refuse deterministically.
 3. **Irreversible Latches & No `Unknown` Stall Trap (`CORE-V10`..`CORE-V12`):** Verifies `security-stop` cannot be cleared by reconciliation (`security_stopped`), transient `InputState::Unknown` reconciles safely to `Idle` when runner is healthy, and `AccessMode::Locked` is strictly immutable (`locked_access_immutable`).
-4. **GoalChain, Quiescence, WakeHooks, Reminders & Freeze Round-Trip (`CORE-V13`..`CORE-V18`):** Verifies step advance & `nudges_sent` reset, bounded `max_nudges -> Exhausted` (`emit_stalled`), True Quiescence rejection when `background_work > 0`, one-shot WakeHook retention on `Failed` delivery, repeatable event-triggered Reminder retention on `Delivered`, and `Freeze`/`Unfreeze` fence round-trip.
+4. **GoalChain, Quiescence, WakeHooks, Reminders, Interactive Delivery & Queued Replacement (`CORE-V13`..`CORE-V27`):** Verifies step advance & `nudges_sent` reset, bounded `max_nudges -> Exhausted` (`emit_stalled`), True Quiescence rejection when `background_work > 0`, one-shot WakeHook retention on `Failed` delivery, repeatable event-triggered Reminder retention on `Delivered`, and `Freeze`/`Unfreeze` fence round-trip.
 
 ## Mandatory Lean 4.36.0 Formal Proof Gate (`CheckAxioms.lean`)
-All 20 exported theorems (`SanctuaryCore.Proofs.*` in `lean/SanctuaryCore/CheckAxioms.lean` covering `HS-FCORE-001`..`HS-FCORE-039`) MUST compile cleanly via `rust-test` v0.2.4+ (`rust-test --remote <build-host> proof` and `proof-tree --strict-fspec --strict-shell-seam`) with `0` warnings, `0 sorry`, `0 admit`, `0 bv_decide`, `0 noncomputable`, `0` custom `axiom`, and transitive kernel axioms strictly within `{propext, Classical.choice, Quot.sound}`.
+All 21 exported theorems (`SanctuaryCore.Proofs.*` in `lean/SanctuaryCore/CheckAxioms.lean` covering `HS-FCORE-001`..`HS-FCORE-040`) MUST compile cleanly via `rust-test` v0.2.4+ (`rust-test --remote <build-host> proof` and `proof-tree --strict-fspec --strict-shell-seam`) with `0` warnings, `0 sorry`, `0 admit`, `0 bv_decide`, `0 noncomputable`, `0` custom `axiom`, and transitive kernel axioms strictly within `{propext, Classical.choice, Quot.sound}`.
 
 ---
 
 ### CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_vkhtq2sgs62ehv34ee7ojy7ige`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r7` (`rev_hqnfrgxvxwlydsppk7c6b34vgy`)
 - **Grounded On:** `SPEC-011`
 
 # CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)
@@ -921,10 +931,14 @@ All 20 exported theorems (`SanctuaryCore.Proofs.*` in `lean/SanctuaryCore/CheckA
 ## Executable Conformance & Interop Vectors (`SHELL-V01`..`SHELL-V10`)
 1. **Go-Exact Wire & Notice Digest Parity (`SHELL-V01`):** Verifies `sanctuary-wire` SHA-256 `digest_notice_mode` matches Go `digestNoticeMode` byte-for-byte across synthetic (with `<`, `>`, `&` HTML escaping) and `work-reference` payloads, plus `state.json` round-trips including PascalCase `Protocol` fields and `"0001-01-01T00:00:00Z"` timestamps.
 2. **Atomic Durable Store (`SHELL-V02`):** Verifies `0700` dir enforcement (`state_directory_not_private`), `0600` `flock` (`host_already_active`), and fail-closed `state.pending` detection (`state_update_unknown`).
-3. **27-Op UDS & TLS 1.3 mTLS (`SHELL-V03`..`SHELL-V05`):** Verifies `deny_unknown_fields` (`invalid_frame`), `> 64 KiB` rejection (`frame_too_large`), stale epoch (`stale_session`), Tier-1 `wait` 2-phase ACK without starving concurrent RPCs, `0600`/`0660` PeerCred ACL, and TLS 1.3 mutual Ed25519 `authorized_keys` admit/reject.
+3. **31-Op UDS & TLS 1.3 mTLS (`SHELL-V03`..`SHELL-V05`):** Verifies `deny_unknown_fields` (`invalid_frame`), `> 64 KiB` rejection (`frame_too_large`), stale epoch (`stale_session`), Tier-1 `wait` 2-phase ACK without starving concurrent RPCs, `0600`/`0660` PeerCred ACL, and TLS 1.3 mutual Ed25519 `authorized_keys` admit/reject.
 4. **Zero FD-Leak `--detach` & Stale Socket Reclaim (`SHELL-V06`..`SHELL-V07`):** Verifies pipe write-end FDs `>= 3` receive immediate EOF on `start --detach`, nested `start --detach` succeeds without hanging, early-exit child returns non-zero `daemon_start_failed`, stale sockets reclaim safely while preserving `GoalChain`/`WakeHooks`/`Reminders`, and `--fresh` refuses when a live `host.lock` is held.
 5. **Unbounded Seq Soak & Scar Elimination (`SHELL-V08`..`SHELL-V09`):** Runs `> 200` sequential notices past legacy `32`/`128` ceilings and `100` consecutive large (`4 KiB`) applied notices past the `64 KiB` `state.json` byte cap (verifying minimal leading-`applied` compaction, sub-32 byte pressure, empty-compacted reload, non-poisoning `state_capacity_exceeded` on live queued overflow, and `queue_capacity_exceeded` on 32 live queued notices), coalesces reminders without sequence corruption, retries WakeHooks asynchronously on `stale_session`, preserves repeatable event reminders, and cleanly stops native PTY sessions.
 6. **Live Bidirectional Go<->Rust Interop (`SHELL-V10`):** Executes live `/tmp`-isolated Go daemon <-> Rust CLI, Rust daemon <-> Go CLI, and cross-engine `state.json` restart parity with mandatory `[backend=live]` tags and `SANCTUARY_REQUIRE_LIVE=1`.
+
+7. **Keyed Ingress, Coalesce-to-Latest, Exclusive Consumer & Stateless `exec-loop` (`HS-RSHELL-016`..`HS-RSHELL-019`):** Verify strict keyed/`--prompt-stdin` ingress & Go byte-exact unkeyed parity, interactive & headless coalesce-to-latest with starvation-floor preservation & duplicate reconciliation, `wait_max_items=1` pre-claim cap & opt-in same-UID `ExclusiveConsumer` (`consumer.{acquire,reconcile,complete,release}`), and durable `exec-loop` crash/restart recovery, ambiguous-ACK reconciliation, unreaped `killpg` timeout containment, fail-closed `exec_loop_uncertain_child`, keyed 1-retry anti-starvation drop, and unkeyed 3-retry dead-letter with independently-retried supervisor escalation.
+
+- `SHELL-V11` (`HS-RSHELL-016`..`HS-RSHELL-019`): 31-op live binary keyed coalesce-to-latest preserving headless sequence, negative keyed ingress refusals, `wait_max_items=1`, and same-UID `consumer.{acquire,reconcile,complete,release}`.
 
 ---
 
@@ -956,7 +970,7 @@ Executable conformance suite verifying `SPEC-012` (`HS-OSC7501-001`..`HS-OSC7501
 
 ### FSPEC-001: Formally Verified Sanctuary Pure Protocol Core (crates/sanctuary-core)
 
-- **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_ozamb5esbxpbnj4r6wgy7vlrte`)
+- **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r9` (`rev_pdd4opqipyni46fump4bvcybqq`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `PROOF-001`, `SPEC-011`
 
@@ -1020,14 +1034,15 @@ Every rule below MUST be 100% machine-proven in `PROOF-001` with `0 conformance_
 | `HS-FCORE-037` | `interactive::heal_busy_to_idle` | Self-heal MUST enforce `SecurityStopped` first (matching `HS-FCORE-005` on either security latch), then refuse non-`Busy` input states (`Draft`, `Approval`, `Unknown`, `Idle`) with `InputIneligible`, then enforce `SessionStopped > SessionFrozen > ReconciliationRequired > FenceHeld` via `set_input_state` + `admit_delivery`, preserving every non-input field. |
 | `HS-FCORE-038` | `interactive::classify_queue_health` | Queue health MUST be total and monotonic, classifying `None` or `< 60_000 ms` as `Clear`, `[60_000, 180_000) ms` as `Warning`, and `>= 180_000 ms` as `Starved`, orthogonal to `DeliverNow`, `SelfHealIdleAndDeliver`, and `Hold`. |
 | `HS-FCORE-039` | `interactive::step_starvation_episode` | Pure starvation-episode FSM over `StarvationEpisode::{Inactive, ActiveUnescalated, ActiveEscalated}` MUST be total: `Inactive` + `Starved` allocates `episode_id = min(last_episode_id + 1, MAX_U64)` and emits `PersistAndEscalate` (saturating at `MAX_U64`); `ActiveUnescalated` + `Starved` preserves `episode_id` and emits `PersistAndEscalate`; `ActiveEscalated` + `Starved` preserves `episode_id` and emits `PersistFinding`; `Clear`/`Warning` clears active episodes to `Inactive` (`ClearFinding`) and leaves `Inactive` unchanged (`None`); multi-step `List QueueHealth` traces guarantee monotonic `episode_id`, at-most-once escalation per contiguous `Starved` run, and strictly new `episode_id` after recovery whenever `< MAX_U64`. (Wall-clock visibility deadline `t + 180_000 + Delta + W` is a shell scheduling obligation governed by `SPEC-011` `HS-RSHELL-014`.) |
+| `HS-FCORE-040` | `mailbox::replace_queued_record` | In-place queued-record replacement verdict taking `(state: MailboxState, candidate: CandidateState)` MUST keep `HS-FCORE-001`..`HS-FCORE-004` unchanged, enforce exact refusal precedence `InvalidCompaction` (inconsistent counters) > `QueueCapacityExceeded` (`notification_active`) > `RecordNotQueued` (`candidate != CandidateState::Queued`) > `InvalidCompaction` (`applied_count == record_count`), succeed iff `ValidMailbox`, `!notification_active`, `candidate == CandidateState::Queued`, and `applied_count < record_count`, preserve every mailbox counter (`sequence`, `record_count`, `applied_count`, `max_records`, `notification_active`) identically, and preserve `ValidMailbox` across multi-step mailbox traces including replacement. |
 
 ## 3. State Machine & Data Model
 
-All state and outcome types (`MailboxState`, `EnqueueOutcome`, `RoomOutcome`, `SessionGuardState`, `GuardCommand`, `GoalChainState`, `GoalStepOutcome`, `QuiescenceProbe`, `WakeHookState`, `WakeSettleOutcome`, `ReminderState`, `ReminderSettleOutcome`, `DeliveryPolicy`, `InteractiveProbe`, `InteractiveDecision`, `StarvationEpisode`, `StarvationStepOutcome`) are unconditional `Copy`, zero-allocation, fixed-width value types using precomputed decimal/hex constants (zero `#[cfg(feature = "debug")]` logic; `feature = "debug"` gates built-in `Debug`/`PartialEq`/`Eq` derives only).
+All state and outcome types (`MailboxState`, `CandidateState`, `EnqueueOutcome`, `RoomOutcome`, `SessionGuardState`, `GuardCommand`, `GoalChainState`, `GoalStepOutcome`, `QuiescenceProbe`, `WakeHookState`, `WakeSettleOutcome`, `ReminderState`, `ReminderSettleOutcome`, `DeliveryPolicy`, `InteractiveProbe`, `InteractiveDecision`, `StarvationEpisode`, `StarvationStepOutcome`) are unconditional `Copy`, zero-allocation, fixed-width value types using precomputed decimal/hex constants (zero `#[cfg(feature = "debug")]` logic; `feature = "debug"` gates built-in `Debug`/`PartialEq`/`Eq` derives only).
 
 ## 4. Closed Error Surface & Determinism
 
-`CoreError` enumerates all 20 closed refusal variants (`SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`). Wire string mapping lives exclusively in `sanctuary_wire::RefusalCode::from(CoreError)` (with non-literal remappings `InvalidGoalSpec -> "invalid_goal_objective"`, `InvalidCompaction -> "state_corrupt"`, `RunnerUnhealthy -> "runner_unavailable"`, verified exhaustively across all 20 variants). Every core function is deterministic and total.
+`CoreError` enumerates all 21 closed refusal variants (`SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`, `RecordNotQueued`). Wire string mapping lives exclusively in `sanctuary_wire::RefusalCode::from(CoreError)` (with non-literal remappings `InvalidGoalSpec -> "invalid_goal_objective"`, `InvalidCompaction -> "state_corrupt"`, `RunnerUnhealthy -> "runner_unavailable"`, plus `RecordNotQueued -> "record_not_queued"`, verified exhaustively across all 21 variants). Every core function is deterministic and total.
 
 ## 5. Honest Threat Model & TCB
 
@@ -1043,16 +1058,16 @@ The formal guarantee covers strictly `sanctuary-core == Lean theorem`. Trusted C
 
 ### PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)
 
-- **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_vg4jyihd7ixuicqghoti5dadua`)
+- **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r5` (`rev_ekvu2f5kji74mqerjw6df3l4t4`)
 - **Grounded On:** `FSPEC-001`
 
 # PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)
 
 ## 1. Scope & Grounding
 
-`PROOF-001` binds the Charon + Aeneas extraction of `crates/sanctuary-core` (`lean/SanctuaryCore/SanctuaryCore.lean`) to 20 machine-checked Lean 4.36.0 theorems exported in `lean/SanctuaryCore/Proofs.lean`, backed by modular `lean/SanctuaryCore/SpecModel.lean` + `lean/SanctuaryCore/Refinement.lean` (`<= 1,500 LOC` per authored module) for multi-obligation state machines (`Guard`, `Interactive`, `Mailbox`, `GoalChain`) and direct Aeneas proofs for single-obligation guards/hooks/reminders, gated by `lean/SanctuaryCore/CheckAxioms.lean` and `lean/proof-manifest.json` (`schema_version: 2`, producing `schema_version: 3` attestations).
+`PROOF-001` binds the Charon + Aeneas extraction of `crates/sanctuary-core` (`lean/SanctuaryCore/SanctuaryCore.lean`) to 21 machine-checked Lean 4.36.0 theorems exported in `lean/SanctuaryCore/Proofs.lean`, backed by modular `lean/SanctuaryCore/SpecModel.lean` + `lean/SanctuaryCore/Refinement.lean` (`<= 1,500 LOC` per authored module) for multi-obligation state machines (`Guard`, `Interactive`, `Mailbox`, `GoalChain`) and direct Aeneas proofs for single-obligation guards/hooks/reminders, gated by `lean/SanctuaryCore/CheckAxioms.lean` and `lean/proof-manifest.json` (`schema_version: 2`, producing `schema_version: 3` attestations).
 
-## 2. Verified Theorem Inventory (20 Theorems, 0 `sorry`, Standard Axioms Only)
+## 2. Verified Theorem Inventory (21 Theorems, 0 `sorry`, Standard Axioms Only)
 
 1. `SanctuaryCore.Proofs.mailbox_seq_strictly_monotonic` (`HS-FCORE-001`)
 2. `SanctuaryCore.Proofs.mailbox_compaction_zero_loss` (`HS-FCORE-002`)
@@ -1074,12 +1089,13 @@ The formal guarantee covers strictly `sanctuary-core == Lean theorem`. Trusted C
 18. `SanctuaryCore.Proofs.interactive_guard_refusal_and_non_heal_safety` (`HS-FCORE-037`)
 19. `SanctuaryCore.Proofs.queue_health_exact_thresholds_and_starvation_orthogonality` (`HS-FCORE-038`)
 20. `SanctuaryCore.Proofs.starvation_episode_dedup_and_bounded_visibility` (`HS-FCORE-039`)
+21. `SanctuaryCore.Proofs.mailbox_replace_queued_preserves_counters` (`HS-FCORE-040`)
 
 ## 3. Anti-Vacuity, Axiom Allowlist & Shell-Seam Coverage
 
 - **Axiom Allowlist:** Strictly `{propext, Classical.choice, Quot.sound}` enforced by `#eval` kernel axiom inspection in `lean/SanctuaryCore/CheckAxioms.lean` and `rust-test 0.2.4` Step C MetaM probe. Zero `sorry`, `admit`, `bv_decide`, `native_decide`, `noncomputable`, `axiom`, `opaque`, `unsafe`, `extern`, or `implemented_by` anywhere in `lean/SanctuaryCore/*.lean`, and zero `lake build` warnings.
 - **Anti-Vacuity & SpecModel Transport:** Every exported theorem in `SanctuaryCore.Proofs` names its exact extracted `sanctuary_core.*` call in its elaborated type, proves full-domain `Ok`/`Err` partitions + overlapping-fault witnesses + inductive `Reachable` preservation (`ValidGuard`, `ValidMailbox`, `ValidGoalChain`, `stepStarvationTrace`) + differential refinement (`compact_applied_batch s 1 = compact_one_applied s`), and removes all tautological free-variable arithmetic clauses.
-- **Shell-Seam Binding Audit:** `37` `direct_call` entries cover 100% of prod-called `sanctuary-core` functions across `["sanctuary-cli", "sanctuary-store", "sanctuary-transport", "sanctuary-wire"]` (`0` unproven callers, `0` unaudited dependent crates, `0` seam waivers); `2` `model_only` entries (`compact_one_applied`, `apply_guard_command`) bind to executable shell equivalence tests in `crates/sanctuary-transport/tests/delivery_liveness.rs`.
+- **Shell-Seam Binding Audit:** `38` `direct_call` entries cover 100% of prod-called `sanctuary-core` functions across `["sanctuary-cli", "sanctuary-store", "sanctuary-transport", "sanctuary-wire"]` (`0` unproven callers, `0` unaudited dependent crates, `0` seam waivers); `2` `model_only` entries (`compact_one_applied`, `apply_guard_command`) bind to executable shell equivalence tests in `crates/sanctuary-transport/tests/delivery_liveness.rs`.
 
 ## 4. Reproducible Verification Gate
 

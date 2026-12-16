@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-010 type=spec state=accepted rev_no=3 rev_id=rev_7bo2wu6dzdf7pglsfiawlvlkhi -->
+<!-- axiloom-spec-sync: key=SPEC-010 type=spec state=accepted rev_no=4 rev_id=rev_rya7embbzcpvebrosgsd62d74i -->
 
-> **Key:** `SPEC-010` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_7bo2wu6dzdf7pglsfiawlvlkhi`)
+> **Key:** `SPEC-010` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_rya7embbzcpvebrosgsd62d74i`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-006](./CONF-006.md)
 
@@ -39,19 +39,19 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 - `HS-VCORE-009` (`decided`): **`WakeHook` Firing, Deduplication & One-Shot Delivery Safety:** `evaluate_wake_hook` MUST return `WakeDecision::Skip` when `frozen == true`, `wake_hooks_enabled == false`, the event bitmask does not match, or `last_trigger_key == trigger_key`. Otherwise it MUST return `WakeDecision::Fire`. Hook settlement (`settle_wake_hook`) MUST record `last_trigger_key` and increment `fired_count` ONLY on `DeliveryOutcome::Delivered`, MUST mark `once == true` hooks for removal ONLY on `Delivered` (preserving them on `Failed` for retry or observable error recording), and MUST preserve `once == false` hooks unconditionally across distinct trigger keys.
 - `HS-VCORE-010` (`decided`): **`Reminder` Due Calculation & Event-Triggered Retention:** `evaluate_reminder` MUST return `ReminderDecision::Skip` when `disabled`, `frozen == true`, or `reminders_enabled == false`. Periodic/one-shot timed reminders (`every_secs > 0` or `after_secs > 0`) MUST fire iff `now_ms >= next_fire_ms`. Event-triggered reminders (`trigger_event != None`) MUST fire on matching event. On confirmed `Delivered`: (1) if `once == true`, mark for removal; (2) if `!once && every_secs > 0`, compute `next_fire_ms = checked_add(now_ms, checked_mul(every_secs, 1000))` (failing closed with `timestamp_overflow` on overflow); (3) if `!once && trigger_event != None && every_secs == 0`, RETAIN the reminder active (`Retain`, fixing the legacy disappearing event-reminder defect). On `Failed`, ALWAYS retain regardless of `once`.
 - `HS-VCORE-011` (`decided`): **Freeze / Unfreeze Fence Round-Trip:** `freeze` MUST fail closed (`already_frozen`) if `frozen == true`, MUST save `pre_freeze_fence = fence`, set `frozen = true`, and preserve `security_stopped` and `stop_requested`. `unfreeze` MUST fail closed (`not_frozen`) if `frozen == false`, clear `frozen = false`, and restore `fence = pre_freeze_fence` without weakening `security_stopped` or `stop_requested`.
-- `HS-VCORE-012` (`decided`): **Mandatory Lean 4.36.0 Theorem Corpus & Axiom Gate:** Every build of `lean/SanctuaryCore/` MUST pass `lake build` with `0 sorry`, `0 admit`, `0 bv_decide`, `0 native_decide`, `0 noncomputable`, `0` custom `axiom`, and `CheckAxioms.lean` confirming all 20 theorems (`FSPEC-001` / `PROOF-001`) (`HS-THM-001`..`HS-THM-011`) use strictly a subset of `{propext, Classical.choice, Quot.sound}`.
+- `HS-VCORE-012` (`decided`): **Mandatory Lean 4.36.0 Theorem Corpus & Axiom Gate:** Every build of `lean/SanctuaryCore/` MUST pass `lake build` with `0 sorry`, `0 admit`, `0 bv_decide`, `0 native_decide`, `0 noncomputable`, `0` custom `axiom`, and `CheckAxioms.lean` confirming all 21 theorems (`FSPEC-001` / `PROOF-001`, including `mailbox_replace_queued_preserves_counters`) use strictly a subset of `{propext, Classical.choice, Quot.sound}`.
 
 ## 3. State Machine, Verdict Semantics & Data Model
 
 ### Core Types (`crates/sanctuary-core/src/types.rs`)
 - `Fence`: `Open | Held | Unknown`
 - `InputState`: `Idle | Busy | Draft | Approval | Unknown | SecurityStop`
-- `RecordState`: `Queued | Unknown | Applied`
+- `RecordState` / `CandidateState`: `Queued | Unknown | Applied`
 - `AccessMode`: `Locked (1) | Local (2) | Remote (3)`
 - `GoalState`: `Inactive | Active | Satisfied | Completed | Exhausted`
 - `WakeEventBit` (precomputed hex literals, zero shifts): `QUIESCENT = 0x0001`, `GOAL_STEP = 0x0002`, `GOAL_COMPLETED = 0x0004`, `GOAL_STALLED = 0x0008`, `UNSTUCK = 0x0010`, `INTERVENTION_NEEDED = 0x0020`, `DEFAULT_SUPERVISOR_MASK = 0x002C` (`0x0020 | 0x0008 | 0x0004`, excluding `QUIESCENT`).
 - `DeliveryOutcome`: `Delivered | Failed`
-- `CoreError` (closed enum): `SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`.
+- `CoreError` (closed enum): `SequenceExhausted`, `QueueCapacityExceeded`, `SecurityStopped`, `SessionStopped`, `SessionFrozen`, `ReconciliationRequired`, `FenceHeld`, `InputIneligible`, `LockedAccessImmutable`, `AccessExceedsGlobalCeiling`, `InvalidGoalSpec`, `GoalNotActive`, `GoalPredicateUnmet`, `NotQuiescent`, `AlreadyFrozen`, `NotFrozen`, `InvalidReminderSchedule`, `TimestampOverflow`, `InvalidCompaction`, `RunnerUnhealthy`, `RecordNotQueued`.
 
 ### Three-Valued Verdict Semantics
 - **`Admit` (`Ok(next_state)`):** Guard checks pass; pure deterministic transition produces the next state value.
@@ -79,6 +79,7 @@ All `CoreError` variants map 1-to-1 to closed `REG-001` / `SPEC-011` wire refusa
 - `InvalidReminderSchedule` -> `invalid_reminder_schedule`
 - `TimestampOverflow` -> `timestamp_overflow`
 - `RunnerUnhealthy` -> `runner_unavailable`
+- `RecordNotQueued` -> `record_not_queued`
 
 ## 5. Honest Threat Model & Security Invariants
 
