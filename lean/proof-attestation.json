@@ -584,16 +584,16 @@
   "leaves": {
     "aeneas_lean_sha256": "9fc35592d1d1fe4780bbc1367c58896be71a23d8d296b81b0081e40e435d48b4",
     "check_axioms_sha256": "a347d963716365351f61af4e0744e9a33b28c34270420d278024c411bf1f368c",
-    "inputs_sha256": "639a6ff7658426e6f2a42327dd1bad3eb88bfd24836e30b1fb741a65750d8d91",
+    "inputs_sha256": "57a3cc941fa7a37d65fcc423d7dd3189986384e7f4bdf9edce986a4aa7fd9afd",
     "manifest_rules_sha256": "f4bf1b8580a80f63a9ff7e09f4a98121e2aefd1fcbeaa1f1362787d61eec40d5",
     "proofs_lean_sha256": "d7f04517b97834302adb49d81180deec187ae7ee3dd5e1aae4f342df81bdb6a9",
     "rust_core_files_sha256": "d444095ac6f5993a2224a7845417f3d0f70d0604987e5c5aacd3d3766ce24748",
-    "shell_crates_sha256": "0b93dfb352a2f8e61f1dab2316e11dcc38ce3793a47250dbac0cfc7b9354cba9",
+    "shell_crates_sha256": "9f7cede4ae5aedf533a093a11e60c67a6c6c27ea43a6db6d6fd235a534cd40f4",
     "spec_revs_sha256": "95ff777cffad5c2887a86c2b310b516d7c5841f2b1b74b294e34964d0a124a47",
-    "test_crates_sha256": "b4449ba3ba69081b2f4f3bb61283c7b80d439ad779dd42eddfa9bae5cdb9d69c"
+    "test_crates_sha256": "a560c146975b6ace4f0d535c9632be57f0b3c61136d1d7b83eb2259d8cdb84c6"
   },
   "project": "haligward-sanctuary",
-  "proof_tree_sha256": "ea9adc4629eabad78ccca4dfabde7449b4206a9ab79329101ca0ebac06b8f160",
+  "proof_tree_sha256": "e1ac6a01d32f62707b1f27b7d9741715a2e381baa64d5331efcb3e70dd855f2c",
   "schema_version": 3,
   "shell_seam_audit": {
     "audited_targets": [
@@ -1395,8 +1395,8 @@
     "unresolved_possible_calls": [],
     "waived_unresolved_calls": []
   },
-  "snapshot_sha256": "66ba583697437d0bd847d5949ff7a3a51c0228895d41c2e6d66158c88a75b5e1",
-  "source_rev": "29fa4dd78b6cb04fd3da2926fecaae612670e2c8",
+  "snapshot_sha256": "657bf2a817898dd6757e720ccc0017a6383b255ae8a03c9754d02f49ad889b9c",
+  "source_rev": "e978f1cd668344643985e816714d7850cf9ba539",
   "strict_fspec": true,
   "strict_shell_seam": true,
   "theorem_bindings": [
