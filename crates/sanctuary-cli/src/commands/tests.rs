@@ -919,3 +919,139 @@ fn prompt_stdin_and_coalesce_key_cli_contracts() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn dir176_compact_goal_response_fallback_guide_and_help_dispatch() {
+    use crate::help::{default_execution_label_with, has_help_flag, try_command_help};
+
+    // 1. Compact goal response omits bulky state/records while retaining execution, code, and goal fields.
+    let mut bulky_records = Vec::new();
+    for i in 0..8 {
+        bulky_records.push(Record {
+            notice: Notice {
+                id: format!("msg-{i}"),
+                prompt: "HUGE_HISTORY_PROMPT_".repeat(80),
+                ..Notice::default()
+            },
+            sequence: i + 1,
+            state: WireRecordState::Applied,
+            ..Record::default()
+        });
+    }
+    let state = State {
+        execution: "demo-seat".into(),
+        records: bulky_records.into(),
+        goal: Some(GoalStatus {
+            spec: GoalSpec {
+                id: "goal-1".into(),
+                objective: "STEP_1_OBJ".into(),
+                ..Default::default()
+            },
+            steps: GoSlice::from(vec![
+                GoalStep {
+                    id: "step-1".into(),
+                    objective: "STEP_1_OBJ".into(),
+                    state: Some(WireGoalStepState::Satisfied),
+                    ..Default::default()
+                },
+                GoalStep {
+                    id: "step-2".into(),
+                    objective: "STEP_2_OBJ".into(),
+                    state: Some(WireGoalStepState::Active),
+                    ..Default::default()
+                },
+            ]),
+            current_index: 1,
+            state: WireGoalState::Active,
+            completed: false,
+            ..Default::default()
+        }),
+        ..State::default()
+    };
+    let resp = Response {
+        code: "ok".into(),
+        state: state.clone(),
+        ..Response::default()
+    };
+    let compact = compact_goal_response(&resp, "fallback");
+    assert_eq!(compact["code"], "ok");
+    assert_eq!(compact["execution"], "demo-seat");
+    assert!(compact.get("state").is_none());
+    assert!(compact.get("records").is_none());
+    assert_eq!(compact["goal"]["current_index"], 1);
+    assert_eq!(compact["goal"]["state"], "active");
+    assert_eq!(compact["goal"]["completed"], false);
+    assert_eq!(compact["goal"]["steps"][1]["objective"], "STEP_2_OBJ");
+    let serialized = compact.to_string();
+    assert!(!serialized.contains("HUGE_HISTORY_PROMPT_"));
+    assert!(serialized.len() < 1024, "compact output too large: {}", serialized.len());
+
+    // Error response / missing goal stays compact and preserves fallback execution.
+    let err_compact = compact_goal_response(
+        &Response {
+            code: "no_active_goal".into(),
+            ..Response::default()
+        },
+        "seat-fallback",
+    );
+    assert_eq!(err_compact["code"], "no_active_goal");
+    assert_eq!(err_compact["execution"], "seat-fallback");
+    assert!(err_compact["goal"].is_null());
+
+    // 2. Fallback commands::render_guide uses active step objective (never stale step 1).
+    let guide_step2 = render_guide(Some(&state), "demo-seat");
+    assert!(guide_step2.contains("Goal: STEP_2_OBJ (active; step 2/2)\n"), "{guide_step2}");
+    assert!(!guide_step2.contains("STEP_1_OBJ"), "{guide_step2}");
+
+    // 3. Env execution label precedence.
+    assert_eq!(default_execution_label_with(|_| None), "default");
+    assert_eq!(
+        default_execution_label_with(|k| (k == "HALIGWARD_SESSION_EXECUTION").then(|| "cto".into())),
+        "cto"
+    );
+    assert_eq!(
+        default_execution_label_with(|k| match k {
+            "HALIGWARD_SESSION_EXECUTION" => Some("  ".into()),
+            "ARCHON_SESSION_EXECUTION" => Some("legacy-seat".into()),
+            _ => None,
+        }),
+        "legacy-seat"
+    );
+
+    // 4. has_help_flag respects value flags and `--` terminator.
+    assert!(has_help_flag(&argv(&["--help"]), "prompt"));
+    assert!(has_help_flag(&argv(&["-h"]), "prompt"));
+    assert!(!has_help_flag(&argv(&["--prompt", "--help"]), "prompt"));
+    assert!(!has_help_flag(&argv(&["--prompt", "-h"]), "prompt"));
+    assert!(!has_help_flag(&argv(&["--", "child", "--help"]), "state-dir"));
+    assert!(!has_help_flag(&argv(&["--unknown"]), "prompt"));
+
+    // 5. Subcommand help coverage across all required commands + negative controls.
+    for (cmd, args_slice, needle) in [
+        ("goal", &["--help"][..], "haligward-sanctuary goal <subcommand>"),
+        ("goal", &["-h"][..], "advance"),
+        ("goal", &["set", "--help"][..], "--step"),
+        ("goal", &["status", "-h"][..], "compact JSON"),
+        ("goal", &["advance", "--help"][..], "goal advance|complete"),
+        ("goal", &["complete", "-h"][..], "goal advance|complete"),
+        ("goal", &["clear", "--help"][..], "goal clear"),
+        ("enqueue", &["--help"][..], "--coalesce-key"),
+        ("send", &["-h"][..], "--prompt-stdin"),
+        ("wait", &["--help"][..], "--stream"),
+        ("reminders", &["--help"][..], "reminders <add|list|remove|clear>"),
+        ("reminders", &["add", "-h"][..], "--every"),
+        ("hooks", &["--help"][..], "subscribe-supervisor"),
+        ("hooks", &["add", "--help"][..], "--notify-execution"),
+        ("start", &["--help"][..], "--interactive-delivery"),
+        ("status", &["-h"][..], "status --execution live-seat"),
+    ] {
+        let usage = try_command_help(cmd, &argv(args_slice), "live-seat");
+        assert!(
+            usage.as_deref().is_some_and(|u| u.contains(needle)),
+            "missing help for {cmd} {args_slice:?}: {usage:?}"
+        );
+    }
+    assert!(try_command_help("goal", &argv(&["nonsense", "--help"]), "live-seat").is_none());
+    assert!(try_command_help("send", &argv(&["--prompt", "--help"]), "live-seat").is_none());
+    assert!(try_command_help("exec-loop", &argv(&["--state-dir", "/tmp/x", "--", "bin", "--help"]), "live-seat").is_none());
+}

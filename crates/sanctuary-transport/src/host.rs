@@ -7302,7 +7302,7 @@ impl Host {
             GoalAction::SendNudge => {
                 let prompt = format!(
                     "[Goal Continuation {}/{}] Objective: {}",
-                    g.nudges_sent, g.spec.max_nudges, g.spec.objective
+                    g.nudges_sent, g.spec.max_nudges, g.active_objective()
                 );
                 let _ = self.route("goal", internal_notice("nudge", &prompt), false);
             }

@@ -7,6 +7,7 @@ mod bootstrap;
 mod commands;
 pub use bootstrap::bootstrap;
 pub mod duration;
+mod help;
 mod host;
 pub mod terminal;
 pub use commands::{run, up_utf8_error};

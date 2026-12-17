@@ -193,7 +193,7 @@ fn summary(p: &SessionProbe, runner_alive: bool) -> Option<SessionSummary> {
         goal_objective: s
             .goal
             .as_ref()
-            .map(|g| g.spec.objective.clone())
+            .map(|g| g.active_objective().to_owned())
             .unwrap_or_default(),
         native_session: s.native_session.clone(),
         runner_alive,
@@ -1833,13 +1833,23 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         s.wait_subscribers
     ));
     if let Some(goal) = &s.goal {
-        b.push_str(&format!(
-            "- **Goal**: `{}` step {}/{}: {}\n",
-            goal.state,
-            goal.current_index + 1,
-            goal.steps.len(),
-            goal.spec.objective
-        ));
+        let total = goal.steps.len().max(1);
+        let step_num = usize::try_from(goal.current_index)
+            .ok()
+            .map_or(1, |i| i.saturating_add(1))
+            .clamp(1, total);
+        let objective = goal.active_objective();
+        if goal.completed {
+            b.push_str(&format!(
+                "- **Goal**: `{}` (completed, step {}/{}): {}\n",
+                goal.state, step_num, total, objective
+            ));
+        } else {
+            b.push_str(&format!(
+                "- **Goal**: `{}` step {}/{}: {}\n",
+                goal.state, step_num, total, objective
+            ));
+        }
     }
     b.push_str("\n## Delivery\n\n");
     b.push_str("- Tier 1: `haligward-sanctuary wait` receives queued prompts out-of-band over `host.sock` and must ACK them.\n");
@@ -2966,5 +2976,89 @@ mod tests {
         assert_eq!(records.len(), 2);
         let work = records.iter().find(|r| r.session == "work").map(|r| r.pids.as_slice());
         assert_eq!(work, Some([100, 101, 102, 103].as_slice()));
+    }
+
+    // Claim: render_guide displays the active GoalChain step's objective on
+    // steps 1/3, 2/3, 3/3, and completed/satisfied (never pinning to Step 1),
+    // and falls back safely to spec.objective when steps is empty or out of bounds.
+    #[test]
+    fn render_guide_displays_active_goal_step_objective_and_fallbacks() {
+        use sanctuary_wire::{GoalSpec, GoalStatus, GoalStep, WireGoalState, WireGoalStepState};
+        let steps = GoSlice::from(vec![
+            GoalStep {
+                id: "step-1".into(),
+                objective: "ALPHA_STEP_ONE".into(),
+                state: Some(WireGoalStepState::Active),
+                ..Default::default()
+            },
+            GoalStep {
+                id: "step-2".into(),
+                objective: "BETA_STEP_TWO".into(),
+                state: Some(WireGoalStepState::Pending),
+                ..Default::default()
+            },
+            GoalStep {
+                id: "step-3".into(),
+                objective: "GAMMA_STEP_THREE".into(),
+                state: Some(WireGoalStepState::Pending),
+                ..Default::default()
+            },
+        ]);
+        let make_state = |current_index: i64, state: WireGoalState, completed: bool| State {
+            execution: "seat-a".into(),
+            goal: Some(GoalStatus {
+                spec: GoalSpec {
+                    id: "g1".into(),
+                    objective: "ALPHA_STEP_ONE".into(),
+                    ..Default::default()
+                },
+                steps: steps.clone(),
+                current_index,
+                state,
+                completed,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let g1 = render_guide(Some(&make_state(0, WireGoalState::Active, false)), Path::new("/tmp"), "seat-a");
+        assert!(g1.contains("- **Goal**: `active` step 1/3: ALPHA_STEP_ONE\n"), "{g1}");
+
+        let g2 = render_guide(Some(&make_state(1, WireGoalState::Active, false)), Path::new("/tmp"), "seat-a");
+        assert!(g2.contains("- **Goal**: `active` step 2/3: BETA_STEP_TWO\n"), "{g2}");
+        assert!(!g2.contains("ALPHA_STEP_ONE"), "step 2 must not print stale step 1: {g2}");
+
+        let g3 = render_guide(Some(&make_state(2, WireGoalState::Active, false)), Path::new("/tmp"), "seat-a");
+        assert!(g3.contains("- **Goal**: `active` step 3/3: GAMMA_STEP_THREE\n"), "{g3}");
+        assert!(!g3.contains("ALPHA_STEP_ONE"), "step 3 must not print stale step 1: {g3}");
+        assert!(!g3.contains("BETA_STEP_TWO"), "step 3 must not print stale step 2: {g3}");
+
+        let g_done = render_guide(Some(&make_state(2, WireGoalState::Satisfied, true)), Path::new("/tmp"), "seat-a");
+        assert!(g_done.contains("- **Goal**: `satisfied` (completed, step 3/3): GAMMA_STEP_THREE\n"), "{g_done}");
+        assert!(!g_done.contains("ALPHA_STEP_ONE"), "completed must not print stale step 1: {g_done}");
+
+        // Negative / edge control: empty steps and out-of-bounds active index fall back cleanly without panic.
+        let empty_steps = State {
+            execution: "seat-a".into(),
+            goal: Some(GoalStatus {
+                spec: GoalSpec {
+                    id: "g2".into(),
+                    objective: "FALLBACK_SPEC_OBJ".into(),
+                    ..Default::default()
+                },
+                steps: GoSlice::default(),
+                current_index: 0,
+                state: WireGoalState::Active,
+                completed: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let g_empty = render_guide(Some(&empty_steps), Path::new("/tmp"), "seat-a");
+        assert!(g_empty.contains("- **Goal**: `active` step 1/1: FALLBACK_SPEC_OBJ\n"), "{g_empty}");
+
+        let oob = make_state(99, WireGoalState::Active, false);
+        let g_oob = render_guide(Some(&oob), Path::new("/tmp"), "seat-a");
+        assert!(g_oob.contains("- **Goal**: `active` step 3/3: ALPHA_STEP_ONE\n"), "{g_oob}");
     }
 }

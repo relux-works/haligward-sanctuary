@@ -882,3 +882,50 @@ fn keyed_notice_coalesce_key_strict_wire_and_omission_parity() -> TestResult {
     assert_eq!(legacy_ack, r#"{"delivery_id":"wd-1"}"#);
     Ok(())
 }
+
+#[test]
+fn goal_status_active_objective_tracks_active_step_and_fallbacks() {
+    let steps = GoSlice::from(vec![
+        GoalStep {
+            id: "step-1".into(),
+            objective: "STEP_ONE".into(),
+            ..Default::default()
+        },
+        GoalStep {
+            id: "step-2".into(),
+            objective: "STEP_TWO".into(),
+            ..Default::default()
+        },
+        GoalStep {
+            id: "step-3".into(),
+            objective: "STEP_THREE".into(),
+            ..Default::default()
+        },
+    ]);
+    let mut g = GoalStatus {
+        spec: GoalSpec {
+            objective: "SPEC_FALLBACK".into(),
+            ..Default::default()
+        },
+        steps,
+        current_index: 0,
+        state: WireGoalState::Active,
+        ..Default::default()
+    };
+    assert_eq!(g.active_objective(), "STEP_ONE");
+    g.current_index = 1;
+    assert_eq!(g.active_objective(), "STEP_TWO");
+    g.current_index = 2;
+    assert_eq!(g.active_objective(), "STEP_THREE");
+    g.state = WireGoalState::Satisfied;
+    g.completed = true;
+    g.current_index = 5;
+    assert_eq!(g.active_objective(), "STEP_THREE");
+    g.completed = false;
+    g.state = WireGoalState::Active;
+    g.current_index = -1;
+    assert_eq!(g.active_objective(), "SPEC_FALLBACK");
+    g.steps = GoSlice::default();
+    g.current_index = 0;
+    assert_eq!(g.active_objective(), "SPEC_FALLBACK");
+}

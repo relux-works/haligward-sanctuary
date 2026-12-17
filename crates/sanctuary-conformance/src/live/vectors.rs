@@ -583,16 +583,36 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
                 "--grace-ms=600000",
             ],
         )?;
+        fn goal_obj(resp: &Value, client_is_rust: bool) -> &Value {
+            if client_is_rust {
+                &resp["goal"]
+            } else {
+                &resp["state"]["goal"]
+            }
+        }
+        let client_is_rust = client == rust;
         let goal = fixture.cli(client, label, &["goal", "status"])?;
         ensure!(
-            goal["state"]["goal"]["state"] == "active",
+            goal_obj(&goal, client_is_rust)["state"] == "active",
             "cross-engine goal status"
         );
+        if client_is_rust {
+            ensure!(
+                goal.get("state").is_none(),
+                "rust goal status must omit full state dump"
+            );
+        }
         let goal = fixture.cli(client, label, &["goal", "advance"])?;
         ensure!(
-            goal["state"]["goal"]["current_index"] == 1,
+            goal_obj(&goal, client_is_rust)["current_index"] == 1,
             "cross-engine goal advance"
         );
+        if client_is_rust {
+            ensure!(
+                goal.get("state").is_none(),
+                "rust goal advance must omit full state dump"
+            );
+        }
         fixture.cli(
             client,
             label,

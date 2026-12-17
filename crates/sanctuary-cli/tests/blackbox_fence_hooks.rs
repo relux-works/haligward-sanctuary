@@ -616,3 +616,183 @@ fn e2e_freeze_and_unfreeze_all_symlinked_legacy_home_and_stale_fleet() -> Res<()
     drop(guards);
     Ok(())
 }
+
+// Claim (DIR-176): (1) `guide` prints the active GoalChain step objective across
+// Step 1 -> Step 2 -> Step 3 -> satisfied without sticking on Step 1; (2) `goal
+// status`/`advance`/`complete` emit compact JSON omitting bulky `records` while
+// `status` retains the full state envelope; (3) top-level `--help` reflects
+// `$HALIGWARD_SESSION_EXECUTION` and subcommand `-h`/`--help` exits 0 without
+// breaking `--unknown`, `goal bogus`, or `send --prompt --help`.
+#[test]
+fn dir176_guide_active_step_compact_goal_output_and_help_ux() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let host = sb.start("ux-seat", LEAD_SH, &[], &[])?;
+
+    // Seed bulky history records so the full `status` dump is large (> 8 KiB).
+    let filler = "HISTORY_BULK_LINE_".repeat(120);
+    for i in 1..=4 {
+        let out = host.cli(&["enqueue", "--id", &format!("bulk-{i}"), "--prompt", &filler])?;
+        assert!(out.status.success(), "enqueue bulk-{i} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    sb.wait("ux-seat", 5, |s| {
+        s["records"].as_array().is_some_and(|r| r.len() >= 4)
+    })?;
+    let full_status_raw = host.cli(&["status"])?;
+    assert!(full_status_raw.status.success());
+    assert!(
+        full_status_raw.stdout.len() > 8_000,
+        "expected bulky status dump, got {} bytes",
+        full_status_raw.stdout.len()
+    );
+    assert!(String::from_utf8_lossy(&full_status_raw.stdout).contains("HISTORY_BULK_LINE_"));
+
+    // Set a 3-step GoalChain without --objective (so spec.objective defaults to Step 1).
+    let set = host.json(&[
+        "goal", "set",
+        "--step", "STEP_ONE_UNIQUE_ALPHA",
+        "--step", "STEP_TWO_UNIQUE_BETA",
+        "--step", "STEP_THREE_UNIQUE_GAMMA",
+        "--grace-ms", "60000",
+    ])?;
+    assert_eq!(set["code"], "ok", "{set}");
+
+    // Step 1/3: guide shows Step 1; `goal status` is compact and omits `records`.
+    let g1 = String::from_utf8(host.cli(&["guide"])?.stdout)?;
+    assert!(g1.contains("- **Goal**: `active` step 1/3: STEP_ONE_UNIQUE_ALPHA\n"), "{g1}");
+    let gs1_raw = host.cli(&["goal", "status"])?;
+    assert!(gs1_raw.status.success());
+    assert!(gs1_raw.stdout.len() < 2_000, "goal status not compact: {} bytes", gs1_raw.stdout.len());
+    let gs1_str = String::from_utf8_lossy(&gs1_raw.stdout);
+    assert!(!gs1_str.contains("HISTORY_BULK_LINE_"), "goal status leaked records: {gs1_str}");
+    let gs1: Value = serde_json::from_slice(&gs1_raw.stdout)?;
+    assert_eq!(gs1["code"], "ok");
+    assert_eq!(gs1["execution"], "ux-seat");
+    assert!(gs1.get("state").is_none(), "compact output must omit full state: {gs1}");
+    assert_eq!(gs1["goal"]["current_index"], 0);
+    assert_eq!(gs1["goal"]["state"], "active");
+    assert_eq!(gs1["goal"]["completed"], false);
+
+    // Advance Step 1 -> Step 2: `goal advance` is compact; `guide` shows Step 2 (NOT Step 1!).
+    let adv1_raw = host.cli(&["goal", "advance"])?;
+    assert!(adv1_raw.status.success());
+    assert!(adv1_raw.stdout.len() < 2_000, "goal advance not compact: {} bytes", adv1_raw.stdout.len());
+    assert!(!String::from_utf8_lossy(&adv1_raw.stdout).contains("HISTORY_BULK_LINE_"));
+    let adv1: Value = serde_json::from_slice(&adv1_raw.stdout)?;
+    assert_eq!(adv1["code"], "ok");
+    assert_eq!(adv1["execution"], "ux-seat");
+    assert!(adv1.get("state").is_none());
+    assert_eq!(adv1["goal"]["current_index"], 1);
+    assert_eq!(adv1["goal"]["completed"], false);
+
+    let g2 = String::from_utf8(host.cli(&["guide"])?.stdout)?;
+    assert!(g2.contains("- **Goal**: `active` step 2/3: STEP_TWO_UNIQUE_BETA\n"), "{g2}");
+    assert!(!g2.contains("STEP_ONE_UNIQUE_ALPHA"), "guide leaked stale step 1 on step 2: {g2}");
+
+    // Advance Step 2 -> Step 3 via `goal advance`; `guide` shows Step 3 (NOT Step 1 or 2!).
+    let adv2 = host.json(&["goal", "advance"])?;
+    assert_eq!(adv2["goal"]["current_index"], 2);
+    assert!(adv2.get("state").is_none());
+    let g3 = String::from_utf8(host.cli(&["guide"])?.stdout)?;
+    assert!(g3.contains("- **Goal**: `active` step 3/3: STEP_THREE_UNIQUE_GAMMA\n"), "{g3}");
+    assert!(!g3.contains("STEP_ONE_UNIQUE_ALPHA"), "{g3}");
+    assert!(!g3.contains("STEP_TWO_UNIQUE_BETA"), "{g3}");
+
+    // Complete Step 3 via `goal complete`: compact + completed=true; `guide` shows satisfied/completed.
+    let done_raw = host.cli(&["goal", "complete"])?;
+    assert!(done_raw.status.success());
+    assert!(done_raw.stdout.len() < 2_000, "goal complete not compact: {} bytes", done_raw.stdout.len());
+    assert!(!String::from_utf8_lossy(&done_raw.stdout).contains("HISTORY_BULK_LINE_"));
+    let done: Value = serde_json::from_slice(&done_raw.stdout)?;
+    assert_eq!(done["code"], "ok");
+    assert_eq!(done["execution"], "ux-seat");
+    assert!(done.get("state").is_none());
+    assert_eq!(done["goal"]["state"], "satisfied");
+    assert_eq!(done["goal"]["completed"], true);
+
+    let g_done = String::from_utf8(host.cli(&["guide"])?.stdout)?;
+    assert!(g_done.contains("- **Goal**: `satisfied` (completed, step 3/3): STEP_THREE_UNIQUE_GAMMA\n"), "{g_done}");
+    assert!(!g_done.contains("STEP_ONE_UNIQUE_ALPHA"), "{g_done}");
+
+    // Top-level `--help` shows active $HALIGWARD_SESSION_EXECUTION (and `default` when unset).
+    let help_env = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HALIGWARD_SESSION_EXECUTION", "env-seat-42")
+        .arg("--help")
+        .output()?;
+    assert!(help_env.status.success());
+    let help_env_out = String::from_utf8(help_env.stdout)?;
+    assert!(help_env_out.contains("Sanctuary session: env-seat-42\n"), "{help_env_out}");
+    assert!(help_env_out.contains("--execution env-seat-42"), "{help_env_out}");
+
+    let help_default = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--help")
+        .output()?;
+    assert!(help_default.status.success());
+    assert!(String::from_utf8(help_default.stdout)?.contains("Sanctuary session: default\n"));
+
+    // Subcommand `-h` and `--help` exit 0 with concise usage.
+    for args in [
+        &["goal", "-h"][..],
+        &["goal", "--help"][..],
+        &["goal", "set", "--help"][..],
+        &["goal", "status", "-h"][..],
+        &["goal", "advance", "--help"][..],
+        &["goal", "complete", "-h"][..],
+        &["goal", "clear", "--help"][..],
+        &["enqueue", "--help"][..],
+        &["send", "-h"][..],
+        &["wait", "--help"][..],
+        &["reminders", "-h"][..],
+        &["hooks", "--help"][..],
+        &["start", "--help"][..],
+        &["status", "-h"][..],
+    ] {
+        let out = Command::new(BIN)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HALIGWARD_SESSION_EXECUTION", "env-seat-42")
+            .args(args)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "help failed for {args:?}: rc={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(stdout.contains("Usage: haligward-sanctuary "), "{args:?}: {stdout}");
+    }
+
+    // Negative controls: unknown flags and unknown subcommands STILL fail closed with exit 2.
+    let bad_flag = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["status", "--unknown"])
+        .output()?;
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_flag.stderr).contains("unknown_flag"));
+
+    let bad_sub = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["goal", "bogus"])
+        .output()?;
+    assert_eq!(bad_sub.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_sub.stderr).contains("unknown_goal_subcommand"));
+
+    // Negative control: `send --prompt --help` enqueues literal "--help" instead of printing help!
+    let literal_send = host.cli(&["send", "--id", "lit-help", "--prompt", "--help"])?;
+    assert!(literal_send.status.success(), "literal --help prompt failed: {}", String::from_utf8_lossy(&literal_send.stderr));
+    let literal_json: Value = serde_json::from_slice(&literal_send.stdout)?;
+    assert_eq!(literal_json["code"], "ok", "{literal_json}");
+    let found = sb.wait("ux-seat", 5, |s| {
+        s["records"]
+            .as_array()
+            .is_some_and(|recs| recs.iter().any(|r| r["notice"]["id"] == "lit-help" && r["notice"]["prompt"] == "--help"))
+    })?;
+    assert!(found["records"].is_array());
+    Ok(())
+}

@@ -113,6 +113,11 @@ fn parse(args: &[String], strings: &str, booleans: &str) -> Result<Flags> {
 }
 pub async fn run(args: &[String]) -> Result<u8> {
     let (command, args) = subcommand(args)?;
+    let default_exec = crate::help::default_execution_label();
+    if let Some(usage) = crate::help::try_command_help(command, args, &default_exec) {
+        print!("{usage}");
+        return Ok(0);
+    }
     match command {
         "__nop-runner" => {
             parse(args, "", "")?;
@@ -190,7 +195,17 @@ pub async fn run(args: &[String]) -> Result<u8> {
         "status" | "observe" | "enqueue" | "send" | "hold" | "release" | "stop"
         | "switch-mode" | "goal" | "hooks" | "reminders" | "model" => rpc(command, args).await,
         "help" | "--help" | "-help" | "-h" => {
-            println!("{}", render_guide(None, "default"));
+            if command == "help"
+                && let Some((target, rest)) = args.split_first()
+            {
+                let sub = rest.first().map(String::as_str);
+                if let Some(usage) = crate::help::render_subcommand_help(target, sub, &default_exec) {
+                    print!("{usage}");
+                    return Ok(0);
+                }
+                return Err(CliError::args("unknown_command"));
+            }
+            println!("{}", render_guide(None, &default_exec));
             Ok(0)
         }
         _ => Err(CliError::args("unknown_command")),
@@ -407,12 +422,25 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
     }
-    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
+    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
     if let Some(goal) = &s.goal {
-        text.push_str(&format!(
-            "\nGoal: {} ({}; step {})\n",
-            goal.spec.objective, goal.state, goal.current_index
-        ));
+        let total = goal.steps.len().max(1);
+        let step_num = usize::try_from(goal.current_index)
+            .ok()
+            .map_or(1, |i| i.saturating_add(1))
+            .clamp(1, total);
+        let objective = goal.active_objective();
+        if goal.completed {
+            text.push_str(&format!(
+                "\nGoal: {} ({}; completed; step {}/{})\n",
+                objective, goal.state, step_num, total
+            ));
+        } else {
+            text.push_str(&format!(
+                "\nGoal: {} ({}; step {}/{})\n",
+                objective, goal.state, step_num, total
+            ));
+        }
     }
     text
 }
@@ -1272,8 +1300,31 @@ async fn rpc(command: &str, args: &[String]) -> Result<u8> {
         }
     }
     let response = client.request(&req).await?;
-    emit(&response)?;
+    if matches!(req.op.as_str(), "goal.status" | "goal.advance") {
+        emit(&compact_goal_response(&response, &req.execution))?;
+    } else {
+        emit(&response)?;
+    }
     Ok(response_exit(&response))
+}
+pub(crate) fn compact_goal_response(response: &Response, fallback_execution: &str) -> Value {
+    let execution = if response.state.execution.is_empty() {
+        fallback_execution
+    } else {
+        response.state.execution.as_str()
+    };
+    let goal = response.state.goal.as_ref().map(|g| {
+        let mut value = serde_json::to_value(g).unwrap_or(Value::Null);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("completed".to_owned(), Value::Bool(g.completed));
+        }
+        value
+    });
+    json!({
+        "code": response.code,
+        "execution": execution,
+        "goal": goal,
+    })
 }
 pub(crate) fn inspection(response: &Response, features: &Features) -> Value {
     let s = &response.state;

@@ -36,6 +36,11 @@ pub fn bootstrap(args: &[String]) -> Result<()> {
     if !args.first().is_some_and(|s| s == "start" || s == "serve") {
         return Ok(());
     }
+    if crate::help::try_command_help(&args[0], &args[1..], &crate::help::default_execution_label())
+        .is_some()
+    {
+        return Ok(());
+    }
     let f = host::flags(&args[1..])?;
     let scrub = f.boolean("__detached-child", false)
         && [

@@ -642,6 +642,35 @@ pub struct GoalStatus {
     pub last_nudge_at: String,
 }
 
+impl GoalStatus {
+    /// Returns the objective for the active GoalChain step when `steps` is
+    /// non-empty, falling back to `spec.objective` when `steps` is empty or the
+    /// indexed step has an empty objective.
+    #[must_use]
+    pub fn active_objective(&self) -> &str {
+        if !self.steps.is_empty() {
+            if let Some(step) = usize::try_from(self.current_index)
+                .ok()
+                .and_then(|i| self.steps.get(i))
+            {
+                let obj = step.objective.trim();
+                if !obj.is_empty() {
+                    return obj;
+                }
+            }
+            if (self.completed || self.state == WireGoalState::Satisfied)
+                && let Some(last) = self.steps.last()
+            {
+                let obj = last.objective.trim();
+                if !obj.is_empty() {
+                    return obj;
+                }
+            }
+        }
+        self.spec.objective.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SeatAttachment {
     pub slot: String,
